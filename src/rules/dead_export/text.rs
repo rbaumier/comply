@@ -1426,7 +1426,7 @@ mod tests {
             fs::write(&p, content).unwrap();
         }
         let config = Config::default();
-        let discovered =
+        let (discovered, _) =
             crate::files::discover(&crate::cli::ScanMode::All(dir.path().to_path_buf()))
                 .expect("discover");
         let refs: Vec<&SourceFile> = discovered.iter().collect();

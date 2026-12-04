@@ -204,14 +204,20 @@ const FAKE_TIMER_MARKERS: &[&str] = &[
 
 /// True when `source` mentions a fake-timer API, comments and strings included.
 pub fn file_uses_fake_timers(source: &str) -> bool {
-    FAKE_TIMER_MARKERS.iter().any(|marker| source_contains(source, marker))
+    FAKE_TIMER_MARKERS
+        .iter()
+        .any(|marker| source_contains(source, marker))
 }
 
 /// True when `call` is `vi.useFakeTimers()` or `jest.useFakeTimers()`.
 pub fn is_use_fake_timers(call: &oxc_ast::ast::CallExpression) -> bool {
     use oxc_ast::ast::Expression;
-    let Expression::StaticMemberExpression(member) = &call.callee else { return false };
-    let Expression::Identifier(obj) = &member.object else { return false };
+    let Expression::StaticMemberExpression(member) = &call.callee else {
+        return false;
+    };
+    let Expression::Identifier(obj) = &member.object else {
+        return false;
+    };
     matches!(obj.name.as_str(), "vi" | "jest") && member.property.name.as_str() == "useFakeTimers"
 }
 
@@ -1139,7 +1145,7 @@ pub fn is_worker_script<'a>(source: &str, semantic: &'a Semantic<'a>) -> bool {
 /// TypeScript syntax).
 pub fn source_type_for_path(path: &Path) -> SourceType {
     match path.extension().and_then(|e| e.to_str()) {
-        Some("ts") => SourceType::ts(),
+        Some("ts" | "mts" | "cts") => SourceType::ts(),
         Some("tsx") => SourceType::tsx(),
         Some("mjs") => SourceType::mjs(),
         Some("cjs") => SourceType::cjs(),
@@ -2850,7 +2856,9 @@ pub fn const_init<'a>(
     use oxc_ast::AstKind;
 
     let scoping = semantic.scoping();
-    let symbol = scoping.get_reference(ident.reference_id.get()?).symbol_id()?;
+    let symbol = scoping
+        .get_reference(ident.reference_id.get()?)
+        .symbol_id()?;
     let AstKind::VariableDeclarator(declarator) =
         semantic.nodes().kind(scoping.symbol_declaration(symbol))
     else {

@@ -81,7 +81,7 @@ fn subject_candidates(test_path: &Path) -> Vec<PathBuf> {
     for dir in dirs {
         for ext in SUBJECT_EXTENSIONS {
             let candidate = dir.join(format!("{stem}.{ext}"));
-            if candidate.is_file() {
+            if crate::index_view::is_file(&candidate) {
                 candidates.push(candidate);
             }
         }
@@ -116,7 +116,7 @@ fn subject_relative_import_keys(subject_path: &Path) -> Vec<PathBuf> {
     let Some(subject_dir) = subject_path.parent() else {
         return Vec::new();
     };
-    let Ok(source) = std::fs::read_to_string(subject_path) else {
+    let Ok(source) = crate::index_view::read_to_string(subject_path) else {
         return Vec::new();
     };
     relative_specifiers(&source)

@@ -3,22 +3,19 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) { return; }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
+    let is_privileged = |is_true: bool| {
+        is_true.then(|| "Container runs as privileged; this disables container isolation.".to_owned())
+    };
     for container in y::containers_of_pod_spec(pod_spec, source, true) {
-        let Some(sc) = y::descend_mapping(container, source, &["securityContext"]) else { continue; };
-        let Some(pair) = y::find_pair(sc, source, "privileged") else { continue; };
-        if y::pair_scalar_value(pair, source).as_deref() == Some("true") {
-            diagnostics.push(Diagnostic::at_node(
-                ctx.path,
-                &pair,
-                super::META.id,
-                "Container runs as privileged; this disables container isolation.".into(),
-                Severity::Error,
-            ));
-        }
+        let sc = y::descend_mapping(container, source, &["securityContext"]);
+        let pair = sc.and_then(|sc| y::find_pair(sc, source, "privileged"));
+        let fault = y::pair_fault(pair, |pair| y::bool_fault(pair, source, "privileged", is_privileged));
+        let Some((pair, message)) = fault else { continue; };
+        diagnostics.push(Diagnostic::at_node(ctx.path, &pair, super::META.id, message, Severity::Error));
     }
 }
 

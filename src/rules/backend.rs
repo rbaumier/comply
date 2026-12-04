@@ -210,6 +210,11 @@ pub trait AstCheck: Send + Sync {
         let _ = (ctx, state, diagnostics);
     }
 
+    /// Lines that can make a finding; `None` when undeclared.
+    fn finding_scope(&self) -> Option<FindingScope> {
+        None
+    }
+
     fn check(&self, ctx: &CheckCtx, tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
         if let Some(kinds) = self.interested_kinds() {
             let mut state = self.create_state();
@@ -284,8 +289,37 @@ pub trait TextCheck: Send + Sync {
         None
     }
 
+    /// True when the check reads a `.sql` file's comments.
+    /// Every other check reads the file with its comments blanked.
+    /// A commented-out statement is then never taken for SQL.
+    fn reads_sql_comments(&self) -> bool {
+        false
+    }
+
+    /// Lines that can make a finding; `None` when undeclared.
+    fn finding_scope(&self) -> Option<FindingScope> {
+        None
+    }
+
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic>;
 }
+
+/// Which lines of a file can make a rule's finding.
+/// `--diff-only` reads it to keep the findings a change makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindingScope {
+    /// The finding's own line alone decides it.
+    Line,
+    /// Any line of its YAML document decides it.
+    /// A missing line does too.
+    Document,
+    /// Its document decides it, as do documents of these kinds.
+    /// They may sit in any file of the project.
+    Linked(&'static [&'static str]),
+}
+
+/// Kind a linked rule names to read every kind.
+pub const ANY_KIND: &str = "*";
 
 /// How a rule is enforced for one language.
 ///
@@ -338,6 +372,24 @@ impl std::fmt::Debug for Backend {
             Self::Tsgolint { rule, .. } => write!(f, "Backend::Tsgolint {{ rule: {rule:?} }}"),
             Self::TypeAware => f.write_str("Backend::TypeAware"),
             Self::Oxc(_) => f.write_str("Backend::Oxc(<dyn OxcCheck>)"),
+        }
+    }
+}
+
+impl Backend {
+    /// Scope of the backend's findings, if declared.
+    #[must_use]
+    pub fn finding_scope(&self) -> Option<FindingScope> {
+        match self {
+            Self::TreeSitter(check) => check.finding_scope(),
+            Self::Text(check) => check.finding_scope(),
+            // These backends flag the line they report.
+            Self::Oxlint { .. }
+            | Self::Clippy { .. }
+            | Self::Tsc { .. }
+            | Self::Tsgolint { .. }
+            | Self::TypeAware
+            | Self::Oxc(_) => Some(FindingScope::Line),
         }
     }
 }

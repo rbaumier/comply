@@ -44,13 +44,25 @@ unicode-width = "0.2"
 rustc-hash = "2"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 memchr = "2"
-wait-timeout = "0.2"
 mimalloc = "0.1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook = "0.3"
 
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
+wait-timeout = "0.2"
+
+# Each run rehashes the pinned JavaScript tools.
+# Unoptimized, that alone takes seconds in a debug build.
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

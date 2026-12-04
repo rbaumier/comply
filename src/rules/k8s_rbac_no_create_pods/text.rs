@@ -3,7 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) { return; }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     if kind != "Role" && kind != "ClusterRole" { return; }
@@ -11,8 +11,8 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     for rule_map in y::sequence_item_mappings(rules_seq) {
         let Some(resources_pair) = y::find_pair(rule_map, source, "resources") else { continue; };
         let Some(verbs_pair) = y::find_pair(rule_map, source, "verbs") else { continue; };
-        if seq_contains_value(resources_pair, source, "pods")
-            && seq_contains_value(verbs_pair, source, "create")
+        if y::sequence_holds(resources_pair, source, "pods")
+            && y::sequence_holds(verbs_pair, source, "create")
         {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
@@ -22,48 +22,6 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
                 Severity::Error,
             ));
         }
-    }
-}
-
-fn seq_contains_value(pair: tree_sitter::Node, source: &[u8], target: &str) -> bool {
-    let Some(value) = y::pair_value_node(pair) else {
-        return false;
-    };
-    check_seq_value(value, source, target)
-}
-
-fn check_seq_value(node: tree_sitter::Node, source: &[u8], target: &str) -> bool {
-    match node.kind() {
-        "flow_node" | "block_node" => {
-            let mut c = node.walk();
-            node.named_children(&mut c)
-                .any(|ch| check_seq_value(ch, source, target))
-        }
-        "flow_sequence" => {
-            let mut c = node.walk();
-            node.named_children(&mut c).any(|ch| {
-                ch.utf8_text(source)
-                    .ok()
-                    .is_some_and(|t| t.trim().trim_matches('"').trim_matches('\'') == target)
-            })
-        }
-        "block_sequence" => {
-            let mut c = node.walk();
-            for item in node.named_children(&mut c) {
-                if item.kind() == "block_sequence_item" {
-                    let mut ic = item.walk();
-                    for ichild in item.named_children(&mut ic) {
-                        if ichild.utf8_text(source).ok().is_some_and(|t| {
-                            t.trim().trim_matches('"').trim_matches('\'') == target
-                        }) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
     }
 }
 

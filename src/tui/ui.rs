@@ -3,6 +3,7 @@ use ratatui::widgets::*;
 use unicode_width::UnicodeWidthStr;
 
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::output::one_line;
 use crate::rules::meta_registry;
 
 use super::app::{App, InputMode, Row, ViewMode};
@@ -149,7 +150,7 @@ fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect) {
                 Severity::Error => Style::default().fg(Color::Red),
             };
             let rule_id = diag.rule_id.clone();
-            let message = diag.message.clone();
+            let message = one_line(&diag.message).into_owned();
 
             let border = Block::bordered()
                 .title(title)
@@ -220,12 +221,14 @@ fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect) {
                     && let Some(spans_for_line) = file_hl.get(ln.wrapping_sub(1))
                 {
                     for (color, text) in spans_for_line {
-                        spans.push(Span::styled(text.clone(), Style::default().fg(*color)));
+                        let shown = crate::output::lines(text).into_owned();
+                        spans.push(Span::styled(shown, Style::default().fg(*color)));
                     }
                     hl_hit = true;
                 }
                 if !hl_hit {
-                    spans.push(Span::styled(src, Style::default().fg(Color::White)));
+                    let shown = crate::output::lines(src);
+                    spans.push(Span::styled(shown, Style::default().fg(Color::White)));
                 }
                 lines.push(Line::from(spans));
 
@@ -237,7 +240,7 @@ fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect) {
                         let byte_col = diag_ref.column.saturating_sub(1).min(src.len());
                         let byte_col = floor_char_boundary(src, byte_col);
                         let prefix = &src[..byte_col];
-                        (" ".repeat(UnicodeWidthStr::width(prefix)), "^".to_string())
+                        (" ".repeat(shown_width(prefix)), "^".to_string())
                     };
                     lines.push(Line::from(vec![
                         Span::raw(" ".repeat(gutter_width + 1)),
@@ -404,7 +407,7 @@ fn build_row_line<'a>(app: &'a App, row_index: usize, width: u16) -> Line<'a> {
                     Style::default().fg(Color::DarkGray),
                 ),
                 Span::raw("  "),
-                Span::styled(diag.message.as_str(), Style::default().fg(Color::White)),
+                Span::styled(one_line(&diag.message), Style::default().fg(Color::White)),
                 Span::raw("  "),
                 Span::styled(
                     format!("[{}]", diag.rule_id),
@@ -423,7 +426,7 @@ fn build_caret_line(diag: &Diagnostic, source_line: &str) -> (String, String) {
     let byte_col = floor_char_boundary(source_line, byte_col);
 
     let prefix = &source_line[..byte_col];
-    let padding = " ".repeat(UnicodeWidthStr::width(prefix));
+    let padding = " ".repeat(shown_width(prefix));
 
     let suffix = &source_line[byte_col..];
     if suffix.is_empty() {
@@ -440,9 +443,14 @@ fn build_caret_line(diag: &Diagnostic, source_line: &str) -> (String, String) {
     }
     let spanned = &suffix[..boundary];
 
-    let caret_width = UnicodeWidthStr::width(spanned).max(1);
+    let caret_width = shown_width(spanned).max(1);
     let carets = "^".repeat(caret_width);
     (padding, carets)
+}
+
+/// The width of `text` once the preview escapes it.
+fn shown_width(text: &str) -> usize {
+    UnicodeWidthStr::width(crate::output::lines(text).as_ref())
 }
 
 fn digit_count(n: usize) -> usize {
@@ -485,4 +493,70 @@ fn draw_help_bar(frame: &mut Frame, app: &App, area: Rect) {
         ))
     };
     frame.render_widget(Paragraph::new(line), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use rustc_hash::FxHashMap;
+    use std::borrow::Cow;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    /// A finding on line 1 of `path`, at `column`.
+    fn finding(path: &Arc<Path>, column: usize, span: Option<(usize, usize)>) -> Diagnostic {
+        Diagnostic {
+            path: Arc::clone(path),
+            line: 1,
+            column,
+            rule_id: Cow::Borrowed("no-bidi"),
+            message: "found \u{202e}here".to_owned(),
+            severity: Severity::Error,
+            span,
+        }
+    }
+
+    // Paths, messages and source lines come from the judged repo.
+    // Every view prints their hidden characters escaped.
+    #[test]
+    fn every_view_escapes_hidden_characters_from_the_repo() {
+        let path: Arc<Path> = Arc::from(Path::new("/repo/a\u{1b}[2J.rs"));
+        let source = "let \u{202e}x = 1;\n".to_owned();
+        let sources = FxHashMap::from_iter([(Arc::clone(&path), source)]);
+        let found = finding(&path, 5, None);
+        let mut app = App::new(vec![found], sources, PathBuf::from("/repo"));
+        let mut terminal = Terminal::new(TestBackend::new(200, 30)).unwrap();
+        let mut seen = String::new();
+        let mut look = |app: &mut App| {
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            let cells = terminal.backend().buffer().content();
+            let shown: String = cells.iter().map(|cell| cell.symbol()).collect();
+            assert!(!crate::output::has_hidden(&shown), "{shown:?}");
+            seen.push_str(&shown);
+        };
+        look(&mut app);
+        app.ensure_file_highlights(&path);
+        look(&mut app);
+        // By file, then by rule: the group, then its finding.
+        for _ in 0..2 {
+            app.toggle_view();
+            look(&mut app);
+            app.expand();
+            app.cursor = 1;
+            look(&mut app);
+        }
+        for escaped in ["a\\u{1b}[2J.rs", "found \\u{202e}here", "\\u{202e}x = 1;"] {
+            assert!(seen.contains(escaped), "{escaped} in {seen:?}");
+        }
+    }
+
+    // The carets sit under the escaped text the preview shows.
+    #[test]
+    fn the_carets_sit_under_the_escaped_line() {
+        let path: Arc<Path> = Arc::from(Path::new("a.rs"));
+        let found = finding(&path, 5, Some((4, 1)));
+        let carets = build_caret_line(&found, "a\u{202e}b = 1;");
+        assert_eq!(carets, (" ".repeat(9), "^".to_owned()));
+    }
 }

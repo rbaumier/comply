@@ -5,7 +5,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
@@ -13,7 +13,8 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     if kind != "Ingress" {
         return;
     }
-    if has_populated_tls(node, source) {
+    let is_omitted = y::is_omitted_by_patch(node, node, &["spec", "tls"], ctx);
+    if has_populated_tls(node, source) || is_omitted {
         return;
     }
     let anchor = y::find_pair(node, source, "kind").unwrap_or(node);

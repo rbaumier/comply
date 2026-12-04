@@ -22,6 +22,7 @@ mod clippy;
 mod clone_detection;
 mod comment_duplicate_detection;
 mod config;
+mod config_files;
 mod diagnostic;
 mod engine;
 mod explain;
@@ -29,8 +30,10 @@ mod files;
 mod fix;
 mod frameworks;
 mod function_duplicate_detection;
+mod hidden_rust;
 mod icu;
 mod ignore_comments;
+mod index_view;
 mod list;
 mod lsp;
 mod output;
@@ -38,9 +41,11 @@ mod oxc_helpers;
 mod oxlint;
 mod oxlint_config;
 mod parsing;
+mod process_group;
 mod project;
 mod rules;
 mod runner_helpers;
+mod staged_policy;
 mod telemetry;
 mod toolchain;
 mod tui;
@@ -54,6 +59,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Command, ConfigAction, ScanMode};
+use clippy::canonicalize_or_self as canonical;
 use config::Config;
 use diagnostic::Diagnostic;
 use files::{Language, SourceFile};
@@ -76,7 +82,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::from(1),  // violations found
         Ok(false) => ExitCode::from(0), // clean
         Err(e) => {
-            eprintln!("{}", failure_message(&e));
+            eprintln!("{}", output::lines(&failure_message(&e)));
             ExitCode::from(2)
         }
     }
@@ -84,14 +90,20 @@ fn main() -> ExitCode {
 
 /// The stderr text for a failed run.
 ///
-/// A missing or unusable mandatory toolchain is a condition comply diagnosed on
-/// purpose and knows the remedy for, so it gets that remedy. Anything else is
-/// unexpected and asks for a bug report.
+/// Each gap comply diagnosed on purpose gets its remedy.
+/// An I/O error may carry one.
+/// Anything else asks for a bug report.
 fn failure_message(e: &anyhow::Error) -> String {
-    match e
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<toolchain::ToolchainError>())
-    {
+    let gap = e.chain().find_map(|cause| {
+        let carried = cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .and_then(|inner| inner.downcast_ref::<toolchain::ToolchainError>());
+        cause
+            .downcast_ref::<toolchain::ToolchainError>()
+            .or(carried)
+    });
+    match gap {
         Some(gap) => format!("comply: {gap}"),
         None => format!(
             "comply: crashed unexpectedly: {e:#}\n\
@@ -110,6 +122,18 @@ mod tests {
         const { assert!(RAYON_WORKER_STACK_SIZE_BYTES >= 32 * 1024 * 1024) };
     }
 
+    // A directory named `package.json` roots no package.
+    #[test]
+    fn package_root_skips_a_directory_named_package_json() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        crate::files::git_init(&repo);
+        std::fs::write(repo.join("package.json"), "{}\n").unwrap();
+        let src = repo.join("src");
+        std::fs::create_dir_all(src.join("package.json")).unwrap();
+        assert_eq!(package_root(&src), repo);
+    }
+
     fn write_ts(dir: &tempfile::TempDir, name: &str, content: &str) -> SourceFile {
         let path = dir.path().join(name);
         std::fs::write(&path, content).unwrap();
@@ -117,6 +141,132 @@ mod tests {
             path,
             language: Language::TypeScript,
         }
+    }
+
+    /// `count` packages in `dir`, each with one changed TypeScript file.
+    fn changed_packages(dir: &tempfile::TempDir, count: usize) -> Vec<SourceFile> {
+        (0..count)
+            .map(|index| {
+                let package = dir.path().join(format!("pkg-{index}"));
+                std::fs::create_dir_all(&package).unwrap();
+                std::fs::write(package.join("package.json"), "{}\n").unwrap();
+                let path = package.join("a.ts");
+                std::fs::write(&path, "export const A = 1;\n").unwrap();
+                SourceFile {
+                    path,
+                    language: Language::TypeScript,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_index_covers_every_root_up_to_the_bound() {
+        for count in [PACKAGE_ROOTS.saturating_sub(1), PACKAGE_ROOTS] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let files = changed_packages(&dir, count);
+            for package in 0..count {
+                let unchanged = dir.path().join(format!("pkg-{package}/b.ts"));
+                std::fs::write(unchanged, "export const B = 1;\n").unwrap();
+            }
+            let indexed = index_files(&files, places_root, dir.path(), None).unwrap();
+            let unchanged = indexed
+                .iter()
+                .filter(|file| file.path.ends_with("b.ts"))
+                .count();
+            assert_eq!(unchanged, count);
+        }
+    }
+
+    #[test]
+    fn the_index_past_the_bound_names_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let over = PACKAGE_ROOTS.saturating_add(1);
+        let files = changed_packages(&dir, over);
+        let Err(error) = index_files(&files, places_root, dir.path(), None) else {
+            panic!("{over} package roots were indexed");
+        };
+        let bound = format!("at most {PACKAGE_ROOTS}");
+        assert!(error.to_string().contains(&bound), "{error}");
+    }
+
+    #[test]
+    fn manifests_past_the_bound_walk_no_root() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let files: Vec<SourceFile> = changed_packages(&dir, PACKAGE_ROOTS.saturating_add(1))
+            .into_iter()
+            .map(|file| SourceFile {
+                path: file.path.with_file_name("package.json"),
+                language: Language::Json,
+            })
+            .collect();
+        let indexed = index_files(&files, places_root, dir.path(), None).unwrap();
+        assert_eq!(indexed.len(), files.len());
+        assert!(
+            indexed
+                .iter()
+                .all(|file| file.path.ends_with("package.json"))
+        );
+    }
+
+    #[test]
+    fn nested_roots_index_a_file_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let mut files = changed_packages(&dir, 1);
+        let top = dir.path().join("top.css");
+        std::fs::write(&top, ".a { margin: 0; }\n").unwrap();
+        files.push(SourceFile {
+            path: top,
+            language: Language::Css,
+        });
+        let indexed = index_files(&files, places_root, dir.path(), None).unwrap();
+        let nested = indexed
+            .iter()
+            .filter(|file| file.path.ends_with("pkg-0/a.ts"))
+            .count();
+        assert_eq!(nested, 1);
+    }
+
+    // The walk skips `vendor/`. A change there is judged with it.
+    #[test]
+    fn the_index_walks_the_pruned_directory_of_a_changed_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("vendor/lib")).unwrap();
+        let changed = write_ts(&dir, "vendor/lib/a.ts", "export const A = 1;\n");
+        write_ts(&dir, "vendor/lib/b.ts", "export const B = 1;\n");
+        let indexed = index_files(&[changed], places_root, dir.path(), None).unwrap();
+        let sibling = indexed
+            .iter()
+            .filter(|file| file.path.ends_with("lib/b.ts"));
+        assert_eq!(sibling.count(), 1, "{indexed:?}");
+    }
+
+    /// `count` hidden directories, each with one changed file.
+    fn changed_hidden_dirs(dir: &tempfile::TempDir, count: usize) -> Vec<SourceFile> {
+        std::fs::write(dir.path().join("package.json"), "{}\n").unwrap();
+        (0..count)
+            .map(|index| {
+                std::fs::create_dir_all(dir.path().join(format!(".d{index}"))).unwrap();
+                write_ts(dir, &format!(".d{index}/a.ts"), "export const A = 1;\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pruned_directories_past_the_bound_name_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let files = changed_hidden_dirs(&dir, PACKAGE_ROOTS);
+        assert!(index_files(&files, places_root, dir.path(), None).is_ok());
+        let dir = tempfile::TempDir::new().unwrap();
+        let over = PACKAGE_ROOTS.saturating_add(1);
+        let files = changed_hidden_dirs(&dir, over);
+        let Err(error) = index_files(&files, places_root, dir.path(), None) else {
+            panic!("{over} pruned directories were walked");
+        };
+        let bound = format!("at most {PACKAGE_ROOTS}");
+        assert!(error.to_string().contains(&bound), "{error}");
     }
 
     #[test]
@@ -617,7 +767,8 @@ fn lint_with_rules(
     should_emit_json: bool,
 ) -> Result<bool> {
     let mode = cli::ScanMode::All(path);
-    let discovered = files::discover(&mode)?;
+    let (discovered, divergence) = files::discover(&mode)?;
+    hidden_rust::refuse(&mode, &discovered)?;
     if discovered.is_empty() {
         if should_emit_json {
             println!("[]");
@@ -627,42 +778,50 @@ fn lint_with_rules(
         return Ok(false);
     }
 
-    let config_anchor = discovered
-        .first()
-        .and_then(|f| f.path.parent())
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let config = Config::load_from(&config_anchor)?;
+    let groups = config_groups(&mode, discovered)?;
+    let is_full_pipeline = filter.iter().any(|id| rule_requires_subprocess(id));
+    let type_aware = filter.iter().any(|id| rule_requires_type_aware(id));
+    let mut after_suppressions = Vec::new();
+    let mut unanalyzed = Vec::new();
+    for (config, files) in &groups {
+        let (mut diagnostics, project) = if is_full_pipeline {
+            let mut timings = Timings::default();
+            let divergence = divergence.as_ref();
+            collect_all_diagnostics(files, divergence, config, &mut timings, type_aware, false)?
+        } else {
+            let all_refs: Vec<&SourceFile> = files.iter().collect();
+            let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&all_refs, config));
+            let mut diags =
+                engine::lint_files_with_project(&all_refs, config, &project, Some(filter))?;
+            diags.extend(run_cross_file_rules(filter, &all_refs, config));
+            report_unlinted(&project);
+            (diags, project)
+        };
+        name_as_discovered(&mut diagnostics, files);
+        unanalyzed.extend(project.unanalyzed_snapshot());
 
-    let (diagnostics, clean_files) = if filter.iter().any(|id| rule_requires_subprocess(id)) {
-        let type_aware = filter.iter().any(|id| rule_requires_type_aware(id));
-        let mut timings = Timings::default();
-        collect_all_diagnostics(&discovered, &config, &mut timings, type_aware, false)?
-    } else {
-        let all_refs: Vec<&SourceFile> = discovered.iter().collect();
-        let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&all_refs, &config));
-        let mut diags =
-            engine::lint_files_with_project(&all_refs, &config, &project, Some(filter))?;
-        diags.extend(run_cross_file_rules(filter, &all_refs, &config));
-        (diags, project.clean_files_snapshot())
-    };
+        // The full pipeline emits every rule; keep the requested ones.
+        let requested: Vec<Diagnostic> = diagnostics
+            .into_iter()
+            .filter(|d| filter.iter().any(|id| id.as_str() == d.rule_id.as_ref()))
+            .collect();
 
-    // The full-pipeline branch emits every rule; narrow to what was requested.
-    let requested: Vec<Diagnostic> = diagnostics
-        .into_iter()
-        .filter(|d| filter.iter().any(|id| id.as_str() == d.rule_id.as_ref()))
-        .collect();
-
-    let after_overrides = apply_config_filters(requested, &config);
-    let after_suppressions =
-        ignore_comments::apply_to_all(after_overrides, &discovered, &clean_files);
+        let after_overrides = apply_config_filters(requested, config);
+        let clean_files = project.clean_files_snapshot();
+        after_suppressions.extend(ignore_comments::apply_to_all(
+            after_overrides,
+            files,
+            &clean_files,
+        ));
+    }
     let has_violations = !after_suppressions.is_empty();
 
     if should_emit_json {
-        report_diagnostics_json(&after_suppressions)?;
+        report_diagnostics_json(after_suppressions, &unanalyzed)?;
     } else {
-        report_diagnostics(&after_suppressions);
+        report_diagnostics(&after_suppressions, &unanalyzed);
     }
+    toolchain::refuse_unanalyzed(&unanalyzed)?;
     Ok(has_violations)
 }
 
@@ -671,12 +830,29 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     let mut timings = Timings::default();
     let t_total = Instant::now();
 
-    let mode = cli.scan_mode();
+    let mode = files::resolve_revisions(cli.scan_mode())?;
+    // A staged run judges the index; fixers edit the disk.
+    if cli.fix && matches!(mode, ScanMode::Staged) {
+        let what = "--fix edits the working tree, but --staged judges the index, so comply \
+                    judged nothing. Run `comply --fix` alone, stage what it changed, then run \
+                    `comply --staged`"
+            .to_owned();
+        return Err(toolchain::ToolchainError::Unusable { what }.into());
+    }
     let t_discovery = Instant::now();
-    let discovered = files::discover(&mode)?;
+    let (discovered, divergence) = files::discover(&mode)?;
+    hidden_rust::refuse(&mode, &discovered)?;
     timings.discovery = t_discovery.elapsed();
+    let changed = cli
+        .diff_only
+        .then(|| changed_lines::changed_lines(&mode))
+        .transpose()?;
+    // A deleted manifest may break one the change keeps.
+    let is_deleting = changed
+        .as_ref()
+        .is_some_and(|changed| !changed.deleted().is_empty());
 
-    if discovered.is_empty() {
+    if discovered.is_empty() && !is_deleting {
         if !cli.should_emit_json {
             println!("comply: no files to lint");
         } else {
@@ -689,18 +865,15 @@ fn lint_project(cli: &Cli) -> Result<bool> {
         return Ok(false);
     }
 
-    // Look for `comply.toml` starting from the first discovered file's
-    // directory rather than from `cwd`. This makes `comply some/path/x.ts`
-    // pick up `some/path/comply.toml` (or a parent's) without requiring
-    // the user to `cd` into the project first.
+    // Each file's `comply.toml` is the nearest one above it.
+    // So `comply some/path/x.ts` reads `some/path/comply.toml`.
+    // No `cd` into the project is needed.
     let t_config = Instant::now();
-    let config_anchor = discovered
-        .first()
-        .and_then(|f| f.path.parent())
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let config = Config::load_from(&config_anchor)?;
+    let groups = config_groups(&mode, discovered)?;
     timings.config = t_config.elapsed();
+    for (config, _) in &groups {
+        files::refuse_unindexed(divergence.as_ref(), &config.generated_dirs())?;
+    }
 
     // --fix runs the upstream fixers (oxlint --fix, cargo clippy
     // --fix) over the discovered files BEFORE the lint pass. After
@@ -709,33 +882,73 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     // architectural diagnostics no fixer can address.
     if cli.fix {
         let t_fix = Instant::now();
-        let runs = fix::apply_fixes(&discovered, &config)?;
+        let mut runs = 0_usize;
+        for (config, files) in &groups {
+            runs = runs.saturating_add(fix::apply_fixes(files, config, divergence.as_ref())?);
+        }
         timings.fix = t_fix.elapsed();
         eprintln!("comply: ran {runs} fixer(s); re-linting");
     }
 
-    let (diagnostics, clean_files) = collect_all_diagnostics(
-        &discovered,
-        &config,
-        &mut timings,
-        type_aware_rules_active(&discovered, &config),
-        cli.is_partial_scan(),
-    )?;
+    let mut after_suppressions = Vec::new();
+    let mut unanalyzed = Vec::new();
+    for (config, files) in &groups {
+        let (mut diagnostics, project) = collect_all_diagnostics(
+            files,
+            divergence.as_ref(),
+            config,
+            &mut timings,
+            type_aware_rules_active(files, config),
+            cli.is_partial_scan(),
+        )?;
+        name_as_discovered(&mut diagnostics, files);
+        unanalyzed.extend(project.unanalyzed_snapshot());
+        let after_overrides = apply_config_filters(diagnostics, config);
+        let clean_files = project.clean_files_snapshot();
+        after_suppressions.extend(ignore_comments::apply_to_all(
+            after_overrides,
+            files,
+            &clean_files,
+        ));
+    }
+    // Code the run executed must not change what it judged.
+    files::recheck(divergence.as_ref(), std::iter::empty())?;
+    let discovered: Vec<&SourceFile> = groups.iter().flat_map(|(_, files)| files).collect();
 
     let t_post = Instant::now();
-    let after_overrides = apply_config_filters(diagnostics, &config);
-    let mut after_suppressions =
-        ignore_comments::apply_to_all(after_overrides, &discovered, &clean_files);
     // Paths stay as discovered unless `--diff-only` makes them repo-relative.
     let mut paths_root = std::path::PathBuf::new();
-    if cli.diff_only {
-        let changed = changed_lines::changed_lines(&mode)?;
+    if let Some(changed) = &changed {
         paths_root = changed_lines::git_repo_root().unwrap_or(paths_root);
+        // comply names discovered paths from the working directory.
+        let base = std::env::current_dir().unwrap_or_default();
+        let scope: Vec<std::path::PathBuf> = discovered
+            .iter()
+            .map(|file| changed_lines::normalise_path(&file.path, &paths_root, &base))
+            .collect();
+        changed_lines::refuse_unread(&mode, &scope, changed)?;
         for diag in &mut after_suppressions {
-            let normalised = changed_lines::normalise_path(diag.path.as_ref(), &paths_root);
+            let normalised = changed_lines::normalise_path(diag.path.as_ref(), &paths_root, &base);
             diag.path = std::sync::Arc::from(normalised);
         }
-        changed_lines::retain_in_diff(&mut after_suppressions, &changed);
+        let measured = changed_lines::take_measured(&mut after_suppressions);
+        changed_lines::retain_in_diff(&mut after_suppressions, changed);
+        // A diff mode judges every file with one config.
+        if let Some((config, _)) = groups.first() {
+            let made =
+                changed_lines::judge_measured(&mode, &paths_root, changed, measured, config)?;
+            after_suppressions.extend(made);
+            let diff = Diff {
+                mode: &mode,
+                changed,
+                top: &paths_root,
+                cwd: &base,
+            };
+            let (made, notes) =
+                judge_kept_manifests(&diff, &discovered, config, divergence.as_ref())?;
+            unanalyzed.extend(notes);
+            after_suppressions.extend(made);
+        }
     }
     if cli.fix {
         let rewritten = fix::rewrite_copy(&mut after_suppressions, &paths_root);
@@ -743,6 +956,9 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     }
     timings.post = t_post.elapsed();
 
+    // A rule that read nothing would print a false verdict.
+    crate::index_view::refuse_unreadable()?;
+    crate::files::refuse_root_check_failure()?;
     let has_violations = !after_suppressions.is_empty();
 
     // Total is taken before the output step.
@@ -778,18 +994,20 @@ fn lint_project(cli: &Cli) -> Result<bool> {
                 }
                 _ => std::env::current_dir().unwrap_or_default(),
             };
-            tui::run(after_suppressions, sources, display_root, config.theme())?;
+            let theme = groups.first().and_then(|(config, _)| config.theme());
+            tui::run(after_suppressions, sources, display_root, theme)?;
         } else {
-            println!("comply: all clear");
+            report_diagnostics(&after_suppressions, &unanalyzed);
         }
     } else if cli.should_emit_json {
-        report_diagnostics_json(&after_suppressions)?;
+        report_diagnostics_json(after_suppressions, &unanalyzed)?;
     } else {
-        report_diagnostics(&after_suppressions);
+        report_diagnostics(&after_suppressions, &unanalyzed);
     }
     if cli.timings {
         print_timings(&timings);
     }
+    toolchain::refuse_unanalyzed(&unanalyzed)?;
     Ok(has_violations)
 }
 
@@ -811,14 +1029,224 @@ fn is_exempt_barrel_entry_point(
         || project.is_declared_entry_barrel(diagnostic.path.as_ref())
 }
 
+/// The discovered files, grouped by the `comply.toml` above them.
+/// A path scan judges each group with its own.
+/// A git scope keeps one group and refuses foreign files.
+fn config_groups(
+    mode: &ScanMode,
+    discovered: Vec<SourceFile>,
+) -> Result<Vec<(Config, Vec<SourceFile>)>> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let anchor = |file: &SourceFile| {
+        file.path
+            .parent()
+            .map_or_else(|| cwd.clone(), std::path::Path::to_path_buf)
+    };
+    if !matches!(mode, ScanMode::All(_)) {
+        // A file under the working directory picks the config first.
+        let is_below = |file: &&SourceFile| {
+            let is_above = file.path.starts_with("..") || file.path.is_absolute();
+            !is_above
+        };
+        let first = discovered
+            .iter()
+            .find(is_below)
+            .or(discovered.first())
+            .map_or_else(|| cwd.clone(), anchor);
+        let config = Config::load_from(&first)?;
+        files::refuse_foreign_configs(mode, &discovered, config.dir())?;
+        return Ok(vec![(config, discovered)]);
+    }
+    let mut governing: FxHashMap<std::path::PathBuf, Option<std::path::PathBuf>> =
+        FxHashMap::default();
+    let mut groups: Vec<(Option<std::path::PathBuf>, Config, Vec<SourceFile>)> = Vec::new();
+    for file in discovered {
+        let dir = anchor(&file);
+        let home = governing
+            .entry(dir.clone())
+            .or_insert_with(|| config::find_comply_toml(&dir).map(|path| canonical(&path)))
+            .clone();
+        match groups.iter_mut().find(|(seen, _, _)| *seen == home) {
+            Some((_, _, files)) => files.push(file),
+            None => groups.push((home, Config::load_from(&dir)?, vec![file])),
+        }
+    }
+    let groups = groups.into_iter().map(|(_, config, files)| (config, files));
+    Ok(groups.collect())
+}
+
+/// Names each finding's file as the scan found it.
+/// Tools such as clippy name it in full instead.
+fn name_as_discovered(diagnostics: &mut [Diagnostic], files: &[SourceFile]) {
+    let shown: FxHashSet<&std::path::Path> = files.iter().map(|f| f.path.as_path()).collect();
+    let is_renamed = |diag: &&mut Diagnostic| !shown.contains(diag.path.as_ref());
+    let mut renamed = diagnostics.iter_mut().filter(is_renamed).peekable();
+    if renamed.peek().is_none() {
+        return;
+    }
+    let found: FxHashMap<std::path::PathBuf, &std::path::Path> = files
+        .iter()
+        .map(|file| (canonical(&file.path), file.path.as_path()))
+        .collect();
+    for diag in renamed {
+        if let Some(path) = found.get(&canonical(&diag.path)) {
+            diag.path = std::sync::Arc::from(*path);
+        }
+    }
+}
+
+/// The directory a walk up from `file` starts in.
+fn walk_start<'a>(file: &'a std::path::Path, cwd: &'a std::path::Path) -> &'a std::path::Path {
+    let parent = file.parent().unwrap_or(std::path::Path::new("."));
+    if parent.as_os_str().is_empty() {
+        cwd
+    } else {
+        parent
+    }
+}
+
+/// The package above `start`: its nearest `package.json`, else `.git`.
+fn package_root(start: &std::path::Path) -> std::path::PathBuf {
+    let root = crate::project::walk_up_finding(start, "package.json")
+        .or_else(|| crate::project::walk_up_finding(start, ".git"))
+        .unwrap_or_else(|| start.to_path_buf());
+    if root.as_os_str().is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        root
+    }
+}
+
+/// The most package roots one partial scan covers.
+/// Each costs a walk of its whole package.
+const PACKAGE_ROOTS: usize = 16;
+
+/// A package root, and the path it was found as.
+struct PackageRoot<'a> {
+    found_as: std::path::PathBuf,
+    files: Vec<&'a SourceFile>,
+}
+
+/// Whether cross-file rules judge `file`, so its root is walked.
+/// A JSON file counts when it holds Kubernetes objects.
+fn places_root(file: &SourceFile) -> bool {
+    if file.language.is_judged_across_files() {
+        return true;
+    }
+    let is_json = file.language == Language::Json;
+    is_json
+        && crate::index_view::read(&file.path).is_ok_and(|bytes| {
+            let facts = crate::project::k8s_index::FileExtract::of(&file.path, &bytes);
+            facts != crate::project::k8s_index::FileExtract::default()
+        })
+}
+
+/// The package roots of `files`, keyed by canonical path.
+/// Past [`PACKAGE_ROOTS`] roots, the scan is refused.
+/// An uncovered root would pass unjudged.
+fn package_roots<'a>(
+    files: &[&'a SourceFile],
+    cwd: &std::path::Path,
+) -> Result<std::collections::BTreeMap<std::path::PathBuf, PackageRoot<'a>>> {
+    let mut roots: std::collections::BTreeMap<std::path::PathBuf, PackageRoot<'a>> =
+        std::collections::BTreeMap::new();
+    for file in files {
+        let found_as = package_root(walk_start(&file.path, cwd));
+        roots
+            .entry(canonical(&found_as))
+            .or_insert_with(|| PackageRoot {
+                found_as,
+                files: Vec::new(),
+            })
+            .files
+            .push(file);
+    }
+    if roots.len() > PACKAGE_ROOTS {
+        let what = format!(
+            "this change spans {} package roots, and a partial scan covers at most \
+             {PACKAGE_ROOTS}. Commit the packages in smaller sets, or scan the tree with \
+             `comply .`",
+            roots.len()
+        );
+        return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+    }
+    Ok(roots)
+}
+
+/// The files of each `changed` file's package root.
+/// Cross-file rules judge a change against its own package.
+/// Only a file they judge has its root walked.
+/// `places_root` says which files they judge.
+fn index_files(
+    changed: &[SourceFile],
+    places_root: impl Fn(&SourceFile) -> bool,
+    cwd: &std::path::Path,
+    divergence: Option<&files::Divergence>,
+) -> Result<Vec<SourceFile>> {
+    let judged: Vec<&SourceFile> = changed.iter().filter(|file| places_root(file)).collect();
+    let mut seen: FxHashSet<std::path::PathBuf> = FxHashSet::default();
+    let mut indexed = Vec::new();
+    let mut pruned = std::collections::BTreeSet::new();
+    for root in package_roots(&judged, cwd)?.into_values() {
+        let top = canonical(&root.found_as);
+        let ancestors = root
+            .files
+            .iter()
+            .filter_map(|file| files::pruned_ancestor(&top, &canonical(&file.path)));
+        pruned.extend(ancestors);
+        // Nested roots overlap; a file joins once.
+        let walked = files::walk(&root.found_as, divergence)?;
+        indexed.extend(
+            walked
+                .into_iter()
+                .filter(|file| seen.insert(canonical(&file.path))),
+        );
+    }
+    // Index the pruned directory of each changed file.
+    if pruned.len() > PACKAGE_ROOTS {
+        let what = format!(
+            "this change spans {} directories the walk skips, and a partial scan \
+             covers at most {PACKAGE_ROOTS}. Commit them in smaller sets",
+            pruned.len()
+        );
+        return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+    }
+    for dir in pruned {
+        let walked = files::walk(&dir, divergence)?;
+        indexed.extend(
+            walked
+                .into_iter()
+                .filter(|file| seen.insert(canonical(&file.path))),
+        );
+    }
+    // The other changed files still place the project root.
+    let others = changed
+        .iter()
+        .filter(|file| seen.insert(canonical(&file.path)))
+        .map(|file| SourceFile {
+            path: file.path.clone(),
+            language: file.language,
+        });
+    indexed.extend(others);
+    // Walks yield `./src/…` or absolute paths; changed files are `src/…`.
+    // Rules compare paths by name, so all take one form.
+    let named = indexed.into_iter().map(|file| SourceFile {
+        path: files::named_from(cwd, &file.path),
+        language: file.language,
+    });
+    Ok(named.collect())
+}
+
 /// Apply every linter (oxlint + custom rules) and collect diagnostics.
+/// The project also returned holds the run's notes.
 fn collect_all_diagnostics(
     discovered: &[SourceFile],
+    divergence: Option<&files::Divergence>,
     config: &Config,
     timings: &mut Timings,
     type_aware: bool,
     is_partial: bool,
-) -> Result<(Vec<Diagnostic>, FxHashSet<std::path::PathBuf>)> {
+) -> Result<(Vec<Diagnostic>, std::sync::Arc<crate::project::ProjectCtx>)> {
     let by_lang = partition_by_language(discovered);
     let mut diagnostics = Vec::with_capacity(discovered.len());
 
@@ -827,38 +1255,14 @@ fn collect_all_diagnostics(
     // a complete import index, so walk the full project tree for the
     // ProjectCtx when running a partial scan.
     let full_project_files: Vec<SourceFile>;
+    let cwd = std::env::current_dir().unwrap_or_default();
     let index_refs: Vec<&SourceFile> = if is_partial {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let start = discovered
-            .first()
-            .map(|f| {
-                let p = f.path.parent().unwrap_or(std::path::Path::new("."));
-                if p.as_os_str().is_empty() { &cwd } else { p }
-            })
-            .unwrap_or(&cwd);
-        let root = crate::project::walk_up_finding(start, "package.json")
-            .or_else(|| crate::project::walk_up_finding(start, ".git"))
-            .unwrap_or_else(|| start.to_path_buf());
-        let root = if root.as_os_str().is_empty() {
-            std::path::PathBuf::from(".")
-        } else {
-            root
-        };
-        full_project_files = files::discover(&cli::ScanMode::All(root))?;
+        full_project_files = index_files(discovered, places_root, &cwd, divergence)?;
         full_project_files.iter().collect()
     } else {
         full_project_files = Vec::new();
         discovered.iter().collect()
     };
-    let type_program_ts: Vec<&SourceFile> = if is_partial && type_aware {
-        full_project_files
-            .iter()
-            .filter(|f| f.language.is_typescript_family())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
     let linted: Vec<std::path::PathBuf> = if is_partial {
         discovered
             .iter()
@@ -907,12 +1311,13 @@ fn collect_all_diagnostics(
                     &project,
                     timings,
                     type_aware,
-                    &type_program_ts,
+                    is_partial,
                 )?);
             }
             if !by_lang.rs.is_empty() {
                 diags.extend(lint_rust(
                     &by_lang.rs,
+                    divergence,
                     config,
                     &project,
                     timings,
@@ -923,7 +1328,7 @@ fn collect_all_diagnostics(
                 let t = Instant::now();
                 let vue_diags =
                     engine::lint_files_with_project(&by_lang.vue, config, &project, None)?;
-                timings.engine_vue = t.elapsed();
+                timings.engine_vue = timings.engine_vue.saturating_add(t.elapsed());
                 diags.extend(vue_diags);
             }
             if !by_lang.json.is_empty() {
@@ -996,7 +1401,8 @@ fn collect_all_diagnostics(
             .chain(func_dup_diags)
             .filter(|d| scanned.contains(&*d.path)),
     );
-    timings.clones = clones_elapsed;
+    // Each `comply.toml` group adds its own time.
+    timings.clones = timings.clones.saturating_add(clones_elapsed);
 
     if project.has_framework("drizzle") {
         diagnostics.retain(|d| {
@@ -1007,8 +1413,171 @@ fn collect_all_diagnostics(
 
     diagnostics.retain(|d| !is_exempt_barrel_entry_point(d, &project));
 
-    let clean_files = project.clean_files_snapshot();
-    Ok((diagnostics, clean_files))
+    report_unlinted(&project);
+    Ok((diagnostics, project))
+}
+
+/// What `--diff-only` reads of the change.
+struct Diff<'a> {
+    /// The scan mode, which names the base side.
+    mode: &'a ScanMode,
+    /// The lines and files the change touches.
+    changed: &'a changed_lines::ChangedLines,
+    /// The repository root.
+    top: &'a std::path::Path,
+    /// The directory discovered paths start from.
+    cwd: &'a std::path::Path,
+}
+
+/// Findings from the root, then the files left unanalyzed.
+type Judged = (Vec<Diagnostic>, Vec<(std::path::PathBuf, String)>);
+
+/// Linked findings the change makes in files it keeps.
+/// Moved index facts alone can make one.
+/// A finding the base also gives is old.
+fn judge_kept_manifests(
+    diff: &Diff,
+    discovered: &[&SourceFile],
+    config: &Config,
+    divergence: Option<&files::Divergence>,
+) -> Result<Judged> {
+    let linked = diff.changed.linked_rules();
+    let moved = if linked.is_empty() {
+        Vec::new()
+    } else {
+        moved_manifests(diff, discovered)?
+    };
+    if moved.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let rel = |path: &std::path::Path| changed_lines::normalise_path(path, diff.top, diff.cwd);
+    let deleted: FxHashSet<&std::path::Path> = diff
+        .changed
+        .deleted()
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .collect();
+    // Each moved file holds or held objects. It places its root.
+    // A deleted file places its root. It holds nothing.
+    let mut manifests: Vec<(std::path::PathBuf, SourceFile)> =
+        index_files(&moved, |_| true, diff.cwd, divergence)?
+            .into_iter()
+            .filter(|file| matches!(file.language, Language::Yaml | Language::Json))
+            .map(|file| (rel(&file.path), file))
+            .filter(|(path, _)| !deleted.contains(path.as_path()))
+            .collect();
+    // Both indexes read their files in one order.
+    manifests.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let manifest_refs: Vec<&SourceFile> = manifests.iter().map(|(_, file)| file).collect();
+    let index = crate::project::k8s_index::K8sIndex::build(&manifest_refs);
+    let head = std::sync::Arc::new(crate::project::ProjectCtx::with_k8s_index(index));
+    let indexed: FxHashSet<std::path::PathBuf> = manifests
+        .iter()
+        .map(|(path, _)| path.clone())
+        .chain(diff.changed.deleted().iter().cloned())
+        .collect();
+    let touched: FxHashSet<std::path::PathBuf> = discovered
+        .iter()
+        .map(|file| rel(&file.path))
+        .chain(diff.changed.deleted().iter().cloned())
+        .collect();
+    let kept: Vec<SourceFile> = manifests
+        .into_iter()
+        .filter(|(path, _)| !touched.contains(path))
+        .map(|(_, file)| file)
+        .collect();
+    let refs: Vec<&SourceFile> = kept.iter().collect();
+    let found = engine::lint_files_with_project(&refs, config, &head, Some(linked.as_slice()))?;
+    report_unlinted(&head);
+    let found = apply_config_filters(found, config);
+    let found = ignore_comments::apply_to_all(found, &kept, &head.clean_files_snapshot());
+    let mut notes = head.unanalyzed_snapshot();
+    if found.is_empty() {
+        return Ok((found, notes));
+    }
+    // The base side judges the flagged files again.
+    let is_indexed = |path: &std::path::Path| {
+        let language = Language::from_path(path);
+        indexed.contains(path)
+            && language.is_some_and(crate::project::k8s_index::is_manifest_language)
+    };
+    let base = changed_lines::base_files(diff.mode, diff.top, is_indexed)?;
+    let index = crate::project::k8s_index::K8sIndex::from_sources(&base);
+    let before_ctx = std::sync::Arc::new(crate::project::ProjectCtx::with_k8s_index(index));
+    let flagged: FxHashSet<&std::path::Path> =
+        found.iter().map(|diag| diag.path.as_ref()).collect();
+    let rejudged: Vec<&SourceFile> = kept
+        .iter()
+        .filter(|file| flagged.contains(file.path.as_path()))
+        .collect();
+    let before =
+        engine::lint_files_with_project(&rejudged, config, &before_ctx, Some(linked.as_slice()))?;
+    notes.extend(before_ctx.unanalyzed_snapshot());
+    let key = |diag: &Diagnostic| {
+        let path = diag.path.clone();
+        (diag.rule_id.clone(), path, diag.line, diag.message.clone())
+    };
+    let known: FxHashSet<_> = before.iter().map(key).collect();
+    let made = found
+        .into_iter()
+        .filter(|diag| !known.contains(&key(diag)))
+        .map(|mut diag| {
+            diag.path = std::sync::Arc::from(rel(&diag.path));
+            diag
+        })
+        .collect();
+    Ok((made, notes))
+}
+
+/// The changed manifest files whose index facts move.
+/// A deleted file moves the facts it held.
+fn moved_manifests(diff: &Diff, discovered: &[&SourceFile]) -> Result<Vec<SourceFile>> {
+    use crate::project::k8s_index::FileExtract;
+    let rel = |path: &std::path::Path| changed_lines::normalise_path(path, diff.top, diff.cwd);
+    let mut facts: FxHashMap<std::path::PathBuf, FileExtract> = FxHashMap::default();
+    for file in discovered
+        .iter()
+        .filter(|file| crate::project::k8s_index::is_manifest_language(file.language))
+    {
+        let bytes = crate::index_view::read(&file.path)?;
+        facts.insert(rel(&file.path), FileExtract::of(&file.path, &bytes));
+    }
+    for path in diff.changed.deleted() {
+        facts.insert(path.clone(), FileExtract::default());
+    }
+    if facts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = changed_lines::base_files(diff.mode, diff.top, |path| facts.contains_key(path))?;
+    let before: FxHashMap<std::path::PathBuf, FileExtract> = base
+        .iter()
+        .map(|(path, bytes)| (path.clone(), FileExtract::of(path, bytes)))
+        .collect();
+    let empty = FileExtract::default();
+    Ok(facts
+        .iter()
+        .filter(|(path, now)| before.get(*path).unwrap_or(&empty) != *now)
+        .filter_map(|(path, _)| {
+            let language = Language::from_path(path)?;
+            let path = diff.top.join(path);
+            Some(SourceFile { path, language })
+        })
+        .collect())
+}
+
+/// Names the files the engine held back, grouped by why.
+/// Each group names twenty files at most.
+fn report_unlinted(project: &crate::project::ProjectCtx) {
+    let snapshot = project.unlinted_snapshot();
+    let mut by_why: std::collections::BTreeMap<&str, Vec<&std::path::Path>> =
+        std::collections::BTreeMap::new();
+    for (path, why) in &snapshot {
+        by_why.entry(why).or_default().push(path);
+    }
+    for (why, paths) in by_why {
+        let names = toolchain::named_paths(&paths, toolchain::NAMED_FILES);
+        eprintln!("comply: {} file(s) {why}, not linted:{names}", paths.len());
+    }
 }
 
 /// Drop subprocess diagnostics (oxlint, clippy) the user disabled: the
@@ -1043,21 +1612,22 @@ fn require_linter(
 /// and naming concerns that clippy doesn't model.
 fn lint_rust(
     rs_files: &[&SourceFile],
+    divergence: Option<&files::Divergence>,
     config: &Config,
     project: &std::sync::Arc<crate::project::ProjectCtx>,
     timings: &mut Timings,
     is_partial: bool,
 ) -> Result<Vec<Diagnostic>> {
-    // clippy and cargo-shear each back Rust rules; neither is
-    // optional, since a missing one would silently under-report. Refuse to run
-    // rather than report a false "clean".
+    // Both passes start cargo, which reads every cargo config.
+    // A config hiding findings is refused before either starts.
+    // A FIFO include would block cargo forever.
+    clippy::refuse_hiding_cargo_configs()?;
+    clippy::refuse_hiding_manifests(rs_files)?;
+    // clippy and cargo-shear each back Rust rules.
+    // A missing one is refused, never a false "clean".
+    // Each workspace's toolchain must hold clippy when it runs.
     require_linter(
-        clippy::is_available(),
-        "cargo clippy is required to lint Rust but was not found",
-        "rustup component add clippy",
-    )?;
-    require_linter(
-        cargo_shear::is_available(),
+        cargo_shear::is_available()?,
         "cargo shear is required to lint Rust but was not found",
         "cargo install cargo-shear",
     )?;
@@ -1077,16 +1647,27 @@ fn lint_rust(
     // can feed phase durations back into `Timings` after the join.
     type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
 
+    let unanalyzed = if is_partial {
+        crate::toolchain::Unanalyzed::Refuse
+    } else {
+        crate::toolchain::Unanalyzed::Note(project)
+    };
     let clippy_phase = || -> PhaseOut {
         let t = Instant::now();
         (
-            clippy::lint_files(rs_files, config, is_partial),
+            clippy::lint_files(
+                rs_files,
+                config,
+                project.import_index(),
+                unanalyzed,
+                divergence,
+            ),
             t.elapsed(),
         )
     };
     let shear_phase = || -> PhaseOut {
         let t = Instant::now();
-        (cargo_shear::lint_files(rs_files), t.elapsed())
+        (cargo_shear::lint_files(rs_files, divergence), t.elapsed())
     };
     let project2 = std::sync::Arc::clone(project);
     let engine_phase = || -> PhaseOut {
@@ -1105,15 +1686,15 @@ fn lint_rust(
     let mut diagnostics = Vec::new();
 
     let (clippy_res, clippy_dur) = clippy_out;
-    timings.clippy = clippy_dur;
+    timings.clippy = timings.clippy.saturating_add(clippy_dur);
     diagnostics.extend(clippy_res?);
 
     let (shear_res, shear_dur) = shear_out;
-    timings.cargo_shear = shear_dur;
+    timings.cargo_shear = timings.cargo_shear.saturating_add(shear_dur);
     diagnostics.extend(shear_res?);
 
     let (engine_res, engine_dur) = engine_out;
-    timings.engine_rs = engine_dur;
+    timings.engine_rs = timings.engine_rs.saturating_add(engine_dur);
     diagnostics.extend(engine_res?);
 
     Ok(diagnostics)
@@ -1161,30 +1742,32 @@ fn lint_typescript(
     project: &std::sync::Arc<crate::project::ProjectCtx>,
     timings: &mut Timings,
     type_aware: bool,
-    type_program_ts: &[&SourceFile],
+    is_partial: bool,
 ) -> Result<Vec<Diagnostic>> {
-    // oxlint is not optional: it backs comply's TS/JS lints, so a missing
-    // oxlint would silently under-report. Refuse to run rather than report a
-    // false "clean".
-    require_linter(
-        oxlint::is_available(),
-        "oxlint is required to lint TypeScript/JavaScript but was not found",
-        "npm install -g oxlint oxlint-tsgolint",
-    )?;
+    // oxlint backs the TS/JS lints, from a build comply pins.
+    // Without one for this machine, comply refuses to run.
+    // A lockfile naming an unpinned release fails later, in `oxlint`.
+    if !oxlint::is_available() {
+        return Err(toolchain::ToolchainError::Unusable {
+            what: "comply pins no oxlint build for this machine.\n\
+                   comply runs on macOS and Linux (glibc), x64 and arm64"
+                .to_owned(),
+        }
+        .into());
+    }
 
     type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
 
-    let type_program_opt: Option<&[&SourceFile]> = if type_program_ts.is_empty() {
-        None
+    let unanalyzed = if is_partial {
+        crate::toolchain::Unanalyzed::Refuse
     } else {
-        Some(type_program_ts)
+        crate::toolchain::Unanalyzed::Note(project)
     };
-
     let project2 = std::sync::Arc::clone(project);
     let oxlint_phase = || -> PhaseOut {
         let t = Instant::now();
         (
-            oxlint::lint_files(ts_files, config, project, type_aware, type_program_opt),
+            oxlint::lint_files(ts_files, config, project, type_aware, unanalyzed),
             t.elapsed(),
         )
     };
@@ -1201,11 +1784,11 @@ fn lint_typescript(
     let mut diagnostics = Vec::new();
 
     let (oxlint_res, oxlint_dur) = oxlint_out;
-    timings.oxlint = oxlint_dur;
+    timings.oxlint = timings.oxlint.saturating_add(oxlint_dur);
     diagnostics.extend(oxlint_res?);
 
     let (engine_res, engine_dur) = engine_out;
-    timings.engine_ts = engine_dur;
+    timings.engine_ts = timings.engine_ts.saturating_add(engine_dur);
     diagnostics.extend(engine_res?);
 
     // Type-aware sidecar phase: only when a rule still needs it. Drives a
@@ -1214,7 +1797,7 @@ fn lint_typescript(
     if type_aware {
         let t = Instant::now();
         let res = typeaware::lint_files(ts_files, config);
-        timings.type_aware = t.elapsed();
+        timings.type_aware = timings.type_aware.saturating_add(t.elapsed());
         diagnostics.extend(res?);
     }
 
@@ -1227,8 +1810,12 @@ fn lint_typescript(
 /// humans get code context and remediation inline. Piped or redirected
 /// stdout (CI, grep, editors parsing output) keeps the ESLint-like form so
 /// existing pipelines continue to work untouched.
-fn report_diagnostics(diagnostics: &[Diagnostic]) {
+fn report_diagnostics(diagnostics: &[Diagnostic], unanalyzed: &[(std::path::PathBuf, String)]) {
     if diagnostics.is_empty() {
+        // A run that left a file unanalyzed is never clear.
+        if !unanalyzed.is_empty() {
+            return;
+        }
         println!("comply: all clear");
         return;
     }
@@ -1247,8 +1834,21 @@ fn report_diagnostics(diagnostics: &[Diagnostic]) {
 
 /// Print diagnostics as a JSON array — nothing else on stdout so editors
 /// and CI tools can pipe the output directly into a parser.
-fn report_diagnostics_json(diagnostics: &[Diagnostic]) -> Result<()> {
-    let json = output::format_json(diagnostics)?;
+/// Each unanalyzed file adds a `comply-unanalyzed` entry.
+fn report_diagnostics_json(
+    mut diagnostics: Vec<Diagnostic>,
+    unanalyzed: &[(std::path::PathBuf, String)],
+) -> Result<()> {
+    diagnostics.extend(unanalyzed.iter().map(|(path, why)| Diagnostic {
+        path: std::sync::Arc::from(path.as_path()),
+        line: 1,
+        column: 1,
+        rule_id: "comply-unanalyzed".into(),
+        message: why.clone(),
+        severity: diagnostic::Severity::Error,
+        span: None,
+    }));
+    let json = output::format_json(&diagnostics)?;
     println!("{json}");
     Ok(())
 }

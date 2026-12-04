@@ -16,7 +16,7 @@ const SECRET_NEEDLES: &[&str] = &[
     "PRIVATE_KEY",
 ];
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
@@ -28,9 +28,7 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
         let Some(section_pair) = y::find_pair(node, source, section) else { continue; };
         let Some(value) = y::pair_value_node(section_pair) else { continue; };
         let Some(mapping) = y::as_mapping(value) else { continue; };
-        let mut cursor = mapping.walk();
-        for child in mapping.named_children(&mut cursor) {
-            if child.kind() != "block_mapping_pair" { continue; }
+        for child in y::mapping_pairs(mapping) {
             let Some(key) = y::pair_key_text(child, source) else { continue; };
             if is_secret_key(&key) {
                 diagnostics.push(Diagnostic::at_node(

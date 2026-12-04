@@ -182,7 +182,7 @@ fn is_declaration_file(path: &std::path::Path) -> bool {
 }
 
 fn is_generated_file(path: &std::path::Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Ok(content) = crate::index_view::read_to_string(path) else {
         return false;
     };
     let mut end = content.len().min(2048);
@@ -207,7 +207,7 @@ fn is_flow_source(path: &std::path::Path) -> bool {
     if !is_js {
         return false;
     }
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Ok(content) = crate::index_view::read_to_string(path) else {
         return false;
     };
     // Flow's pragma lives in the first comment. Scan only the leading lines and
@@ -271,13 +271,13 @@ fn companion_declaration_paths(src: &std::path::Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
     if let Some(sibling) = sibling_declaration_path(src)
-        && sibling.is_file()
+        && crate::index_view::is_file(&sibling)
     {
         paths.push(sibling);
     }
 
     if let Some(types) = package_types_declaration_path(src)
-        && types.is_file()
+        && crate::index_view::is_file(&types)
         && !paths.contains(&types)
     {
         paths.push(types);
@@ -307,8 +307,8 @@ fn package_types_declaration_path(src: &std::path::Path) -> Option<PathBuf> {
     let mut dir = src.parent();
     while let Some(d) = dir {
         let manifest = d.join("package.json");
-        if manifest.is_file() {
-            let raw = std::fs::read_to_string(&manifest).ok()?;
+        if crate::index_view::is_file(&manifest) {
+            let raw = crate::index_view::read_to_string(&manifest).ok()?;
             let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
             let types = json
                 .get("types")

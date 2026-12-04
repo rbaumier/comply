@@ -3,9 +3,8 @@
 mod text;
 
 use crate::diagnostic::Severity;
-use crate::files::Language;
 use crate::rules::RuleDef;
-use crate::rules::backend::Backend;
+use crate::rules::backend::FindingScope;
 use crate::rules::meta::RuleMeta;
 
 pub const META: RuleMeta = RuleMeta {
@@ -23,6 +22,6 @@ pub const META: RuleMeta = RuleMeta {
 pub fn register() -> RuleDef {
     RuleDef {
         meta: META,
-        backends: vec![(Language::Yaml, Backend::TreeSitter(Box::new(text::Check)))],
+        backends: crate::rules::yaml_k8s_helpers::manifest_backends(FindingScope::Linked(crate::project::k8s_index::POD_TEMPLATE_KINDS), || text::Check),
     }
 }

@@ -14,8 +14,6 @@
 //!    reached through `inherits = "…"` count, so a manifest that defines the
 //!    settings once on a base profile and inherits them is fine.
 
-use std::path::Path;
-
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 
@@ -219,28 +217,19 @@ fn unquote(value: &str) -> &str {
     value.trim_matches(['"', '\''])
 }
 
-/// True when a `Cargo.toml` sits in an ancestor directory of this manifest,
-/// still inside the project — the mark of a workspace member listed by a root
-/// above it. Without a known project root the walk is skipped rather than left
-/// to escape into the user's home directory.
+/// Whether a `Cargo.toml` sits above this manifest.
+/// That marks a member of a workspace above.
+/// The search stops where the workspace search does.
 fn has_ancestor_manifest(ctx: &CheckCtx) -> bool {
-    let Some(root) = ctx.project.project_root.as_deref() else {
+    let Ok(manifest) = std::path::absolute(ctx.path) else {
         return false;
     };
-    let Some(manifest_dir) = ctx.path.parent() else {
+    let Some(manifest_dir) = manifest.parent() else {
         return false;
     };
-    let mut candidate: Option<&Path> = manifest_dir.parent();
-    while let Some(directory) = candidate {
-        if !directory.starts_with(root) {
-            return false;
-        }
-        if directory.join("Cargo.toml").is_file() {
-            return true;
-        }
-        candidate = directory.parent();
-    }
-    false
+    crate::files::ancestors_in_scan(manifest_dir)
+        .skip(1)
+        .any(|dir| crate::index_view::is_file(&dir.join("Cargo.toml")))
 }
 
 #[cfg(test)]

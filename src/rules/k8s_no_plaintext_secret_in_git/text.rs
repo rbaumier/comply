@@ -7,7 +7,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
@@ -17,7 +17,7 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     }
     for key in ["data", "stringData"] {
         let Some(pair) = y::find_pair(node, source, key) else { continue; };
-        if has_any_child_pair(pair, source) {
+        if has_any_child_pair(pair) {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
                 &pair,
@@ -29,19 +29,10 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     }
 }
 
-/// True when the pair's value is a block/flow mapping containing at least
-/// one `block_mapping_pair` child.
-fn has_any_child_pair(pair: tree_sitter::Node, _source: &[u8]) -> bool {
-    let Some(value) = y::pair_value_node(pair) else {
-        return false;
-    };
-    let Some(mapping) = y::as_mapping(value) else {
-        return false;
-    };
-    let mut cursor = mapping.walk();
-    mapping
-        .named_children(&mut cursor)
-        .any(|c| c.kind() == "block_mapping_pair")
+/// Whether `pair` holds a mapping with at least one pair.
+fn has_any_child_pair(pair: tree_sitter::Node) -> bool {
+    let mapping = y::pair_value_node(pair).and_then(y::as_mapping);
+    mapping.is_some_and(|mapping| !y::mapping_pairs(mapping).is_empty())
 }
 
 

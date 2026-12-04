@@ -10,16 +10,10 @@ fn file_is_layout(path: &std::path::Path) -> bool {
 }
 
 fn dir_has_layout(dir: &std::path::Path) -> bool {
-    let Ok(read) = std::fs::read_dir(dir) else {
+    let Ok(read) = crate::index_view::read_dir(dir) else {
         return true;
     };
-    for entry in read.flatten() {
-        let p = entry.path();
-        if file_is_layout(&p) {
-            return true;
-        }
-    }
-    false
+    read.iter().any(|p| file_is_layout(p))
 }
 
 pub struct Check;

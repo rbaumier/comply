@@ -18,11 +18,19 @@
 ///
 /// The visitor receives the current node by value (cheap — `Node` is a
 /// pointer pair) and decides whether to record a diagnostic for it.
-pub fn walk_tree<F>(tree: &tree_sitter::Tree, mut visit: F)
+pub fn walk_tree<F>(tree: &tree_sitter::Tree, visit: F)
 where
     F: FnMut(tree_sitter::Node),
 {
-    let mut cursor = tree.walk();
+    walk_node(tree.root_node(), visit);
+}
+
+/// [`walk_tree`] from `root` down, `root` included.
+pub fn walk_node<F>(root: tree_sitter::Node, mut visit: F)
+where
+    F: FnMut(tree_sitter::Node),
+{
+    let mut cursor = root.walk();
     loop {
         let node = cursor.node();
 

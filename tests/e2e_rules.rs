@@ -45,6 +45,64 @@ fn multiple_violations_are_all_reported() {
         .stdout(predicate::str::contains("no-generic-names"));
 }
 
+/// An autoscaler, labelled, whose `scaleTargetRef` names a Deployment.
+const AUTOSCALER: &str = "\
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: app
+  namespace: prod
+  labels:
+    app.kubernetes.io/name: app
+    app.kubernetes.io/instance: app
+spec:
+  minReplicas: 2
+  maxReplicas: 4
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: app
+";
+
+// A reference is no object. Only the autoscaler is judged.
+#[test]
+fn a_reference_to_an_object_is_not_judged_as_one() {
+    let (_dir, path) = write_ts_file("hpa.yaml", AUTOSCALER);
+    common::comply()
+        .arg(&path)
+        .assert()
+        .stdout(predicate::str::contains("[k8s-hpa-min-three-replicas]"))
+        .stdout(predicate::str::contains("[k8s-min-replicas-two]").not())
+        .stdout(predicate::str::contains("[k8s-require-standard-labels]").not())
+        .stdout(predicate::str::contains("[k8s-rolling-update-zero-unavailable]").not());
+}
+
+/// A list holding a Deployment that sets no replicas.
+const DEPLOYMENT_LIST: &str = "\
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: app
+      namespace: prod
+    spec:
+      template:
+        spec:
+          containers: []
+";
+
+// An embedded object carries metadata, so it stays judged.
+#[test]
+fn an_object_embedded_in_a_list_is_still_judged() {
+    let (_dir, path) = write_ts_file("list.yaml", DEPLOYMENT_LIST);
+    common::comply()
+        .arg(&path)
+        .assert()
+        .stdout(predicate::str::contains("[k8s-min-replicas-two]"));
+}
+
 #[test]
 fn nginx_add_header_without_always_is_reported_only_in_nginx_files() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -118,11 +176,10 @@ const FRENCH_PAGE: &str =
 #[test]
 fn french_copy_rules_are_off_by_default() {
     let (dir, path) = write_ts_file("Page.tsx", FRENCH_PAGE);
-    std::fs::write(
-        dir.path().join("comply.toml"),
+    common::config_without_type_aware_rules(
+        dir.path(),
         "[rules.banned-copy-words]\nbanned = [\"d\u{e9}sol\u{e9}\"]\n",
-    )
-    .expect("write comply.toml");
+    );
     common::comply()
         .current_dir(dir.path())
         .arg(&path)
@@ -136,13 +193,12 @@ fn french_copy_rules_are_off_by_default() {
 #[test]
 fn french_copy_rules_report_once_enabled() {
     let (dir, path) = write_ts_file("Page.tsx", FRENCH_PAGE);
-    std::fs::write(
-        dir.path().join("comply.toml"),
+    common::config_without_type_aware_rules(
+        dir.path(),
         "[rules.french-nbsp-before-punctuation]\ndisabled = false\n\
          [rules.banned-copy-words]\ndisabled = false\nbanned = [\"d\u{e9}sol\u{e9}\"]\n\
          [rules.copy-apostrophe-style]\ndisabled = false\n",
-    )
-    .expect("write comply.toml");
+    );
     common::comply()
         .current_dir(dir.path())
         .arg(&path)
@@ -193,6 +249,7 @@ include_packages = true
 #[test]
 fn runtime_idiom_rules_are_opt_in_and_configurable() {
     let dir = tempfile::TempDir::new().unwrap();
+    common::without_type_aware_rules(dir.path());
     let write = |name: &str, content: &str| std::fs::write(dir.path().join(name), content).unwrap();
     write(
         "package.json",
@@ -217,7 +274,7 @@ fn runtime_idiom_rules_are_opt_in_and_configurable() {
         assert!(!stock.contains(id), "{id} fired without opt-in:\n{stock}");
     }
 
-    write("comply.toml", RUNTIME_IDIOM_CONFIG);
+    common::config_without_type_aware_rules(dir.path(), RUNTIME_IDIOM_CONFIG);
     let configured = lint();
     for id in RUNTIME_IDIOM_RULES {
         assert!(
@@ -239,4 +296,216 @@ fn runtime_idiom_rules_are_opt_in_and_configurable() {
         4,
         "{configured}"
     );
+}
+
+/// A strategic merge patch: a Deployment holding only its changes.
+const DEPLOYMENT_PATCH: &str = "\
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: prod}
+spec:
+  replicas: 3
+  template:
+    spec:
+      containers:
+        - name: web
+          resources: {requests: {cpu: 100m}}
+";
+
+/// How a real charts tree names such a patch.
+const PATCH_NAME: &str = "deployment-patch.yaml";
+
+/// A Deployment whole enough to apply alone.
+const WHOLE_DEPLOYMENT: &str = "\
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: prod}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+        - name: web
+          image: web:1.0.0
+";
+
+/// kustomize patches, one per field it reads them from.
+const KUSTOMIZATION: &str = "\
+resources:
+  - ../base
+patches:
+  - path: web.yaml
+patchesStrategicMerge:
+  - ./api.yaml
+";
+
+/// Rules requiring fields the patch leaves out.
+const WHOLE_OBJECT_RULES: [&str; 3] = [
+    "[k8s-require-liveness-probe]",
+    "[k8s-require-run-as-non-root]",
+    "[k8s-require-read-only-root]",
+];
+
+/// The output of a full scan of `files`.
+fn scan(files: &[(&str, &str)]) -> String {
+    let dir = tempfile::TempDir::new().unwrap();
+    common::without_type_aware_rules(dir.path());
+    for (name, text) in files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let output = common::comply().arg(dir.path()).output().unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Asserts each whole-object rule flags `file` alone.
+fn assert_judged_whole_alone(stdout: &str, file: &str) {
+    for rule in WHOLE_OBJECT_RULES {
+        let flagged: Vec<&str> = stdout.lines().filter(|line| line.contains(rule)).collect();
+        let is_file_alone = flagged.iter().all(|line| line.contains(file));
+        assert!(!flagged.is_empty() && is_file_alone, "{rule}: {stdout}");
+    }
+}
+
+/// A pod security context running as non-root.
+const NON_ROOT_POD: &str = "runAsNonRoot: true";
+
+/// A pod security context silent on `runAsNonRoot`.
+const SILENT_POD: &str = "runAsUser: 1000";
+
+/// A Deployment whose pod security context holds `pod`.
+/// Its container and its init container hold `own`.
+fn deployment(pod: &str, own: &str) -> String {
+    format!(
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  \
+         template:\n    spec:\n      securityContext:\n        {pod}\n      \
+         containers:\n        - name: app\n          image: app:1\n{own}      \
+         initContainers:\n        - name: init\n          image: init:1\n{own}"
+    )
+}
+
+/// A container security context setting `runAsNonRoot` to `value`.
+fn own_value(value: &str) -> String {
+    format!("          securityContext:\n            runAsNonRoot: {value}\n")
+}
+
+/// How many containers of `manifest` may run as root.
+fn root_containers(manifest: &str) -> usize {
+    let stdout = scan(&[("web.yaml", manifest)]);
+    stdout.matches("[k8s-require-run-as-non-root]").count()
+}
+
+// A container's own runAsNonRoot wins over the pod's.
+#[test]
+fn a_container_running_as_root_under_a_non_root_pod_is_reported() {
+    assert_eq!(
+        root_containers(&deployment(NON_ROOT_POD, &own_value("false"))),
+        2
+    );
+    assert_eq!(root_containers(&deployment(NON_ROOT_POD, "")), 0);
+}
+
+// The API drops a null field: the pod's value applies.
+// A string is no boolean, whatever the pod sets.
+#[test]
+fn a_null_container_value_follows_the_pod_and_a_string_does_not() {
+    for null in ["null", "~", ""] {
+        let own = own_value(null);
+        assert_eq!(
+            root_containers(&deployment(NON_ROOT_POD, &own)),
+            0,
+            "{null}"
+        );
+        assert_eq!(root_containers(&deployment(SILENT_POD, &own)), 2, "{null}");
+    }
+    let quoted = own_value("\"true\"");
+    assert_eq!(root_containers(&deployment(NON_ROOT_POD, &quoted)), 2);
+}
+
+// kubectl merges a patch into a live object.
+// So the fields it leaves out pass.
+#[test]
+fn a_patch_file_skips_the_rules_judging_whole_objects() {
+    let names = [PATCH_NAME, "patches/web.yaml", "deployment.yaml"];
+    let files = names.map(|name| (name, DEPLOYMENT_PATCH));
+    assert_judged_whole_alone(&scan(&files), "/deployment.yaml:");
+}
+
+// A name alone never makes a whole object a patch.
+#[test]
+fn a_whole_object_named_as_a_patch_is_judged_whole() {
+    let stdout = scan(&[(PATCH_NAME, WHOLE_DEPLOYMENT)]);
+    assert_judged_whole_alone(&stdout, PATCH_NAME);
+}
+
+// kustomize names its patches, whatever their file names.
+#[test]
+fn a_kustomize_patch_skips_the_fields_it_leaves_out() {
+    let api = DEPLOYMENT_PATCH.replace("name: web", "name: api");
+    let other = DEPLOYMENT_PATCH.replace("name: web", "name: other");
+    let stdout = scan(&[
+        ("overlay/kustomization.yaml", KUSTOMIZATION),
+        ("overlay/web.yaml", DEPLOYMENT_PATCH),
+        ("overlay/api.yaml", &api),
+        ("overlay/other.yaml", &other),
+    ]);
+    assert_judged_whole_alone(&stdout, "/other.yaml:");
+}
+
+// A value a patch sets is judged as any value.
+#[test]
+fn a_patch_file_keeps_the_rules_judging_values() {
+    let privileged = DEPLOYMENT_PATCH.replace(
+        "resources: {requests: {cpu: 100m}}",
+        "securityContext: {privileged: true, allowPrivilegeEscalation: true}",
+    );
+    let (_dir, path) = write_ts_file(PATCH_NAME, &privileged);
+    common::comply()
+        .arg(&path)
+        .assert()
+        .stdout(predicate::str::contains("[k8s-no-privileged-container]"))
+        .stdout(predicate::str::contains(
+            "[k8s-disallow-privilege-escalation]",
+        ));
+}
+
+/// A Deployment whose block headers hide templates in comments.
+/// kubectl reads each body below its header.
+const HEADER_COMMENT_DEPLOYMENT: &str = "\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: |- # {{ .Values.namespace }}
+spec:
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+        - name: web
+          image: web:1.0.0
+          ports:
+            - containerPort: !!int |- # {{ .Values.port }}
+                22
+          securityContext:
+            allowPrivilegeEscalation: !!bool |- # {{ .Values.escalation }}
+              true
+";
+
+// A comment in a block's header is no template.
+#[test]
+fn a_template_in_a_block_header_comment_is_no_template() {
+    let (_dir, path) = write_ts_file("web.yaml", HEADER_COMMENT_DEPLOYMENT);
+    common::comply()
+        .arg(&path)
+        .assert()
+        .stdout(predicate::str::contains(
+            "[k8s-disallow-privilege-escalation]",
+        ))
+        .stdout(predicate::str::contains("[k8s-no-ssh-port]"))
+        .stdout(predicate::str::contains("[k8s-require-explicit-namespace]"));
 }

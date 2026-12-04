@@ -1161,7 +1161,7 @@ fn extract_entries(
     min_words: usize,
     prefix_words: usize,
 ) -> Vec<CommentEntry> {
-    let Ok(source) = std::fs::read_to_string(&file.path) else {
+    let Ok(source) = crate::index_view::read_to_string(&file.path) else {
         return Vec::new();
     };
     if crate::rules::file_ctx::is_generated_content(&source) {

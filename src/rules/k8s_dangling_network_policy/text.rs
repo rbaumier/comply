@@ -1,30 +1,11 @@
 //! k8s-dangling-network-policy tree-sitter backend (YAML AST).
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::project::k8s_index::K8sIndex;
+use crate::project::k8s_index::namespace_of;
 use crate::rules::yaml_k8s_helpers as y;
 use rustc_hash::FxHashMap;
-use tree_sitter::Node;
 
-fn collect_pairs(mapping: Node, source: &[u8]) -> FxHashMap<String, String> {
-    let mut out = FxHashMap::default();
-    let mut cursor = mapping.walk();
-    for child in mapping.named_children(&mut cursor) {
-        if child.kind() != "block_mapping_pair" {
-            continue;
-        }
-        let Some(key) = y::pair_key_text(child, source) else {
-            continue;
-        };
-        let Some(val) = y::pair_scalar_value(child, source) else {
-            continue;
-        };
-        out.insert(key, val);
-    }
-    out
-}
-
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) { return; }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     if kind != "NetworkPolicy" { return; }
@@ -38,13 +19,10 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     let Some(match_labels) = y::descend_mapping(pod_selector, source, &["matchLabels"])
     else { return; };
 
-    let labels = collect_pairs(match_labels, source);
+    let labels = y::scalar_pairs(match_labels, source).into_iter().collect::<FxHashMap<_, _>>();
     if labels.is_empty() { return; }
 
-    let namespace = y::descend_mapping(node, source, &["metadata"])
-        .and_then(|meta| y::find_pair(meta, source, "namespace"))
-        .and_then(|pair| y::pair_scalar_value(pair, source))
-        .unwrap_or_else(|| K8sIndex::default_namespace().to_string());
+    let namespace = namespace_of(node, source);
 
     if !k8s_index.has_pods_matching(&namespace, &labels) {
         diagnostics.push(Diagnostic::at_node(

@@ -6,7 +6,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
@@ -20,17 +20,12 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     let replicas_pair = spec.and_then(|s| y::find_pair(s, source, field));
     match replicas_pair {
         Some(pair) => {
-            let value = y::pair_scalar_value(pair, source).unwrap_or_default();
-            if let Ok(n) = value.parse::<i64>()
-                && n < 2 {
-                    diagnostics.push(Diagnostic::at_node(
-                        ctx.path,
-                        &pair,
-                        super::META.id,
-                        format!("{field} must be >= 2 for availability (found {n})."),
-                        Severity::Error,
-                    ));
-                }
+            let too_few = |n: i64| (n < 2).then(|| format!("{field} must be >= 2 for availability (found {n})."));
+            let Some(message) = y::int_fault(pair, source, field, too_few) else { return; };
+            diagnostics.push(Diagnostic::at_node(ctx.path, &pair, super::META.id, message, Severity::Error));
+        }
+        None if y::is_patch(node, ctx) => {
+            // A patch keeps the live count.
         }
         None => {
             // Deployment without explicit replicas defaults to 1 — flag on `kind:`.
@@ -91,6 +86,19 @@ mod tests {
     #[test]
     fn flags_hpa_min_one() {
         let yaml = "apiVersion: autoscaling/v2\nkind: HorizontalPodAutoscaler\nspec:\n  minReplicas: 1\n  maxReplicas: 5";
+        assert_eq!(run(yaml).len(), 1);
+    }
+
+    #[test]
+    fn flags_an_unreadable_replica_count() {
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 2.5";
+        let found: Vec<String> = run(yaml).into_iter().map(|diag| diag.message).collect();
+        assert_eq!(found, ["replicas is unreadable; write a plain integer."]);
+    }
+
+    #[test]
+    fn reads_a_yaml_1_1_replica_count() {
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 0x1";
         assert_eq!(run(yaml).len(), 1);
     }
 

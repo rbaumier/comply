@@ -10,14 +10,6 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/rules/");
 
-    // Directories that have register() but share an ID with a delegated (tsgolint) rule.
-    // Exclude them from codegen to avoid duplicate rule IDs in all_rule_defs().
-    const EXCLUDED: &[&str] = &[
-        "prefer_includes",
-        "prefer_regexp_exec",
-        "prefer_string_starts_ends_with",
-    ];
-
     let mut rule_names: Vec<String> = Vec::new();
 
     let entries = fs::read_dir(&rules_dir).expect("failed to read src/rules/");
@@ -31,9 +23,6 @@ fn main() {
             continue;
         }
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if EXCLUDED.contains(&name.as_str()) {
-            continue;
-        }
         let content = fs::read_to_string(&mod_rs).unwrap_or_default();
         if content.contains("pub fn register() -> RuleDef") {
             rule_names.push(name);

@@ -35,6 +35,7 @@ pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
     // `╭─` arc or the `]` when cmd+click resolves the path.
     let handler = GraphicalReportHandler::new()
         .with_theme(GraphicalTheme::unicode())
+        .with_context_lines(CONTEXT_LINES)
         .without_primary_span_start();
 
     // BTreeMap → stable, alphabetical file ordering for reproducible output.
@@ -45,15 +46,12 @@ pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
     }
 
     for (path, diags) in by_file {
-        let source_text = match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(_) => {
-                // File unreadable — fall back to eslint line per diagnostic.
-                for d in &diags {
-                    super::write_eslint_line(&mut out, d);
-                }
-                continue;
+        let Ok(source_text) = std::fs::read_to_string(path) else {
+            // Unreadable: an eslint line per diagnostic.
+            for d in &diags {
+                super::write_eslint_line(&mut out, d);
             }
+            continue;
         };
         let source_arc = Arc::new(source_text);
 
@@ -62,11 +60,17 @@ pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
                 .span
                 .or_else(|| resolve_line_span(source_arc.as_str(), d.line, d.column))
                 .unwrap_or((0, 0));
+            // A frame would print hidden characters raw.
+            // An eslint line shows them escaped.
+            if frame_hides(source_arc.as_str(), span_pair) {
+                super::write_eslint_line(&mut out, d);
+                continue;
+            }
             // Padding on both sides isolates `path:line:col` from the
             // surrounding `[`, `]`, and leading `╭─` arc, so Smart
             // Selection in iTerm / wezterm / kitty extracts only the
             // path on cmd+click.
-            let name = format!(" {}:{}:{} ", path.display(), d.line, d.column);
+            let name = format!(" {}:{}:{} ", super::path_line(path), d.line, d.column);
             let md = MietteDiag {
                 diag: d,
                 meta: meta_registry::lookup(d.rule_id.as_ref()),
@@ -82,6 +86,36 @@ pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
     }
 
     out
+}
+
+/// Lines a frame shows on each side of its span.
+const CONTEXT_LINES: usize = 1;
+
+/// Whether the lines framing `span` hold a hidden character.
+/// A CRLF line end and a leading BOM are harmless.
+/// A span off a character boundary counts as hiding.
+fn frame_hides(text: &str, (start, len): (usize, usize)) -> bool {
+    let end = start.saturating_add(len);
+    let (Some(before), Some(after)) = (text.get(..start), text.get(end..)) else {
+        return true;
+    };
+    let from = before
+        .rmatch_indices('\n')
+        .nth(CONTEXT_LINES)
+        .map_or(0, |(at, _)| at.saturating_add(1));
+    let to = after
+        .match_indices('\n')
+        .nth(CONTEXT_LINES)
+        .map_or(text.len(), |(at, _)| {
+            end.saturating_add(at).saturating_add(1)
+        });
+    let shown = text.get(from..to).unwrap_or(text);
+    let shown = if from == 0 {
+        shown.strip_prefix('\u{feff}').unwrap_or(shown)
+    } else {
+        shown
+    };
+    super::has_hidden(&shown.replace("\r\n", "\n"))
 }
 
 // Thin wrapper so we can hand one Diagnostic at a time to miette's
@@ -104,7 +138,7 @@ impl std::fmt::Debug for MietteDiag<'_> {
 
 impl std::fmt::Display for MietteDiag<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.diag.message)
+        f.write_str(&super::one_line(&self.diag.message))
     }
 }
 
@@ -227,5 +261,45 @@ mod tests {
         };
         let out = render_pretty(&[diag]);
         assert!(out.contains("second"), "second line not highlighted: {out}");
+    }
+
+    // A frame would print the source's hidden characters.
+    // The file gets an escaped eslint line instead.
+    #[test]
+    fn a_source_with_hidden_characters_gets_no_frame() {
+        let path = write_fixture("fixture_d.ts", "let a = \"\u{202e}x\";\n");
+        let diag = Diagnostic {
+            path: std::sync::Arc::from(path.as_path()),
+            line: 1,
+            column: 1,
+            rule_id: "no-var".into(),
+            message: "m".into(),
+            severity: Severity::Error,
+            span: None,
+        };
+        let out = render_pretty(&[diag]);
+        assert!(!out.contains('\u{202e}'), "{out}");
+        assert!(out.ends_with(":1:1: error [no-var] m\n"), "{out}");
+    }
+
+    // CRLF ends, a BOM and unshown lines keep the frame.
+    // A shown hidden character still drops it.
+    #[test]
+    fn a_frame_judges_only_the_lines_it_shows() {
+        let text = "\u{feff}a\r\nb\r\nc\r\nlet d = \"\u{200d}\";\r\n";
+        let path = write_fixture("fixture_e.ts", text);
+        let at_line = |line: usize| Diagnostic {
+            path: std::sync::Arc::from(path.as_path()),
+            line,
+            column: 1,
+            rule_id: "no-var".into(),
+            message: "m".into(),
+            severity: Severity::Error,
+            span: None,
+        };
+        let out = render_pretty(&[at_line(1), at_line(4)]);
+        assert!(out.contains('\u{256d}'), "no frame: {out}");
+        assert!(!out.contains('\u{200d}'), "{out}");
+        assert!(out.ends_with(":4:1: error [no-var] m\n"), "{out}");
     }
 }

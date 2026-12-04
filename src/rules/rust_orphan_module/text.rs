@@ -54,7 +54,7 @@ impl TextCheck for Check {
 }
 
 /// The directory the parent module of `path` resolves its `mod`s in.
-fn declaring_dir(path: &Path) -> &Path {
+pub(crate) fn declaring_dir(path: &Path) -> &Path {
     let dir = path.parent().unwrap_or(path);
     if path.file_name().is_some_and(|n| n == "mod.rs") {
         return dir.parent().unwrap_or(dir);
@@ -64,7 +64,7 @@ fn declaring_dir(path: &Path) -> &Path {
 
 /// The name a `mod` declaration would give the file: its stem, or its
 /// directory's name for a `mod.rs`.
-fn module_name(path: &Path) -> &str {
+pub(crate) fn module_name(path: &Path) -> &str {
     let named = if path.file_name().is_some_and(|n| n == "mod.rs") {
         path.parent().and_then(Path::file_name)
     } else {
@@ -185,6 +185,28 @@ mod tests {
         assert!(in_macro.is_empty());
         let unrelated_macro = orphans(&[("src/lib.rs", "thread_local! { static X: u8 = 0; }"), ("src/a.rs", "")]);
         assert_eq!(unrelated_macro, ["src/a.rs"]);
+    }
+
+    #[test]
+    fn a_file_a_literal_include_loads_is_code_wherever_the_call_stands() {
+        let in_body = orphans(&[
+            ("src/lib.rs", "pub fn table() -> u8 {\n    include!(\"table.rs\")\n}"),
+            ("src/table.rs", "1"),
+        ]);
+        assert!(in_body.is_empty(), "{in_body:?}");
+        let elsewhere = orphans(&[
+            ("src/lib.rs", "pub mod a;"),
+            ("src/a.rs", "include!(\"gen/consts.rs\");"),
+            ("src/a/gen/consts.rs", ""),
+        ]);
+        assert_eq!(elsewhere, ["src/a/gen/consts.rs"]);
+        let beside = orphans(&[
+            ("src/lib.rs", "pub mod a;"),
+            ("src/a.rs", "pub mod b;"),
+            ("src/a/b.rs", "include!(\"../shared/consts.rs\");"),
+            ("src/shared/consts.rs", ""),
+        ]);
+        assert!(beside.is_empty(), "{beside:?}");
     }
 
     #[test]

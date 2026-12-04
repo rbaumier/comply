@@ -2,6 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
+use crate::rules::rust_helpers::is_test_only;
 use crate::rules::sql_helpers::{RUST_STRING_KINDS, is_sql_ddl, is_sql_string};
 
 #[derive(Debug)]
@@ -27,6 +28,9 @@ impl AstCheck for Check {
         // literal is actually SQL. A schema dump or prose pairing a money word
         // with `double`/`float` is not SQL and must not fire (issue #1118).
         if !is_sql_string(text) && !is_sql_ddl(text) {
+            return;
+        }
+        if is_test_only(node, ctx) {
             return;
         }
         for line in text.lines() {

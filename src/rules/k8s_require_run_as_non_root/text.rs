@@ -1,25 +1,33 @@
-//! k8s-require-run-as-non-root tree-sitter backend (YAML AST).
+//! k8s-require-run-as-non-root backend (YAML AST).
 //!
-//! Accepts either a pod-level `securityContext.runAsNonRoot: true` (which
-//! applies to every container in the pod) or a per-container value. Init
-//! containers are also audited — they inherit the pod-level value but can
-//! override it, so we check them individually when the pod-level default
-//! is missing.
+//! Each container, init ones included, must run as non-root.
+//! Its own `runAsNonRoot` wins over the pod's.
+//! A silent or null one takes the pod's.
+
+use tree_sitter::Node;
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::rules::yaml_k8s_helpers as y;
+use crate::rules::yaml_k8s_helpers::{self as y, FieldValue};
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+/// The field this rule reads.
+const RUN_AS_NON_ROOT: &str = "runAsNonRoot";
+
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
-    if pod_level_run_as_non_root_true(pod_spec, source) {
-        return;
-    }
+    let path = ["securityContext", RUN_AS_NON_ROOT];
+    let is_pod_safe = run_as_non_root(pod_spec, source).is_some_and(is_non_root);
+    let is_pod_omitted = y::is_omitted_by_patch(node, pod_spec, &path, ctx);
+    let is_omitted = |container| is_pod_omitted && y::is_omitted_by_patch(node, container, &path, ctx);
     for container in y::containers_of_pod_spec(pod_spec, source, true) {
-        if !container_run_as_non_root_true(container, source) {
+        let is_safe = match run_as_non_root(container, source) {
+            Some(own) => is_non_root(own),
+            None => is_pod_safe || is_omitted(container),
+        };
+        if !is_safe {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
                 &container,
@@ -31,24 +39,47 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     }
 }
 
-fn pod_level_run_as_non_root_true(pod_spec: tree_sitter::Node, source: &[u8]) -> bool {
-    let Some(sec) = y::descend_mapping(pod_spec, source, &["securityContext"]) else {
-        return false;
-    };
-    let Some(pair) = y::find_pair(sec, source, "runAsNonRoot") else {
-        return false;
-    };
-    y::pair_scalar_value(pair, source).as_deref() == Some("true")
+/// The `runAsNonRoot` the `securityContext` of `holder` sets.
+/// The holder is a pod spec or a container.
+/// A quoted value is a string, which this boolean refuses.
+fn run_as_non_root(holder: Node, source: &[u8]) -> Option<FieldValue<bool>> {
+    let sec = y::descend_mapping(holder, source, &["securityContext"])?;
+    let pair = y::find_pair(sec, source, RUN_AS_NON_ROOT)?;
+    match y::pair_bool_value(pair, source) {
+        FieldValue::Read(_) if is_quoted(pair) => Some(FieldValue::Unreadable),
+        FieldValue::Unreadable if is_null(sec, pair, source) => None,
+        value @ (FieldValue::Read(_) | FieldValue::Templated | FieldValue::Unreadable) => {
+            Some(value)
+        }
+    }
 }
 
-fn container_run_as_non_root_true(container: tree_sitter::Node, source: &[u8]) -> bool {
-    let Some(sec) = y::descend_mapping(container, source, &["securityContext"]) else {
+/// Whether `pair` holds `~`, `null` or nothing at all.
+/// `sec` is the mapping holding `pair`.
+fn is_null(sec: Node, pair: Node, source: &[u8]) -> bool {
+    let is_empty = |(key, text): &(String, String)| key == RUN_AS_NON_ROOT && text.is_empty();
+    let is_text = y::pair_scalar_value(pair, source).is_some();
+    !is_text && y::scalar_pairs(sec, source).iter().any(is_empty)
+}
+
+/// Whether the value of `pair` is written in quotes.
+fn is_quoted(pair: Node) -> bool {
+    let Some(value) = y::pair_value_node(pair) else {
         return false;
     };
-    let Some(pair) = y::find_pair(sec, source, "runAsNonRoot") else {
-        return false;
-    };
-    y::pair_scalar_value(pair, source).as_deref() == Some("true")
+    let mut cursor = value.walk();
+    let mut parts = value.named_children(&mut cursor);
+    parts.any(|part| matches!(part.kind(), "double_quote_scalar" | "single_quote_scalar"))
+}
+
+/// Whether `value` keeps the process off root.
+/// A template is judged once rendered.
+fn is_non_root(value: FieldValue<bool>) -> bool {
+    match value {
+        FieldValue::Read(is_set) => is_set,
+        FieldValue::Templated => true,
+        FieldValue::Unreadable => false,
+    }
 }
 
 

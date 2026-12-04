@@ -262,6 +262,9 @@ mod tests {
     #[test]
     fn skips_when_vite_config_references_react_compiler() {
         let dir = TempDir::new().unwrap();
+        // The package.json marks the project root.
+        // The search for vite.config.ts reaches up to it.
+        fs::write(dir.path().join("package.json"), "{}").unwrap();
         fs::write(
             dir.path().join("vite.config.ts"),
             "import react from '@vitejs/plugin-react';\nexport default { plugins: [react({ babel: { plugins: ['babel-plugin-react-compiler'] } })] };",
@@ -281,6 +284,7 @@ mod tests {
     #[test]
     fn flags_when_vite_config_does_not_mention_react_compiler() {
         let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("package.json"), "{}").unwrap();
         fs::write(
             dir.path().join("vite.config.ts"),
             "import react from '@vitejs/plugin-react';\nexport default { plugins: [react()] };",

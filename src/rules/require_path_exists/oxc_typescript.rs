@@ -1,9 +1,11 @@
 //! require-path-exists OxcCheck backend — flag imports pointing to non-existent files.
 
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::index_view::exists;
 use crate::oxc_helpers::byte_offset_to_line_col;
 use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
-use std::path::{Component, Path, PathBuf};
+use crate::rules::path_utils::normalize_lexical;
+use std::path::Path;
 use std::sync::Arc;
 
 // `.mts`/`.cts` are probed because TypeScript ESM (`"module": "NodeNext"` /
@@ -43,27 +45,6 @@ fn is_relative_path(spec: &str) -> bool {
     spec.starts_with("./") || spec.starts_with("../")
 }
 
-/// Resolve a path lexically — collapse `.`/`..` segments by string surgery
-/// without touching the filesystem, since the target may not exist (the import
-/// could point above the scanned tree). `..` pops the last normal segment;
-/// a `..` with nothing left to pop is preserved so escaping the base stays
-/// observable to the caller.
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 /// Whether the import resolves to a location comply can verify on disk: the
 /// lexically-normalized resolved path must stay within `project_root`. An
 /// import that escapes the root (e.g. `../../../../../shared.config.ts` reaching
@@ -80,11 +61,11 @@ fn resolve_and_check(base_dir: &Path, import_spec: &str) -> bool {
 
     for ext in EXTENSIONS {
         if ext.is_empty() {
-            if resolved.exists() {
+            if exists(&resolved) {
                 return true;
             }
         } else if let Some(dir_ext) = ext.strip_prefix('/') {
-            if resolved.join(dir_ext).exists() {
+            if exists(&resolved.join(dir_ext)) {
                 return true;
             }
         } else if let Some(file_ext) = ext.strip_prefix('.') {
@@ -95,7 +76,7 @@ fn resolve_and_check(base_dir: &Path, import_spec: &str) -> bool {
             // to its source (`./foo.mjs` → `foo.mts`). Both are valid resolution
             // targets, so probe each.
             let appended = format!("{}.{}", resolved.display(), file_ext);
-            if Path::new(&appended).exists() || resolved.with_extension(file_ext).exists() {
+            if exists(Path::new(&appended)) || exists(&resolved.with_extension(file_ext)) {
                 return true;
             }
         }
@@ -103,7 +84,7 @@ fn resolve_and_check(base_dir: &Path, import_spec: &str) -> bool {
 
     let with_ts = format!("{}.ts", resolved.display());
     let with_tsx = format!("{}.tsx", resolved.display());
-    if Path::new(&with_ts).exists() || Path::new(&with_tsx).exists() {
+    if exists(Path::new(&with_ts)) || exists(Path::new(&with_tsx)) {
         return true;
     }
 
@@ -113,7 +94,7 @@ fn resolve_and_check(base_dir: &Path, import_spec: &str) -> bool {
     // specifier back to its declaration (`./hooks.js` → `./hooks.d.ts`).
     let base = resolved.display().to_string();
     DECL_EXTS.iter().any(|decl| {
-        Path::new(&format!("{base}.{decl}")).exists() || resolved.with_extension(decl).exists()
+        exists(Path::new(&format!("{base}.{decl}"))) || exists(&resolved.with_extension(decl))
     })
 }
 
@@ -217,11 +198,8 @@ impl OxcCheck for Check {
         // An import resolving into the nearest tsconfig's `compilerOptions.outDir`
         // (e.g. pnpm's `outDir: lib`) targets compiled output: gitignored and
         // absent in a clean checkout, so its absence is expected, not an error.
-        if let Some(out_dir) = ctx.project.tsconfig_out_dir(ctx.path) {
-            let resolved = normalize_lexical(&base_dir.join(&import_spec));
-            if resolved.starts_with(normalize_lexical(&out_dir)) {
-                return;
-            }
+        if ctx.project.resolves_into_out_dir(ctx.path, &import_spec) {
+            return;
         }
 
         // A relative import resolving into a directory the project's own

@@ -8,7 +8,7 @@
 //! in a file with no JWT dependency is never flagged.
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::rules::rust_helpers::file_imports_jwt_crate;
+use crate::rules::rust_helpers::{file_imports_jwt_crate, is_test_only};
 
 crate::ast_check! { on ["string_literal", "raw_string_literal"] => |node, source, ctx, diagnostics|
     let text = node.utf8_text(source).unwrap_or("");
@@ -24,6 +24,10 @@ crate::ast_check! { on ["string_literal", "raw_string_literal"] => |node, source
     // literal text alone cannot distinguish a JWT `alg` value from an unrelated
     // `"none"`/`"HS256"` string in a compression/hashing enum.
     if !file_imports_jwt_crate(node, source) {
+        return;
+    }
+
+    if is_test_only(node, ctx) {
         return;
     }
 

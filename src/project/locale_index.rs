@@ -56,25 +56,12 @@ impl LocaleIndex {
     pub fn build_from_dir(dir: &Path) -> Self {
         let mut index = Self::new();
 
-        let Ok(entries) = std::fs::read_dir(dir) else {
+        let Ok(entries) = crate::index_view::read_dir(dir) else {
             return index;
         };
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_locale_file(&path) {
-                continue;
-            }
-
-            let Some(locale_name) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-
-            let Ok(content) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-
-            let Ok(json) = serde_json::from_str::<Value>(&content) else {
+        for path in entries.iter().filter(|path| is_locale_file(path)) {
+            let Some((locale_name, json)) = read_locale(path) else {
                 continue;
             };
 
@@ -85,7 +72,7 @@ impl LocaleIndex {
                 .dirs
                 .entry(dir.to_path_buf())
                 .or_default()
-                .insert(locale_name.to_string(), keys);
+                .insert(locale_name, keys);
         }
 
         index
@@ -204,6 +191,14 @@ impl LocaleIndex {
     pub fn is_empty(&self) -> bool {
         self.dirs.is_empty()
     }
+}
+
+/// The locale name and JSON of the file at `path`.
+fn read_locale(path: &Path) -> Option<(String, Value)> {
+    let locale_name = path.file_stem()?.to_str()?.to_string();
+    let content = crate::index_view::read_to_string(path).ok()?;
+    let json = serde_json::from_str::<Value>(&content).ok()?;
+    Some((locale_name, json))
 }
 
 fn is_locale_file(path: &Path) -> bool {

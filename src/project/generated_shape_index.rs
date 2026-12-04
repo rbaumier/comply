@@ -70,7 +70,7 @@ impl GeneratedShapeIndex {
 
         let mut shapes = Vec::new();
         for path in generated {
-            let Ok(source) = std::fs::read_to_string(path) else {
+            let Ok(source) = crate::index_view::read_to_string(path) else {
                 continue;
             };
             let origin = display_path(path, root);

@@ -51,13 +51,15 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
 
 use oxc_resolver::{
-    ResolveOptions, Resolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
+    FileMetadata, FileSystem, FileSystemOs, ResolveError, ResolveOptions, ResolverGeneric,
+    TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
 use rayon::prelude::*;
 use tree_sitter::{Node, Parser};
 
 use crate::files::{Language, SourceFile};
 use crate::rules::no_implicit_deps::is_bare_specifier;
+use crate::rules::path_utils::normalize_lexical;
 use crate::rules::walker::walk_tree;
 
 /// Kind of an exported symbol. Tracks syntactic shape, not type — `Function`
@@ -1112,6 +1114,15 @@ impl ImportIndex {
         self.rust_mod_children.contains(self.canonical_key(path))
     }
 
+    /// The indexed files whose `mod` declarations resolve to `path`.
+    pub fn rust_mod_declarers(&self, path: &Path) -> impl Iterator<Item = &Path> {
+        let key = self.canonical(path);
+        self.mod_edges
+            .iter()
+            .filter(move |(_, children)| children.contains(&key))
+            .map(|(declarer, _)| declarer.as_path())
+    }
+
     /// True when a `mod <name>;` declaration matched no indexed file.
     #[must_use]
     pub fn has_unresolved_rust_mod(&self, name: &str) -> bool {
@@ -1717,7 +1728,7 @@ fn compute_client_reachable(
 }
 
 fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<(PathBuf, FileExtract)> {
-    let source = std::fs::read_to_string(&file.path).ok()?;
+    let source = crate::index_view::read_to_string(&file.path).ok()?;
     if matches!(file.language, Language::Rust) {
         let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
         parser.set_language(&lang).ok()?;
@@ -3795,7 +3806,7 @@ fn from_clause_specifier(tag_text: &str) -> Option<&str> {
 /// result means "cannot prove the name is absent", so callers must not flag.
 #[must_use]
 pub fn declaration_file_exports(path: &Path) -> Option<FxHashSet<String>> {
-    let source = std::fs::read_to_string(path).ok()?;
+    let source = crate::index_view::read_to_string(path).ok()?;
     let extract = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         extract_ts_oxc(&source, path)
     }))
@@ -3834,7 +3845,7 @@ pub fn declaration_file_dependency_specifiers(path: &Path) -> FxHashSet<String> 
     use oxc_parser::Parser as OxcParser;
 
     let mut refs = FxHashSet::default();
-    let Ok(source) = std::fs::read_to_string(path) else {
+    let Ok(source) = crate::index_view::read_to_string(path) else {
         return refs;
     };
 
@@ -4948,7 +4959,7 @@ fn resolve_relative(
 fn resolve_dynamic_dir(importer: &Path, rel: &str) -> Option<PathBuf> {
     let base_dir = importer.parent()?;
     let joined = base_dir.join(rel);
-    Some(std::fs::canonicalize(&joined).unwrap_or_else(|_| lexical_normalize(&joined)))
+    Some(std::fs::canonicalize(&joined).unwrap_or_else(|_| normalize_lexical(&joined)))
 }
 
 /// Resolve an `import.meta.glob` pattern declared in `importer` to the set of
@@ -4991,7 +5002,7 @@ fn resolve_glob_import_targets(
     // directory in the static prefix is a symlink; fall back to lexical
     // normalization for synthetic paths that don't exist on disk (mirrors
     // `resolve_dynamic_dir`).
-    let resolved_base = std::fs::canonicalize(&base).unwrap_or_else(|_| lexical_normalize(&base));
+    let resolved_base = std::fs::canonicalize(&base).unwrap_or_else(|_| normalize_lexical(&base));
     let Ok(glob) = GlobBuilder::new(remainder).literal_separator(true).build() else {
         return Vec::new();
     };
@@ -5027,24 +5038,12 @@ fn split_glob_pattern(pattern: &str) -> (&str, &str) {
     }
 }
 
-/// Probe an absolute path (without or with extension) against the known set,
-/// trying bare, each TS/JS extension, and `index.*` variants.
-/// Resolve `.`/`..` components purely lexically — no filesystem access, no
-/// symlink resolution. Used as a fast pre-check against the canonical `known`
-/// set before falling back to `std::fs::canonicalize`.
-fn lexical_normalize(p: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut pb = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                pb.pop();
-            }
-            other => pb.push(other.as_os_str()),
-        }
+/// `path` in canonical form, when comply finds a file there.
+fn found_file(path: &Path) -> Option<PathBuf> {
+    if !crate::index_view::is_file(path) {
+        return None;
     }
-    pb
+    Some(std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path)))
 }
 
 /// TypeScript source extensions to try when an import specifier carries a
@@ -5088,7 +5087,7 @@ pub(crate) fn is_asset_specifier(spec: &str) -> bool {
 fn is_nuxt_dir(dir: &Path) -> bool {
     ["nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs"]
         .iter()
-        .any(|f| dir.join(f).is_file())
+        .any(|f| crate::index_view::is_file(&dir.join(f)))
 }
 
 /// True when `dir` is the root of a Vite project, signalled by a
@@ -5111,12 +5110,12 @@ fn is_vite_dir(dir: &Path) -> bool {
         "vitest.config.cjs",
     ]
     .iter()
-    .any(|f| dir.join(f).is_file())
+    .any(|f| crate::index_view::is_file(&dir.join(f)))
 }
 
 /// Parse a `package.json`, or `None` when the file is absent or unparseable.
 fn read_package_json(manifest: &Path) -> Option<crate::project::PackageJson> {
-    let raw = std::fs::read_to_string(manifest).ok()?;
+    let raw = crate::index_view::read_to_string(manifest).ok()?;
     crate::project::PackageJson::parse(&raw)
 }
 
@@ -5129,6 +5128,8 @@ fn subpath_import_target_path(dir: &Path, target: &str) -> PathBuf {
     dir.join(rel)
 }
 
+/// Probes `raw` against `known`, bare or with each extension.
+/// It also tries the `index.*` files inside it.
 fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
     const EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "mjs", "cts", "cjs", "vue"];
     // Declaration-only directory entries. TypeScript resolves `import './dir'`
@@ -5145,7 +5146,7 @@ fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
             || n.ends_with(".d.cts")
             || n.ends_with(".d.tsx")
     }) {
-        return std::fs::canonicalize(raw).ok();
+        return found_file(raw);
     }
 
     // A specifier carrying an explicit non-script asset extension resolves to no
@@ -5175,12 +5176,12 @@ fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
     // reachable only through a symlink misses here and falls to the syscall
     // pass, preserving behavior.
     if let Some(ext) = known_ext {
-        let n = lexical_normalize(raw);
+        let n = normalize_lexical(raw);
         if known.contains(&n) {
             return Some(n);
         }
         for ts_ext in ts_counterpart_exts(ext) {
-            let n = lexical_normalize(&raw.with_extension(ts_ext));
+            let n = normalize_lexical(&raw.with_extension(ts_ext));
             if known.contains(&n) {
                 return Some(n);
             }
@@ -5190,20 +5191,20 @@ fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
             && let Some(raw_str) = raw.to_str()
         {
             for ext in EXTS {
-                let n = lexical_normalize(&PathBuf::from(format!("{raw_str}.{ext}")));
+                let n = normalize_lexical(&PathBuf::from(format!("{raw_str}.{ext}")));
                 if known.contains(&n) {
                     return Some(n);
                 }
             }
         }
         for ext in EXTS {
-            let n = lexical_normalize(&raw.with_extension(ext));
+            let n = normalize_lexical(&raw.with_extension(ext));
             if known.contains(&n) {
                 return Some(n);
             }
         }
         for ext in EXTS {
-            let n = lexical_normalize(&raw.join(format!("index.{ext}")));
+            let n = normalize_lexical(&raw.join(format!("index.{ext}")));
             if known.contains(&n) {
                 return Some(n);
             }
@@ -5211,13 +5212,13 @@ fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
     }
 
     if let Some(ext) = known_ext {
-        if let Ok(c) = std::fs::canonicalize(raw)
+        if let Some(c) = found_file(raw)
             && known.contains(&c)
         {
             return Some(c);
         }
         for ts_ext in ts_counterpart_exts(ext) {
-            if let Ok(c) = std::fs::canonicalize(raw.with_extension(ts_ext))
+            if let Some(c) = found_file(&raw.with_extension(ts_ext))
                 && known.contains(&c)
             {
                 return Some(c);
@@ -5233,22 +5234,20 @@ fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
     // TS/JS extension to the full path first so that `./cabinets_.$cabinetId`
     // resolves to `cabinets_.$cabinetId.tsx`.
     let has_unknown_ext = raw.extension().is_some();
-    if has_unknown_ext {
+    if has_unknown_ext && let Some(raw_str) = raw.to_str() {
         for ext in EXTS {
-            if let Some(raw_str) = raw.to_str() {
-                let candidate = PathBuf::from(format!("{raw_str}.{ext}"));
-                if let Ok(c) = std::fs::canonicalize(&candidate)
-                    && known.contains(&c)
-                {
-                    return Some(c);
-                }
+            let candidate = PathBuf::from(format!("{raw_str}.{ext}"));
+            if let Some(c) = found_file(&candidate)
+                && known.contains(&c)
+            {
+                return Some(c);
             }
         }
     }
 
     for ext in EXTS {
         let candidate = raw.with_extension(ext);
-        if let Ok(c) = std::fs::canonicalize(&candidate)
+        if let Some(c) = found_file(&candidate)
             && known.contains(&c)
         {
             return Some(c);
@@ -5256,7 +5255,7 @@ fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
     }
     for ext in EXTS {
         let candidate = raw.join(format!("index.{ext}"));
-        if let Ok(c) = std::fs::canonicalize(&candidate)
+        if let Some(c) = found_file(&candidate)
             && known.contains(&c)
         {
             return Some(c);
@@ -5265,7 +5264,7 @@ fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
     // Declaration-only directory: `./dir` → `./dir/index.d.ts`. Existence-only,
     // since `.d.*` files are not in `known`.
     for decl in INDEX_DECL_FILES {
-        if let Ok(c) = std::fs::canonicalize(raw.join(decl)) {
+        if let Some(c) = found_file(&raw.join(decl)) {
             return Some(c);
         }
     }
@@ -5284,7 +5283,7 @@ fn probe_decl_sibling(raw: &Path) -> Option<PathBuf> {
     let raw_str = raw.to_str()?;
     DECL_EXTS
         .iter()
-        .find_map(|decl| std::fs::canonicalize(PathBuf::from(format!("{raw_str}{decl}"))).ok())
+        .find_map(|decl| found_file(Path::new(&format!("{raw_str}{decl}"))))
 }
 
 /// Try to resolve a specifier into an absolute path that appears in the input
@@ -5330,6 +5329,61 @@ struct TsconfigResolver {
     oxc: Resolver,
 }
 
+/// A module resolver that reads files as comply does.
+type Resolver = ResolverGeneric<IndexFs>;
+
+/// The files a resolver finds, through `crate::index_view`.
+/// Paths a staged run leaves on disk keep their links.
+struct IndexFs;
+
+impl IndexFs {
+    /// What comply finds at `path`, as the index shows it.
+    fn viewed(path: &Path) -> std::io::Result<FileMetadata> {
+        let is_file = crate::index_view::is_file(path);
+        let is_dir = crate::index_view::is_dir(path);
+        if !is_file && !is_dir {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        Ok(FileMetadata::new(is_file, is_dir, false))
+    }
+}
+
+impl FileSystem for IndexFs {
+    fn new() -> Self {
+        Self
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        crate::index_view::read(path)
+    }
+
+    fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        crate::index_view::read_to_string(path)
+    }
+
+    fn metadata(&self, path: &Path) -> std::io::Result<FileMetadata> {
+        if crate::index_view::is_viewed(path) {
+            return Self::viewed(path);
+        }
+        FileSystemOs::metadata(path)
+    }
+
+    fn symlink_metadata(&self, path: &Path) -> std::io::Result<FileMetadata> {
+        if crate::index_view::is_viewed(path) {
+            return Self::viewed(path);
+        }
+        FileSystemOs::symlink_metadata(path)
+    }
+
+    fn read_link(&self, path: &Path) -> Result<PathBuf, ResolveError> {
+        FileSystemOs::read_link(path)
+    }
+
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        FileSystemOs::canonicalize(path)
+    }
+}
+
 impl OxcPathResolver {
     fn discover(known_paths: &FxHashSet<PathBuf>) -> Self {
         let mut seen_dirs: FxHashSet<PathBuf> = FxHashSet::default();
@@ -5363,7 +5417,7 @@ impl OxcPathResolver {
                 }
                 seen_dirs.insert(dir.to_path_buf());
                 let candidate = dir.join("tsconfig.json");
-                if candidate.exists() {
+                if crate::index_view::is_file(&candidate) {
                     tsconfig_dirs.entry(dir.to_path_buf()).or_insert(candidate);
                 }
                 if let Some(pkg) = read_package_json(&dir.join("package.json")) {
@@ -5520,7 +5574,7 @@ impl OxcPathResolver {
         if depth >= crate::project::TSCONFIG_MAX_DEPTH {
             return Vec::new();
         }
-        let raw = match std::fs::read_to_string(tsconfig_path) {
+        let raw = match crate::index_view::read_to_string(tsconfig_path) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
@@ -5694,7 +5748,8 @@ impl OxcPathResolver {
             .resolvers
             .iter()
             .find(|e| importer.starts_with(&e.dir))?;
-        Self::expand_alias_targets(prefix, &entry.aliases).find(|dir| dir.is_dir())
+        Self::expand_alias_targets(prefix, &entry.aliases)
+            .find(|dir| crate::index_view::is_dir(dir))
     }
 
     /// Expand `specifier` against each alias pattern in order, yielding the
@@ -5763,10 +5818,42 @@ fn extract_rust(
         "use_declaration" => extract_rust_use(node, source, &mut exports, &mut imports),
         "macro_invocation" => {
             declares_opaque_mods |= macro_may_declare_mods(node, source);
+            // `include!` compiles its file wherever the call stands.
+            if let Some(path) = included_path(node, source) {
+                let name = format!("include!(\"{path}\")");
+                mod_decls.push(ModDecl {
+                    name,
+                    path: Some(path),
+                });
+            }
         }
         _ => {}
     });
     (exports, imports, mod_decls, declares_opaque_mods)
+}
+
+/// The file an `include!("p")` call loads as code.
+/// A path a macro builds is not read.
+fn included_path(call: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let name = call.child_by_field_name("macro")?.utf8_text(source).ok()?;
+    if name.rsplit("::").next() != Some("include") {
+        return None;
+    }
+    let mut cursor = call.walk();
+    let arguments = call
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "token_tree")?;
+    let mut cursor = arguments.walk();
+    let mut tokens = arguments.named_children(&mut cursor);
+    let literal = tokens
+        .next()
+        .filter(|token| token.kind() == "string_literal")?;
+    if tokens.next().is_some() {
+        return None;
+    }
+    let text = literal.utf8_text(source).ok()?;
+    let path = text.strip_prefix('"')?.strip_suffix('"')?;
+    (!path.contains('\\')).then(|| path.to_owned())
 }
 
 /// True for an item-level `include!`, or an item-level macro (`cfg_if!`, …)
@@ -5805,7 +5892,7 @@ fn text_declares_mod(text: &str) -> bool {
     })
 }
 
-/// A file-backed `mod foo;` declaration.
+/// A file-backed `mod foo;` declaration, or an `include!` of code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModDecl {
     name: String,
@@ -6189,7 +6276,7 @@ impl RustModuleGraph {
                 };
                 let resolved = candidates
                     .iter()
-                    .filter_map(|candidate| std::fs::canonicalize(candidate).ok())
+                    .filter_map(|candidate| found_file(candidate))
                     .find(|c| known_paths.contains(c));
                 match resolved {
                     Some(c) => {
@@ -6274,10 +6361,10 @@ impl RustModuleGraph {
             if seg == "*" {
                 return None;
             }
-            match self.children.get(&(current.clone(), seg.to_string())) {
-                Some(next) => current = next.clone(),
-                None => return None,
-            }
+            current = self
+                .children
+                .get(&(current.clone(), seg.to_string()))?
+                .clone();
         }
         Some(current)
     }
@@ -6314,13 +6401,13 @@ impl RustModuleGraph {
         // and crate-root candidates.
         if let Some(name) = sibling_name {
             let candidate = declaring_dir.join(format!("{name}.rs"));
-            if let Ok(c) = std::fs::canonicalize(&candidate) {
+            if let Some(c) = found_file(&candidate) {
                 return Some(c);
             }
         }
         for name in ["mod.rs", "lib.rs", "main.rs"] {
             let candidate = declaring_dir.join(name);
-            if let Ok(c) = std::fs::canonicalize(&candidate) {
+            if let Some(c) = found_file(&candidate) {
                 return Some(c);
             }
         }
@@ -6331,7 +6418,7 @@ impl RustModuleGraph {
             && let Some(grandparent) = parent_dir.parent()
         {
             let candidate = grandparent.join(format!("{dir_name}.rs"));
-            if let Ok(c) = std::fs::canonicalize(&candidate) {
+            if let Some(c) = found_file(&candidate) {
                 return Some(c);
             }
         }
@@ -6359,7 +6446,7 @@ pub(crate) fn is_conventional_rust_crate_root(path: &Path) -> bool {
     let Some(dir) = path.parent() else {
         return false;
     };
-    let has_manifest = |d: &Path| d.join("Cargo.toml").is_file();
+    let has_manifest = |d: &Path| crate::index_view::is_file(&d.join("Cargo.toml"));
     match path.file_name().and_then(|n| n.to_str()) {
         Some("lib.rs" | "main.rs") => return true,
         Some("build.rs") => return has_manifest(dir),

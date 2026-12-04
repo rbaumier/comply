@@ -2,6 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
+use crate::rules::rust_helpers::is_test_only;
 use crate::rules::sql_helpers::{RUST_STRING_KINDS, is_sql_string};
 
 #[derive(Debug)]
@@ -27,6 +28,9 @@ impl AstCheck for Check {
             return;
         }
         if !super::sql_uses_offset_pagination(text) {
+            return;
+        }
+        if is_test_only(node, ctx) {
             return;
         }
         let pos = node.start_position();

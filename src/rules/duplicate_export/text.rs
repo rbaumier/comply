@@ -80,6 +80,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::project::import_index::ExportKind;
 use crate::rules::backend::{CheckCtx, TextCheck};
+use crate::rules::path_utils::normalize_lexical;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
 
@@ -360,7 +361,7 @@ fn display_path(path: &Path, root: Option<&Path>) -> String {
 fn collect_type_only_reexports(indexed: &FxHashSet<&Path>) -> FxHashSet<(PathBuf, String)> {
     let mut out = FxHashSet::default();
     for &file in indexed {
-        let Ok(source) = std::fs::read_to_string(file) else {
+        let Ok(source) = crate::index_view::read_to_string(file) else {
             continue;
         };
         for name in type_only_reexport_names(&source) {
@@ -436,7 +437,7 @@ fn type_only_reexport_names(source: &str) -> Vec<String> {
 fn collect_namespace_wrapped_barrels(indexed: &FxHashSet<&Path>) -> FxHashSet<PathBuf> {
     let mut wrapped = FxHashSet::default();
     for &file in indexed {
-        let Ok(source) = std::fs::read_to_string(file) else {
+        let Ok(source) = crate::index_view::read_to_string(file) else {
             continue;
         };
         for spec in namespace_reexport_specifiers(&source) {
@@ -508,13 +509,13 @@ fn resolve_relative_specifier(
     const EXTS: [&str; 7] = ["ts", "tsx", "js", "jsx", "mts", "mjs", "cts"];
     let base_str = base.to_str()?;
     for ext in EXTS {
-        let candidate = lexical_normalize(Path::new(&format!("{base_str}.{ext}")));
+        let candidate = normalize_lexical(Path::new(&format!("{base_str}.{ext}")));
         if let Some(&hit) = indexed.get(candidate.as_path()) {
             return Some(hit.to_path_buf());
         }
     }
     for ext in EXTS {
-        let candidate = lexical_normalize(&base.join(format!("index.{ext}")));
+        let candidate = normalize_lexical(&base.join(format!("index.{ext}")));
         if let Some(&hit) = indexed.get(candidate.as_path()) {
             return Some(hit.to_path_buf());
         }
@@ -620,23 +621,6 @@ fn devprod_base_name(stem: &str) -> Option<String> {
         return None;
     }
     Some(base.to_string())
-}
-
-/// Resolve `.`/`..` components lexically — no filesystem access. Indexed paths
-/// are canonical, so a candidate must be normalized to match them.
-fn lexical_normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

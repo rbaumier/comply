@@ -3,34 +3,38 @@
 //! Runs comply's custom type-aware rules (`Backend::TypeAware`) that need a
 //! resolved TypeScript program — type queries, structural comparison — which
 //! no in-process tree-sitter pass can answer. comply drives a TypeScript
-//! checker (typescript-go, from `typescript` >= 7, its side-by-side alias
-//! `@typescript/native`, or else `@typescript/native-preview`) through a Node sidecar: it sends
+//! checker (typescript-go) through a Node sidecar: it sends
 //! the tsconfig + file list + enabled rule ids, the sidecar builds the program once and
 //! returns the violations as JSON.
+//!
+//! The checker is the build comply pins, checked by hash.
+//! Neither the project nor the machine picks it.
 //!
 //! Invoked when at least one rule needing that program is still enabled for
 //! the project (`main::type_aware_rules_active`). Building the program
 //! dominates the run, so a project that disables them all skips the phase
 //! entirely and keeps the AstCheck-only budget.
 //!
-//! Failure handling splits by cause, because silently skipping the phase makes
-//! a clean exit indistinguishable from "the toolchain wasn't there". A
-//! *toolchain* failure — `node` absent, none of `typescript` >= 7,
-//! `@typescript/native` or `@typescript/native-preview` resolvable, the checker API failing to
-//! initialize, or the program snapshot failing — is a hard `ToolchainError`:
-//! non-zero exit, and the remedy comply knows. A missing tsconfig (nothing to type-check) and a sidecar timeout (a
-//! hang, not a toolchain gap) stay graceful: a one-line stderr notice and no
-//! diagnostics.
+//! Every failure is a hard `ToolchainError`, with its remedy.
+//! A skipped phase would read as checked code.
+//! The failures:
+//! - No usable node.
+//! - A pinned tool failing its hash.
+//! - The checker API or program snapshot failing.
+//! - No `tsconfig.json` above the TypeScript files.
+//! - A file no program holds.
+//! - A sidecar that hangs past its ceiling.
+//!
+//! JavaScript alone is no failure.
+//! It carries no type annotation to analyze.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use wait_timeout::ChildExt;
 
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
@@ -38,7 +42,7 @@ use crate::files::SourceFile;
 use crate::toolchain::ToolchainError;
 
 /// The sidecar is embedded so the binary is self-contained; it's written to a
-/// temp file per run and executed with `node`.
+/// private temp directory per run and executed with `node`.
 const SIDECAR_SRC: &str = include_str!("sidecar.mjs");
 
 /// Generous ceiling — type-aware analysis builds the full TS program, which is
@@ -50,7 +54,16 @@ struct SidecarResponse {
     diagnostics: Vec<SidecarDiag>,
     #[serde(default)]
     error: Option<String>,
+    /// The files `error` is about: unplaced or unreadable ones.
+    #[serde(default)]
+    files: Vec<String>,
 }
+
+/// The sidecar `error` for files it placed in no program.
+const UNPLACED: &str = "unplaced";
+
+/// How many such files a refusal names.
+const QUOTED_UNPLACED: usize = 20;
 
 #[derive(Deserialize)]
 struct SidecarDiag {
@@ -79,17 +92,18 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
         return Ok(vec![]);
     }
 
-    if !node_available() {
-        return Err(ToolchainError::Unusable {
-            what: "type-aware analysis needs Node.js on PATH to run the type-aware sidecar, but \
-                   `node` was not found — install Node.js"
-                .to_owned(),
-        }
-        .into());
-    }
+    let tools = crate::oxlint::pinned::tools(files)?;
 
     let Some(tsconfig) = find_tsconfig(files) else {
-        eprintln!("comply: no tsconfig.json found — skipping type-aware rules.");
+        // JavaScript alone gives these rules nothing to check.
+        // The TS-family grouping only brought it here.
+        if files
+            .iter()
+            .all(|f| crate::files::is_javascript_source(&f.path))
+        {
+            return Ok(vec![]);
+        }
+        no_tsconfig(files, &enabled)?;
         return Ok(vec![]);
     };
     let project_dir = tsconfig
@@ -119,21 +133,26 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
         "min_properties",
         crate::files::Language::TypeScript,
     );
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "tsconfig": tsconfig.to_string_lossy(),
         "files": abs_files,
         "rules": rule_ids,
         "config": { "no-duplicate-type-definition": { "min_properties": min_dup_properties } },
-    })
-    .to_string();
+    });
+    for (key, path) in tools.typescript_go() {
+        request[key] = serde_json::Value::String(path.to_string_lossy().into_owned());
+    }
 
-    let response = match run_sidecar(&project_dir, &request)? {
-        Some(r) => r,
-        None => return Ok(vec![]),
-    };
+    let checked: Vec<String> = files.iter().map(|f| f.path.display().to_string()).collect();
+    let response = run_sidecar(tools.node(), &project_dir, &request.to_string(), &checked)?;
 
-    if let Some(err) = response.error.as_deref() {
-        return Err(sidecar_error(err).into());
+    match response.error.as_deref() {
+        Some(UNPLACED) => return Err(unplaced_error(&response.files, &canon_to_orig).into()),
+        Some(err) => {
+            let files = original_paths(&response.files, &canon_to_orig);
+            return Err(sidecar_error(err, files).into());
+        }
+        None => {}
     }
 
     Ok(map_diagnostics(
@@ -143,117 +162,192 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
     ))
 }
 
-/// Whether `node` is on PATH. Cached for the process lifetime.
-fn node_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("node")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
+/// The rule ids the refusal names before a count.
+const QUOTED_RULES: usize = 5;
+
+/// Refuse `files`: no `tsconfig.json` above them builds a program.
+/// Only TypeScript is named; JavaScript has no types to check.
+/// The rules in `enabled` did not run on them.
+fn no_tsconfig(
+    files: &[&SourceFile],
+    enabled: &[&'static crate::rules::meta::RuleMeta],
+) -> Result<()> {
+    let typescript: Vec<&SourceFile> = files
+        .iter()
+        .copied()
+        .filter(|file| !crate::files::is_javascript_source(&file.path))
+        .collect();
+    let named: Vec<&str> = enabled.iter().take(QUOTED_RULES).map(|m| m.id).collect();
+    let hidden = enabled.len().saturating_sub(named.len());
+    let rest = if hidden > 0 {
+        format!(", and {hidden} more")
+    } else {
+        String::new()
+    };
+    let why = format!(
+        "There is no tsconfig.json above them, so the {} type-aware rule(s) \
+         had no TypeScript program to run on ({}{rest}). Turn those rules off \
+         with `disabled = true` under `[rules.<id>]` in comply.toml, add a tsconfig.json \
+         above them, or list them in .complyignore to leave them out of the scope",
+        enabled.len(),
+        named.join(", ")
+    );
+    crate::toolchain::report_unanalyzed(&why, &typescript, crate::toolchain::Unanalyzed::Refuse)
+}
+
+/// The nearest `tsconfig.json` above the first file that has one.
+/// The sidecar places the other files itself.
+/// `walk_up_finding` yields the directory, so the filename is appended.
+fn find_tsconfig(files: &[&SourceFile]) -> Option<PathBuf> {
+    files.iter().find_map(|file| {
+        let start = std::fs::canonicalize(&file.path)
+            .ok()?
+            .parent()?
+            .to_path_buf();
+        let dir = crate::project::walk_up_finding(&start, "tsconfig.json")?;
+        Some(dir.join("tsconfig.json"))
     })
 }
 
-/// Path to the nearest `tsconfig.json` walking up from the first file's
-/// directory. `walk_up_finding` yields the containing directory, so the
-/// filename is appended.
-fn find_tsconfig(files: &[&SourceFile]) -> Option<PathBuf> {
-    let first = files.first()?;
-    let start = std::fs::canonicalize(&first.path)
-        .ok()?
-        .parent()?
-        .to_path_buf();
-    let dir = crate::project::walk_up_finding(&start, "tsconfig.json")?;
-    Some(dir.join("tsconfig.json"))
+/// Run the sidecar on `request` and parse its JSON response.
+/// A sidecar that never answers is an error naming `checked`.
+/// The rules it was asked to run did not run.
+fn run_sidecar(
+    node: Command,
+    project_dir: &Path,
+    request: &str,
+    checked: &[String],
+) -> Result<SidecarResponse> {
+    run_sidecar_within(node, project_dir, request, checked, SIDECAR_TIMEOUT)
 }
 
-/// Write the sidecar to a temp file, run it with the request on stdin, and
-/// parse its JSON response. Returns `None` (with a stderr notice) on spawn
-/// failure or timeout.
-fn run_sidecar(project_dir: &Path, request: &str) -> Result<Option<SidecarResponse>> {
-    let sidecar_path =
-        std::env::temp_dir().join(format!("comply-typeaware-{}.mjs", std::process::id()));
-    std::fs::write(&sidecar_path, SIDECAR_SRC)
-        .with_context(|| format!("failed to write sidecar to {}", sidecar_path.display()))?;
-    let _cleanup = TempFile(&sidecar_path);
+/// `run_sidecar` with its ceiling as a parameter.
+/// A test cannot wait the real one.
+fn run_sidecar_within(
+    mut node: Command,
+    project_dir: &Path,
+    request: &str,
+    checked: &[String],
+    timeout: Duration,
+) -> Result<SidecarResponse> {
+    // Declared first, so dropped after the script inside.
+    let dir = private_dir().context("failed to create the sidecar directory")?;
+    let mut script = tempfile::Builder::new()
+        .suffix(".mjs")
+        .tempfile_in(dir.path())
+        .context("failed to create the sidecar script")?;
+    script
+        .write_all(SIDECAR_SRC.as_bytes())
+        .and_then(|()| script.flush())
+        .context("failed to write the sidecar script")?;
 
-    let mut child = Command::new("node")
-        .arg(&sidecar_path)
-        .current_dir(project_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to spawn node for the type-aware sidecar")?;
-
-    // A response can outgrow the pipe buffer.
-    // Draining it only after the wait deadlocks.
-    let mut out_pipe = child.stdout.take().context("sidecar stdout unavailable")?;
-    let mut err_pipe = child.stderr.take().context("sidecar stderr unavailable")?;
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = String::new();
-        out_pipe.read_to_string(&mut buf).map(|_| buf)
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = err_pipe.read_to_string(&mut buf);
-        buf
-    });
-
-    child
-        .stdin
-        .take()
-        .context("sidecar stdin unavailable")?
-        .write_all(request.as_bytes())
-        .context("failed to send request to the type-aware sidecar")?;
-
-    let Some(_status) = child
-        .wait_timeout(SIDECAR_TIMEOUT)
-        .context("failed to wait for the type-aware sidecar")?
+    node.arg(script.path()).current_dir(project_dir);
+    let Some(output) = crate::runner_helpers::run_capped(
+        &mut node,
+        Some(request.as_bytes().to_vec()),
+        timeout,
+        "node for the type-aware sidecar",
+        crate::runner_helpers::OUTPUT_BYTES,
+    )?
     else {
-        let _ = child.kill();
-        let _ = child.wait();
-        eprintln!(
-            "comply: type-aware sidecar timed out after {}s — skipping type-aware rules.",
-            SIDECAR_TIMEOUT.as_secs()
-        );
-        return Ok(None);
-    };
-
-    let stdout = out_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("the type-aware sidecar output reader panicked"))?
-        .context("failed to read sidecar output")?;
-
-    let response: SidecarResponse = serde_json::from_str(&stdout).with_context(|| {
-        let stderr = err_reader.join().unwrap_or_default();
-        format!("failed to parse type-aware sidecar output. sidecar stderr: {stderr}")
-    })?;
-    Ok(Some(response))
-}
-
-/// Build the hard error for a sidecar-reported environment-config failure. The
-/// sidecar only reports `error` for `package-not-found`, `api-init-failed: …`,
-/// and `snapshot-failed: …` — all toolchain gaps that must fail loud so a clean
-/// exit is never confused with type-aware not having run. A missing package has
-/// one install command; an API that refuses to start does not.
-fn sidecar_error(err: &str) -> ToolchainError {
-    if err == "package-not-found" {
-        ToolchainError::Missing {
-            what: "type-aware analysis needs the typescript-go API, but \
-                   none of typescript >= 7, @typescript/native or \
-                   @typescript/native-preview could be resolved from the project"
-                .to_owned(),
-            install_cmd: "npm install --save-dev typescript@^7".to_owned(),
-        }
-    } else {
-        ToolchainError::Unusable {
+        return Err(ToolchainError::Unusable {
             what: format!(
-                "the type-aware sidecar failed to initialize the TypeScript program ({err}) — fix \
-                 the TypeScript toolchain in this project"
+                "the type-aware sidecar did not answer within {}s and was killed, so no \
+                 type-aware rule ran on {}. A loaded machine or a huge generated file is the \
+                 usual cause: {}",
+                timeout.as_secs(),
+                quoted_files(checked.to_vec()),
+                crate::oxlint::TYPED_BUDGET_REMEDY
             ),
         }
+        .into());
+    };
+
+    if !output.status.success() {
+        return Err(ToolchainError::Unusable {
+            what: format!(
+                "the type-aware sidecar ended with {}, so no type-aware rule ran on {}. sidecar \
+                 stderr: {}",
+                output.status,
+                quoted_files(checked.to_vec()),
+                crate::runner_helpers::excerpt(&output.stderr)
+            ),
+        }
+        .into());
     }
+    let response: SidecarResponse = serde_json::from_slice(&output.stdout).with_context(|| {
+        let stderr = crate::runner_helpers::excerpt(&output.stderr);
+        format!("failed to parse type-aware sidecar output. sidecar stderr: {stderr}")
+    })?;
+    Ok(response)
+}
+
+/// The hard error for a sidecar-reported failure.
+/// It covers `api-init-failed: …`, `snapshot-failed: …` and `read-failed: …`.
+/// No install command fixes them, so none is named.
+/// The `files` at fault are named.
+fn sidecar_error(err: &str, files: Vec<String>) -> ToolchainError {
+    let on = if files.is_empty() {
+        String::new()
+    } else {
+        format!(" on {}", quoted_files(files))
+    };
+    ToolchainError::Unusable {
+        what: format!(
+            "the type-aware sidecar failed ({}){on}, so no type-aware rule ran — fix the \
+             TypeScript toolchain in this project, or rerun if a file changed meanwhile",
+            crate::output::one_line(err)
+        ),
+    }
+}
+
+/// The refusal for `files`, which no TypeScript program holds.
+/// Each is named by the path comply discovered.
+fn unplaced_error(
+    files: &[String],
+    canon_to_orig: &rustc_hash::FxHashMap<String, PathBuf>,
+) -> ToolchainError {
+    let paths = original_paths(files, canon_to_orig);
+    ToolchainError::Unusable {
+        what: format!(
+            "type-aware analysis found no TypeScript program for {}: no tsconfig.json \
+             includes it, directly or through `references`, and none sits above it — add it \
+             to a tsconfig.json",
+            quoted_files(paths)
+        ),
+    }
+}
+
+/// The discovered paths of the sidecar's canonical `files`.
+fn original_paths(
+    files: &[String],
+    canon_to_orig: &rustc_hash::FxHashMap<String, PathBuf>,
+) -> Vec<String> {
+    files
+        .iter()
+        .map(|file| {
+            canon_to_orig
+                .get(file)
+                .map_or_else(|| file.clone(), |path| path.display().to_string())
+        })
+        .collect()
+}
+
+/// `paths`, sorted, the first [`QUOTED_UNPLACED`] named.
+fn quoted_files(mut paths: Vec<String>) -> String {
+    paths.sort();
+    let more = paths.len().saturating_sub(QUOTED_UNPLACED);
+    paths.truncate(QUOTED_UNPLACED);
+    let tail = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    let named: Vec<String> = paths
+        .iter()
+        .map(|path| crate::output::one_line(path).into_owned())
+        .collect();
+    format!("{}{tail}", named.join(", "))
 }
 
 /// Map sidecar diagnostics into comply diagnostics at the rule's severity,
@@ -285,13 +379,18 @@ fn map_diagnostics(
         .collect()
 }
 
-/// Removes the temp sidecar file on drop (best-effort).
-struct TempFile<'a>(&'a Path);
-
-impl Drop for TempFile<'_> {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0);
+/// A fresh directory with a random name, for the sidecar.
+/// Only its owner can enter it.
+/// So nobody can plant or swap the script.
+fn private_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("comply-typeaware-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
+    builder.tempdir()
 }
 
 #[cfg(test)]
@@ -313,6 +412,25 @@ mod tests {
             skip_in_test_dir: false,
             skip_in_relaxed_dir: false,
         }))
+    }
+
+    // A directory named `tsconfig.json` is no project config.
+    #[test]
+    fn find_tsconfig_skips_a_directory_named_tsconfig() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        crate::files::git_init(&repo);
+        std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+        std::fs::create_dir_all(repo.join("src/tsconfig.json")).unwrap();
+        let path = repo.join("src/a.ts");
+        std::fs::write(&path, "export const A = 1;\n").unwrap();
+        let file = SourceFile {
+            path,
+            language: crate::files::Language::TypeScript,
+        };
+        let found = find_tsconfig(&[&file]).expect("the root tsconfig");
+        let root = std::fs::canonicalize(&repo).unwrap();
+        assert_eq!(found, root.join("tsconfig.json"));
     }
 
     #[test]
@@ -368,35 +486,133 @@ mod tests {
         assert_eq!(out[0].path.to_string_lossy(), "/abs/unmapped.ts");
     }
 
-    // ── fail-loud sidecar errors (#5941, #8109) ─────────────────────────────
-
-    // A `package-not-found` cause is a hard error carrying the exact install
-    // command, so `main` renders an instruction rather than a crash banner.
+    // An unplaced file is refused under its discovered path.
     #[test]
-    fn sidecar_error_package_not_found_is_installable() {
-        let err = sidecar_error("package-not-found");
-        assert!(
-            matches!(&err, ToolchainError::Missing { install_cmd, .. }
-                if install_cmd == "npm install --save-dev typescript@^7"),
-            "{err:?}"
+    fn unplaced_files_are_refused_by_their_discovered_path() {
+        let mut canon = rustc_hash::FxHashMap::default();
+        canon.insert(
+            "/private/tmp/p/y.ts".to_string(),
+            PathBuf::from("/tmp/p/y.ts"),
         );
-        assert!(
-            err.to_string()
-                .starts_with("type-aware analysis needs the typescript-go API"),
-            "{err}"
-        );
-        assert!(err.to_string().contains("@typescript/native or"), "{err}");
+        let err = unplaced_error(&["/private/tmp/p/y.ts".to_string()], &canon);
+        assert!(matches!(err, ToolchainError::Unusable { .. }), "{err:?}");
+        assert!(err.to_string().contains("for /tmp/p/y.ts:"), "{err}");
+    }
+
+    // The refusal names at most `QUOTED_UNPLACED` files.
+    #[test]
+    fn an_unplaced_refusal_counts_the_files_it_does_not_name() {
+        let files: Vec<String> = (0..=QUOTED_UNPLACED)
+            .map(|n| format!("/p/{n:02}.ts"))
+            .collect();
+        let msg = unplaced_error(&files, &rustc_hash::FxHashMap::default()).to_string();
+        assert!(msg.contains("/p/19.ts and 1 more:"), "{msg}");
+        assert!(!msg.contains("/p/20.ts"), "{msg}");
     }
 
     // An api-init / snapshot cause is a hard error too, but no single command
     // fixes it: it preserves the underlying cause and points at the toolchain.
     #[test]
     fn sidecar_error_api_init_preserves_cause() {
-        let err = sidecar_error("api-init-failed: boom");
+        let err = sidecar_error("api-init-failed: boom", Vec::new());
         assert!(matches!(err, ToolchainError::Unusable { .. }), "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("api-init-failed: boom"), "{msg}");
         assert!(msg.contains("toolchain"), "{msg}");
+    }
+
+    /// A project, and a typescript-go API that never returns.
+    fn hung_project() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        let package = dir.path().join("api");
+        std::fs::create_dir_all(&package).unwrap();
+        // The constructor blocks its thread for good.
+        let sync = "export const TypeFlags = {};\nexport class API {\n  \
+             constructor() { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }\n}\n";
+        std::fs::write(package.join("sync.mjs"), sync).unwrap();
+        let ast = "export const SyntaxKind = {};\nexport const computeLineStarts = () => [0];\n\
+             export const getTokenPosOfNode = () => 0;\n";
+        std::fs::write(package.join("ast.mjs"), ast).unwrap();
+        std::fs::write(dir.path().join("tsconfig.json"), "{}\n").unwrap();
+        std::fs::write(dir.path().join("a.ts"), "export const A = 1;\n").unwrap();
+        dir
+    }
+
+    /// The request on `a.ts` of a `hung_project`.
+    fn hung_request(dir: &Path) -> String {
+        serde_json::json!({
+            "tsconfig": dir.join("tsconfig.json").to_string_lossy(),
+            "files": [dir.join("a.ts").to_string_lossy()],
+            "rules": [REDUNDANT_NULLISH],
+            "config": { "no-duplicate-type-definition": { "min_properties": 3 } },
+            "api": dir.join("api/sync.mjs").to_string_lossy(),
+            "ast": dir.join("api/ast.mjs").to_string_lossy(),
+            "tsgo": dir.join("api/tsgo").to_string_lossy(),
+        })
+        .to_string()
+    }
+
+    // The script name was once fixed, in a shared directory.
+    // A link or a file planted there stays untouched.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_planted_at_the_old_name_is_neither_followed_nor_run() {
+        let dir = hung_project();
+        let request = hung_request(dir.path());
+        let ceiling = Duration::from_secs(1);
+        let old_name = format!("comply-typeaware-{}.mjs", std::process::id());
+        let planted = std::env::temp_dir().join(old_name);
+        let marker = dir.path().join("ran");
+        let marker_text = serde_json::to_string(&marker.to_string_lossy()).unwrap();
+        let script = format!(
+            "import {{ writeFileSync }} from \"node:fs\";\nwriteFileSync({marker_text}, \"ran\");\n"
+        );
+        let victim = dir.path().join("victim.mjs");
+        std::fs::write(&victim, &script).unwrap();
+
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let linked = run_sidecar_within(Command::new("node"), dir.path(), &request, &[], ceiling);
+        let is_link_kept = planted.is_symlink();
+        std::fs::remove_file(&planted).ok();
+        std::fs::write(&planted, &script).unwrap();
+        let filed = run_sidecar_within(Command::new("node"), dir.path(), &request, &[], ceiling);
+        let planted_text = std::fs::read_to_string(&planted).ok();
+        std::fs::remove_file(&planted).ok();
+
+        assert!(is_link_kept, "the planted link was removed");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), script);
+        assert_eq!(planted_text.as_deref(), Some(script.as_str()));
+        assert!(!marker.exists(), "the planted script ran");
+        for run in [linked, filed] {
+            let Err(error) = run else {
+                panic!("a sidecar that never answered passed");
+            };
+            let message = error.to_string();
+            assert!(message.contains("did not answer within 1s"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_sidecar_past_its_ceiling_is_refused_with_its_remedy() {
+        let dir = hung_project();
+        let request = hung_request(dir.path());
+        let ceiling = Duration::from_secs(2);
+        let checked = ["b.ts".to_owned(), "a.ts".to_owned()];
+        let Err(error) = run_sidecar_within(
+            Command::new("node"),
+            dir.path(),
+            &request,
+            &checked,
+            ceiling,
+        ) else {
+            panic!("a sidecar that never answered passed");
+        };
+        let message = error.to_string();
+        assert!(message.contains("did not answer within 2s"), "{message}");
+        assert!(message.contains("rule ran on a.ts, b.ts."), "{message}");
+        assert!(message.contains("rerun once the load drops"), "{message}");
+        assert!(message.contains(".complyignore"), "{message}");
+        assert!(message.contains("`exclude`"), "{message}");
     }
 
     /// The custom type-aware rules are registered with `Backend::TypeAware` so

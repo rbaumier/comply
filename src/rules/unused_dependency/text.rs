@@ -174,7 +174,7 @@ fn dts_dependency_refs(root: &std::path::Path) -> FxHashSet<String> {
 fn config_string_refs<'a>(indexed: impl Iterator<Item = &'a std::path::Path>) -> FxHashSet<String> {
     let mut refs = FxHashSet::default();
     for path in indexed.filter(|p| is_config_file(p)) {
-        let Ok(source) = std::fs::read_to_string(path) else {
+        let Ok(source) = crate::index_view::read_to_string(path) else {
             continue;
         };
         for literal in string_literals(&source) {
@@ -494,7 +494,7 @@ mod tests {
         .unwrap();
         fs::write(root.join("a.ts"), "export const x = 1;").unwrap();
 
-        let source_files =
+        let (source_files, _) =
             crate::files::discover(&crate::cli::ScanMode::All(root.to_path_buf())).unwrap();
         let refs: Vec<&SourceFile> = source_files.iter().collect();
         let config = Config::default();
@@ -715,7 +715,7 @@ mod tests {
         .unwrap();
         fs::write(root.join("a.ts"), "export const x = 1;").unwrap();
 
-        let source_files =
+        let (source_files, _) =
             crate::files::discover(&crate::cli::ScanMode::All(root.to_path_buf())).unwrap();
         let refs: Vec<&SourceFile> = source_files.iter().collect();
         let config = Config::default();

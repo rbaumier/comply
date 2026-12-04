@@ -24,7 +24,7 @@ impl OxcCheck for Check {
                 rule_id: super::META.id.into(),
                 message: super::message(flag.words, max),
                 severity: Severity::Error,
-                span: None,
+                span: flag.span,
             })
             .collect()
     }

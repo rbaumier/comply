@@ -60,12 +60,11 @@ fn extract_key_placeholders(
 }
 
 fn find_base_locale(dir: &Path) -> Option<(String, FxHashMap<String, Vec<String>>)> {
-    let entries = std::fs::read_dir(dir).ok()?;
+    let entries = crate::index_view::read_dir(dir).ok()?;
 
     let mut locales: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
+        .into_iter()
+        .filter_map(|path| {
             if path.extension()?.to_str()? == "json" {
                 path.file_stem()?.to_str().map(|s| s.to_string())
             } else {
@@ -84,7 +83,7 @@ fn find_base_locale(dir: &Path) -> Option<(String, FxHashMap<String, Vec<String>
     };
 
     let base_path = dir.join(format!("{base_name}.json"));
-    let content = std::fs::read_to_string(&base_path).ok()?;
+    let content = crate::index_view::read_to_string(&base_path).ok()?;
     let json: Value = serde_json::from_str(&content).ok()?;
 
     let mut placeholders = FxHashMap::default();

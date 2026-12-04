@@ -2,6 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
+use crate::rules::rust_helpers::is_test_only;
 use crate::rules::sql_helpers::RUST_STRING_KINDS;
 use crate::rules::walker::collect_nodes_of_kinds;
 
@@ -19,7 +20,7 @@ impl AstCheck for Check {
             let Ok(text) = node.utf8_text(source_bytes) else {
                 continue;
             };
-            if !super::is_blocking_create_index(text) {
+            if !super::is_blocking_create_index(text) || is_test_only(node, ctx) {
                 continue;
             }
             diagnostics.push(Diagnostic::at_node(

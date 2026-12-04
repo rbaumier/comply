@@ -224,6 +224,25 @@ pub fn run_rule_in_crate(check: &dyn RunRule, cargo_toml: &str, source: &str) ->
     run_rule(check, source, &src_path)
 }
 
+/// Runs a manifest check on `foo/Cargo.toml` of a scratch repository.
+/// `is_member` writes a workspace root above it.
+/// Its `.git` keeps out any workspace around it.
+#[must_use]
+pub fn run_manifest_check(
+    check: &dyn crate::rules::backend::TextCheck,
+    source: &str,
+    is_member: bool,
+) -> Vec<Diagnostic> {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    if is_member {
+        let root = "[workspace]\nmembers = [\"foo\"]\n";
+        std::fs::write(dir.path().join("Cargo.toml"), root).unwrap();
+    }
+    let manifest = dir.path().join("foo").join("Cargo.toml");
+    check.check(&CheckCtx::for_test(&manifest, source))
+}
+
 /// Run a rule with explicit project and file context.
 #[must_use]
 pub fn run_rule_with_ctx(
@@ -324,7 +343,11 @@ pub fn run_rule_by_id(id: &str, src: &str, path: impl AsRef<Path>) -> Vec<Diagno
     match backend {
         Backend::TreeSitter(check) => run_ast_check(check.as_ref(), src, path, project, file),
         Backend::Oxc(check) => run_oxc_check(check.as_ref(), src, path, project, file),
-        Backend::Text(check) => check.check(&CheckCtx::for_test(path, src)),
+        Backend::Text(check) => {
+            let code = (lang == Language::Sql && !check.reads_sql_comments())
+                .then(|| crate::rules::sql_helpers::mask_sql_comments(src));
+            check.check(&CheckCtx::for_test(path, code.as_deref().unwrap_or(src)))
+        }
         _ => vec![],
     }
 }

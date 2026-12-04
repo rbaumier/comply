@@ -8,6 +8,7 @@ use anyhow::Result;
 use ratatui::prelude::*;
 
 use crate::diagnostic::Diagnostic;
+use crate::output::{one_line, path_line};
 
 use super::event;
 use super::ui;
@@ -222,11 +223,11 @@ impl App {
     }
 
     pub fn display_path(&self, path: &Path) -> String {
-        path.strip_prefix(&self.cwd)
+        let shown = path
+            .strip_prefix(&self.cwd)
             .or_else(|_| path.strip_prefix(&self.cwd_canonical))
-            .unwrap_or(path)
-            .display()
-            .to_string()
+            .unwrap_or(path);
+        path_line(shown)
     }
 
     pub fn ensure_file_highlights(&mut self, path: &Arc<Path>) {
@@ -297,13 +298,14 @@ impl App {
             })
             .map(|&i| {
                 let d = &self.diagnostics[i];
+                let message = one_line(&d.message);
                 match self.view_mode {
                     ViewMode::All => unreachable!(),
                     ViewMode::ByFile => {
-                        format!("{}:{} [{}] {}", d.line, d.column, d.rule_id, d.message)
+                        format!("{}:{} [{}] {message}", d.line, d.column, d.rule_id)
                     }
                     ViewMode::ByRule => {
-                        format!("{}:{}:{} {}", d.path.display(), d.line, d.column, d.message)
+                        format!("{}:{}:{} {message}", path_line(&d.path), d.line, d.column)
                     }
                 }
             })

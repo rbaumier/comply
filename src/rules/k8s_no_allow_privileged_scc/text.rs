@@ -6,7 +6,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
@@ -15,15 +15,11 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
         return;
     }
     let Some(pair) = y::find_pair(node, source, "allowPrivilegedContainer") else { return; };
-    if y::pair_scalar_value(pair, source).as_deref() == Some("true") {
-        diagnostics.push(Diagnostic::at_node(
-            ctx.path,
-            &pair,
-            super::META.id,
-            "SecurityContextConstraints must not set allowPrivilegedContainer: true.".into(),
-            Severity::Error,
-        ));
-    }
+    let allows = |is_true: bool| {
+        is_true.then(|| "SecurityContextConstraints must not set allowPrivilegedContainer: true.".to_owned())
+    };
+    let Some(message) = y::bool_fault(pair, source, "allowPrivilegedContainer", allows) else { return; };
+    diagnostics.push(Diagnostic::at_node(ctx.path, &pair, super::META.id, message, Severity::Error));
 }
 
 

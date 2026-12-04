@@ -55,11 +55,11 @@ pub(super) fn resolves_via_jest_module_roots(
 fn module_roots_in_dir(d: &Path) -> Vec<PathBuf> {
     let mut raws: Vec<String> = Vec::new();
     for file in CONFIG_FILES {
-        if let Ok(raw) = std::fs::read_to_string(d.join(file)) {
+        if let Ok(raw) = crate::index_view::read_to_string(&d.join(file)) {
             raws.push(raw);
         }
     }
-    if let Ok(raw) = std::fs::read_to_string(d.join("package.json"))
+    if let Ok(raw) = crate::index_view::read_to_string(&d.join("package.json"))
         && let Some(jest) = jest_block(&raw) {
             raws.push(jest.to_string());
         }
@@ -253,7 +253,7 @@ const SOURCE_EXTENSIONS: &[&str] =
 /// directory containing an `index.*` entry. Also matches a non-source file
 /// (e.g. an `img/` asset) resolved by Jest's `moduleNameMapper`/transforms.
 fn local_source_exists(candidate: &Path) -> bool {
-    if candidate.is_file() {
+    if crate::index_view::is_file(candidate) {
         return true;
     }
     if let (Some(name), Some(parent)) = (
@@ -261,19 +261,15 @@ fn local_source_exists(candidate: &Path) -> bool {
         candidate.parent(),
     ) {
         for ext in SOURCE_EXTENSIONS {
-            if parent.join(format!("{name}.{ext}")).is_file() {
+            if crate::index_view::is_file(&parent.join(format!("{name}.{ext}"))) {
                 return true;
             }
         }
     }
-    if candidate.is_dir()
+    crate::index_view::is_dir(candidate)
         && SOURCE_EXTENSIONS
             .iter()
-            .any(|ext| candidate.join(format!("index.{ext}")).is_file())
-    {
-        return true;
-    }
-    false
+            .any(|ext| crate::index_view::is_file(&candidate.join(format!("index.{ext}"))))
 }
 
 #[cfg(test)]

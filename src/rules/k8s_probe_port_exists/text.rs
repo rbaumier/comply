@@ -67,9 +67,11 @@ fn check_probe(
     }
 }
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) { return; }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
+    // A patch's container may keep its live ports.
+    if y::is_patch(node, ctx) { return; }
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
     for container in y::containers_of_pod_spec(pod_spec, source, true) {
         let (numbers, names) = collect_container_ports(container, source);

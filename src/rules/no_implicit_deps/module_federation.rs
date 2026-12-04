@@ -41,7 +41,7 @@ pub(super) fn remote_names(importer: &Path, stop_at: Option<&Path>) -> FxHashSet
     while let Some(d) = dir {
         for file in CONFIG_FILES {
             let path = d.join(file);
-            if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(raw) = crate::index_view::read_to_string(&path) {
                 collect_remote_names(&raw, &mut names);
             }
         }

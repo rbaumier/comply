@@ -9,7 +9,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
@@ -21,7 +21,10 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
         .and_then(|m| y::find_pair(m, source, "maxUnavailable"));
     match pair {
         Some(pair_node) => {
-            if y::pair_scalar_value(pair_node, source).as_deref() != Some("0") {
+            let text = y::pair_scalar_value(pair_node, source);
+            let is_zero = text.as_deref().is_some_and(is_zero_amount);
+            // A template is judged once rendered.
+            if !is_zero && !y::is_templated(pair_node, source) {
                 diagnostics.push(Diagnostic::at_node(
                     ctx.path,
                     &pair_node,
@@ -30,6 +33,9 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
                     Severity::Error,
                 ));
             }
+        }
+        None if y::is_patch(node, ctx) => {
+            // A patch keeps the live strategy.
         }
         None => {
             diagnostics.push(Diagnostic::at_node(
@@ -40,6 +46,15 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
                 Severity::Error,
             ));
         }
+    }
+}
+
+/// Whether `text` reads as a zero count or percent.
+/// A percent is decimal. A count reads as YAML 1.1 does.
+fn is_zero_amount(text: &str) -> bool {
+    match text.strip_suffix('%') {
+        Some(percent) => percent.parse::<i64>() == Ok(0),
+        None => y::yaml_int(text) == Some(0),
     }
 }
 

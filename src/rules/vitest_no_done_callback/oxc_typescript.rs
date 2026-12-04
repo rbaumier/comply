@@ -41,7 +41,9 @@ fn first_param_is_done(params: &FormalParameters) -> bool {
 
 /// True when `dir` holds any `karma.conf.*` file.
 fn dir_has_karma_config(dir: &Path) -> bool {
-    KARMA_CONFIG_NAMES.iter().any(|name| dir.join(name).is_file())
+    KARMA_CONFIG_NAMES
+        .iter()
+        .any(|name| crate::index_view::is_file(&dir.join(name)))
 }
 
 /// True when `path` sits in a subtree configured to run under Karma/Jasmine —

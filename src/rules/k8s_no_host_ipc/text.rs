@@ -3,20 +3,14 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) { return; }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
     let Some(pair) = y::find_pair(pod_spec, source, "hostIPC") else { return; };
-    if y::pair_scalar_value(pair, source).as_deref() == Some("true") {
-        diagnostics.push(Diagnostic::at_node(
-            ctx.path,
-            &pair,
-            super::META.id,
-            "Pod spec sets `hostIPC: true`; remove to isolate the IPC namespace.".into(),
-            Severity::Error,
-        ));
-    }
+    let shares = |is_true: bool| is_true.then(|| "Pod spec sets `hostIPC: true`; remove to isolate the IPC namespace.".to_owned());
+    let Some(message) = y::bool_fault(pair, source, "hostIPC", shares) else { return; };
+    diagnostics.push(Diagnostic::at_node(ctx.path, &pair, super::META.id, message, Severity::Error));
 }
 
 

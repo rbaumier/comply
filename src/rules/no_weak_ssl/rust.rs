@@ -4,6 +4,7 @@
 //! in string literals and identifiers.
 
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::rules::rust_helpers::is_test_only;
 
 const WEAK_PROTOCOLS: &[&str] = &["SSLv2", "SSLv3", "TLSv1.0", "TLSv1.1", "TLSv1"];
 
@@ -42,6 +43,9 @@ crate::ast_check! { on ["string_literal", "raw_string_literal"] => |node, source
         return;
     }
 
+    if is_test_only(node, ctx) {
+        return;
+    }
     let pos = node.start_position();
     diagnostics.push(Diagnostic {
         path: std::sync::Arc::clone(&ctx.path_arc),

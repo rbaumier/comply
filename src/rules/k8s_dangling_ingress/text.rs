@@ -1,10 +1,10 @@
 //! k8s-dangling-ingress tree-sitter backend (YAML AST).
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::project::k8s_index::K8sIndex;
+use crate::project::k8s_index::namespace_of;
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) { return; }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     if kind != "Ingress" { return; }
@@ -12,10 +12,7 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     let k8s_index = ctx.project.k8s_index();
     if k8s_index.is_empty() { return; }
 
-    let namespace = y::descend_mapping(node, source, &["metadata"])
-        .and_then(|meta| y::find_pair(meta, source, "namespace"))
-        .and_then(|pair| y::pair_scalar_value(pair, source))
-        .unwrap_or_else(|| K8sIndex::default_namespace().to_string());
+    let namespace = namespace_of(node, source);
 
     let Some(rules_seq) = y::descend_sequence(node, source, &["spec", "rules"]) else { return; };
     for rule_map in y::sequence_item_mappings(rules_seq) {

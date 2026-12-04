@@ -82,7 +82,7 @@ impl OxcCheck for Check {
             // `compilerOptions.outDir` (e.g. pnpm's `outDir: lib`) targets
             // compiled output: gitignored and absent in a clean checkout, so the
             // import is expected to be unresolved at lint time.
-            if resolves_into_out_dir(ctx, &imp.specifier) {
+            if ctx.project.resolves_into_out_dir(ctx.path, &imp.specifier) {
                 continue;
             }
             // A relative import resolving into a directory the project's own
@@ -167,7 +167,7 @@ pub(super) fn is_existing_asset_import(importer: &Path, specifier: &str) -> bool
     let Some(base_dir) = importer.parent() else {
         return false;
     };
-    base_dir.join(specifier).is_file()
+    crate::index_view::is_file(&base_dir.join(specifier))
 }
 
 /// True for a relative specifier that resolves to a real source file on disk,
@@ -189,11 +189,14 @@ pub(super) fn is_existing_source_import(importer: &Path, specifier: &str) -> boo
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| SOURCE_EXTS.contains(&ext))
-        && raw.is_file()
+        && crate::index_view::is_file(&raw)
     {
         return true;
     }
-    if SOURCE_EXTS.iter().any(|ext| raw.with_extension(ext).is_file()) {
+    if SOURCE_EXTS
+        .iter()
+        .any(|ext| crate::index_view::is_file(&raw.with_extension(ext)))
+    {
         return true;
     }
     // A specifier whose last dot-segment is not a source extension
@@ -202,19 +205,22 @@ pub(super) fn is_existing_source_import(importer: &Path, specifier: &str) -> boo
     if let Some(raw_str) = raw.to_str()
         && SOURCE_EXTS
             .iter()
-            .any(|ext| Path::new(&format!("{raw_str}.{ext}")).is_file())
+            .any(|ext| crate::index_view::is_file(Path::new(&format!("{raw_str}.{ext}"))))
     {
         return true;
     }
     // TypeScript `nodeNext`/`node16`: a `.js` specifier whose only on-disk
     // counterpart is a declaration file (`logger.d.ts`, no `.ts` source)
     // resolves there. Replace the JS extension with each `.d.*` form.
-    if DECL_EXTS.iter().any(|ext| raw.with_extension(ext).is_file()) {
+    if DECL_EXTS
+        .iter()
+        .any(|ext| crate::index_view::is_file(&raw.with_extension(ext)))
+    {
         return true;
     }
     if SOURCE_EXTS
         .iter()
-        .any(|ext| raw.join(format!("index.{ext}")).is_file())
+        .any(|ext| crate::index_view::is_file(&raw.join(format!("index.{ext}"))))
     {
         return true;
     }
@@ -235,16 +241,18 @@ pub(super) fn is_existing_source_import(importer: &Path, specifier: &str) -> boo
 ///
 /// [`PackageJson::entry_files`]: crate::project::PackageJson::entry_files
 fn directory_resolves_via_package_json(dir: &Path) -> bool {
-    if !dir.is_dir() {
+    if !crate::index_view::is_dir(dir) {
         return false;
     }
-    let Ok(raw) = std::fs::read_to_string(dir.join("package.json")) else {
+    let Ok(raw) = crate::index_view::read_to_string(&dir.join("package.json")) else {
         return false;
     };
     let Some(pkg) = crate::project::PackageJson::parse(&raw) else {
         return false;
     };
-    pkg.entry_files.iter().any(|entry| dir.join(entry).is_file())
+    pkg.entry_files
+        .iter()
+        .any(|entry| crate::index_view::is_file(&dir.join(entry)))
 }
 
 /// True for an extensionless relative specifier (e.g. `./schema`,
@@ -261,42 +269,7 @@ pub(super) fn has_generated_json_sibling(importer: &Path, specifier: &str) -> bo
     let Some(base_dir) = importer.parent() else {
         return false;
     };
-    base_dir.join(specifier).with_extension("json").is_file()
-}
-
-/// Resolve a path lexically — collapse `.`/`..` segments without touching the
-/// filesystem, since the tsconfig `outDir` is gitignored and absent in a clean
-/// checkout. `..` pops the last normal segment; a `..` with nothing left to pop
-/// is preserved.
-fn normalize_lexical(path: &Path) -> std::path::PathBuf {
-    let mut out = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// True when `specifier`, resolved relative to the importer, lands inside the
-/// compiled-output directory declared by the nearest tsconfig's
-/// `compilerOptions.outDir`. Lexical comparison only — the outDir is absent in a
-/// clean checkout, so canonicalizing would fail.
-fn resolves_into_out_dir(ctx: &CheckCtx, specifier: &str) -> bool {
-    let Some(out_dir) = ctx.project.tsconfig_out_dir(ctx.path) else {
-        return false;
-    };
-    let Some(base_dir) = ctx.path.parent() else {
-        return false;
-    };
-    let resolved = normalize_lexical(&base_dir.join(specifier));
-    resolved.starts_with(normalize_lexical(&out_dir))
+    crate::index_view::is_file(&base_dir.join(specifier).with_extension("json"))
 }
 
 #[cfg(test)]

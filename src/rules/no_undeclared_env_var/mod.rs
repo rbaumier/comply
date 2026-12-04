@@ -61,7 +61,7 @@ fn is_undeclared(ctx: &CheckCtx, name: &str) -> bool {
     else {
         return false;
     };
-    let Ok(text) = std::fs::read_to_string(dir.join(".env.example")) else {
+    let Ok(text) = crate::index_view::read_to_string(&dir.join(".env.example")) else {
         return false;
     };
     !text.lines().any(|line| declared_key(line) == Some(name))

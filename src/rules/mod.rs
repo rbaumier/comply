@@ -40,6 +40,7 @@ pub mod identifier_words;
 pub mod jsdoc_helpers;
 pub mod jsdoc_text_helpers;
 pub mod jsx;
+pub mod manifest_backends;
 pub mod meta;
 pub mod meta_registry;
 pub mod module_system;
@@ -60,6 +61,8 @@ pub mod test_assertion_helpers;
 pub mod test_guard_helpers;
 #[cfg(test)]
 pub mod test_helpers;
+#[cfg(test)]
+mod test_only_fixture_tests;
 pub mod test_validation_rejection;
 pub mod throw_assertion;
 pub mod unknown_type;
@@ -69,6 +72,7 @@ pub mod vue_sfc_oxc;
 pub mod vue_shadow_scope;
 pub mod vue_template_helpers;
 pub mod walker;
+pub mod yaml_block_scalar;
 pub mod yaml_k8s_helpers;
 pub mod zod_helpers;
 

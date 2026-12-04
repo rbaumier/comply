@@ -4,6 +4,7 @@
 //! adapted to Rust's `string_literal` / `raw_string_literal` nodes.
 
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::rules::rust_helpers::is_test_only;
 
 fn contains_ecb(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -28,6 +29,9 @@ fn contains_ecb(text: &str) -> bool {
 crate::ast_check! { on ["string_literal", "raw_string_literal"] => |node, source, ctx, diagnostics|
     let Ok(text) = node.utf8_text(source) else { return };
     if !contains_ecb(text) {
+        return;
+    }
+    if is_test_only(node, ctx) {
         return;
     }
     let pos = node.start_position();

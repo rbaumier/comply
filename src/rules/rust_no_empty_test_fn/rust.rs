@@ -220,7 +220,7 @@ fn is_compile_fail_fixture(path: &Path) -> bool {
 fn has_expected_output_sibling(path: &Path) -> bool {
     ["stderr", "stdout"]
         .iter()
-        .any(|ext| path.with_extension(ext).exists())
+        .any(|ext| crate::index_view::exists(&path.with_extension(ext)))
 }
 
 /// True if `path` contains a `ui` / `fail` / `compile-fail` segment that is

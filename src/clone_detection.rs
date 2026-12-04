@@ -1264,7 +1264,7 @@ fn tokenize_file(parser: &mut Parser, file: &SourceFile) -> Option<FileTokens> {
         return None;
     }
     let grammar_tag = grammar_family(file.language)?;
-    let source_str = std::fs::read_to_string(&file.path).ok()?;
+    let source_str = crate::index_view::read_to_string(&file.path).ok()?;
     // Header markers (`@generated`, blanket `eslint-disable`, …) flag a file as
     // machine-emitted even when its name and directory carry no codegen signal.
     // The path-based filter in `lint_files` cannot see these, so drop them here
@@ -1591,14 +1591,12 @@ mod tests {
 
     #[test]
     fn no_clones_in_content_marked_generated_files_issue1284() {
-        // Files carrying a codegen header (`@generated`, blanket `eslint-disable`)
-        // are machine-emitted and structurally repetitive by design. They carry
-        // no `.gen`/`generated/` path signal, so only the content scan inside
-        // `tokenize_file` can drop them — clone detection bypasses the engine
-        // gate that already honors this.
+        // A strict `@generated` header marks a machine-emitted file.
+        // It carries no `.gen` or `generated/` path signal.
+        // Only `tokenize_file` can drop it: clone detection bypasses the engine.
         let dir = tempfile::tempdir().unwrap();
         let block = format!(
-            "/* eslint-disable */\n// @generated\n{}",
+            "// @generated\n/* eslint-disable */\n{}",
             large_ts_block(20)
         );
         let pa = dir.path().join("src/a.ts");

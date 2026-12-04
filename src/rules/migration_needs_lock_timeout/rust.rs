@@ -8,6 +8,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
+use crate::rules::rust_helpers::is_test_only;
 use crate::rules::sql_helpers::RUST_STRING_KINDS;
 
 #[derive(Default)]
@@ -53,6 +54,9 @@ impl AstCheck for Check {
             return;
         }
         if !super::contains_ddl(text) || super::declares_lock_timeout(text) {
+            return;
+        }
+        if is_test_only(node, ctx) {
             return;
         }
         let pos = node.start_position();

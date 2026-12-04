@@ -36,7 +36,9 @@ fn theme() -> &'static Theme {
         if let Some(t) = ts.themes.remove(name) {
             return t;
         }
-        eprintln!("comply: unknown theme \"{name}\", using \"{DEFAULT_THEME}\"");
+        crate::output::warn(&format!(
+            "unknown theme \"{name}\", using \"{DEFAULT_THEME}\""
+        ));
         ts.themes.remove(DEFAULT_THEME).unwrap()
     })
 }

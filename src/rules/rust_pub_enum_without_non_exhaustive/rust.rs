@@ -131,7 +131,7 @@ fn is_internal_crate(path: &Path) -> bool {
     // must only flag when the crate is *provably* published, so any failure to
     // read or parse the manifest fails open to "internal" — notably TOML 1.1
     // multiline inline tables, which the `toml` 0.8 parser rejects.
-    let Ok(content) = std::fs::read_to_string(&manifest) else {
+    let Ok(content) = crate::index_view::read_to_string(&manifest) else {
         return true;
     };
     let Ok(value) = content.parse::<toml::Value>() else {
@@ -159,7 +159,7 @@ fn nearest_manifest(path: &Path) -> Option<PathBuf> {
     let mut dir = path.parent();
     while let Some(d) = dir {
         let cargo_toml = d.join("Cargo.toml");
-        if cargo_toml.is_file() {
+        if crate::index_view::is_file(&cargo_toml) {
             return Some(cargo_toml);
         }
         dir = d.parent();
@@ -172,7 +172,7 @@ fn nearest_workspace_manifest(path: &Path, nearest: &Path) -> Option<PathBuf> {
     while let Some(d) = dir {
         let cargo_toml = d.join("Cargo.toml");
         if cargo_toml != nearest
-            && let Ok(content) = std::fs::read_to_string(&cargo_toml)
+            && let Ok(content) = crate::index_view::read_to_string(&cargo_toml)
             && let Ok(value) = content.parse::<toml::Value>()
             && value.get("workspace").is_some_and(toml::Value::is_table)
         {

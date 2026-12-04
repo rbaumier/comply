@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2096 rules across 153 categories.
+2099 rules across 153 categories.
 
 ## Categories
 
@@ -69,7 +69,7 @@
 - [imports > testing](#imports-testing) (1 rules)
 - [jsdoc](#jsdoc) (26 rules)
 - [json](#json) (1 rules)
-- [kubernetes](#kubernetes) (60 rules)
+- [kubernetes](#kubernetes) (62 rules)
 - [lint-comments](#lint-comments) (3 rules)
 - [naming](#naming) (11 rules)
 - [nextjs](#nextjs) (24 rules)
@@ -115,7 +115,7 @@
 - [rust > security](#rust-security) (2 rules)
 - [rust > serde](#rust-serde) (1 rules)
 - [rust > testing](#rust-testing) (2 rules)
-- [security](#security) (66 rules)
+- [security](#security) (67 rules)
 - [security > api-design](#security-api-design) (1 rules)
 - [security > code-quality](#security-code-quality) (3 rules)
 - [security > regex](#security-regex) (2 rules)
@@ -1339,6 +1339,7 @@
 | `k8s-hpa-min-three-replicas` | HorizontalPodAutoscaler minReplicas must be at least 3 to survive node drains. | Set `spec.minReplicas: 3` (or higher) on the HorizontalPodAutoscaler. |
 | `k8s-invalid-target-ports` | Port names must conform to IANA naming: lowercase, alphanumeric, hyphens, 1-15 chars, start/end with alphanumeric. | Rename the port to match IANA conventions (e.g. `http`, `grpc`, `metrics`). |
 | `k8s-job-ttl-required` | Job manifests must set `spec.ttlSecondsAfterFinished` so completed Jobs are garbage-collected. | Add `spec.ttlSecondsAfterFinished: <seconds>` to the Job (e.g. 3600 for one hour). |
+| `k8s-json-manifest-unreadable` | kubectl reads this JSON manifest, but comply's YAML grammar reads it otherwise or not at all, so Kubernetes rules may miss what kubectl applies. | Write one plain JSON object per file, each key once. |
 | `k8s-min-replicas-two` | Deployments must have replicas >= 2 (or HPA minReplicas >= 2) for availability. | Set `spec.replicas: 2` or higher, or use a HorizontalPodAutoscaler with minReplicas >= 2. |
 | `k8s-mismatching-selector` | Deployment selector.matchLabels must match spec.template.metadata.labels. | Ensure spec.selector.matchLabels is a subset of spec.template.metadata.labels. |
 | `k8s-no-allow-privileged-scc` | OpenShift SecurityContextConstraints must not set allowPrivilegedContainer: true. | Set `allowPrivilegedContainer: false` on the SecurityContextConstraints, or remove the field. |
@@ -1362,6 +1363,7 @@
 | `k8s-no-unsafe-proc-mount` | Container sets `securityContext.procMount: Unmasked`; this exposes /proc paths normally hidden by the runtime. | Remove `procMount: Unmasked` (or set to `Default`). |
 | `k8s-no-unsafe-sysctls` | Pod securityContext.sysctls must not contain unsafe namespaced sysctls. | Remove unsafe sysctls (kernel.msg*, kernel.sem*, kernel.shm*, fs.mqueue.*, net.*) or restrict via PodSecurityPolicy / kubelet allowed-unsafe-sysctls. |
 | `k8s-no-writable-host-mount` | Pod uses a hostPath volume; mount it as readOnly or remove the host mount entirely. | Avoid hostPath volumes; if required, mark the corresponding volumeMount as `readOnly: true`. |
+| `k8s-non-canonical-manifest` | A manifest uses a merge key, an alias, a repeated key, an unreadable key, a tag that may change its value, or a %TAG directive. kubectl resolves each, but no Kubernetes rule reads them. | Write each key once and each value as plain text, without merge keys, aliases, binary or escaped tags, or %TAG directives. |
 | `k8s-non-existent-service-account` | Workload spec.serviceAccountName must reference a ServiceAccount that exists in the project. | Create the referenced ServiceAccount in the matching namespace, or fix the serviceAccountName value. |
 | `k8s-pdb-eviction-policy` | PodDisruptionBudget must declare `spec.unhealthyPodEvictionPolicy` to allow eviction of unhealthy pods. | Add `spec.unhealthyPodEvictionPolicy: AlwaysAllow` (or `IfHealthyBudget`) to the PDB. |
 | `k8s-prefer-secret-files-over-env` | Container env entries should not source values from `secretKeyRef`; mount the Secret as a file instead. | Mount the Secret via `volumes`/`volumeMounts` and read the value from the filesystem; env vars leak through `kubectl describe` and child processes. |
@@ -2111,6 +2113,7 @@
 | `security-require-pkce-oauth` | OAuth authorize URLs must include a `code_challenge` (PKCE). | Generate a PKCE verifier/challenge and append `code_challenge` and `code_challenge_method` to the authorize URL. |
 | `security-require-rate-limit-auth` | Auth routes (`/login`, `/signup`, `/reset`) must be rate-limited. | Add a rate-limit middleware (e.g. `rateLimit`, `rateLimiter`) to the auth route handler chain. |
 | `serialize-javascript-no-unsafe` | `serialize(value, { unsafe: true })` disables HTML escaping (XSS risk). | Don't use unsafe option in serialize-javascript, it disables HTML escaping. |
+| `yaml-no-unicode-line-break` | YAML 1.1 loaders, kubectl among them, read NEL, LS and PS as line breaks; comply's YAML 1.2 parser does not, so the two read different documents. | Replace the character with a plain newline, or quote the scalar that holds it. |
 
 ## security > api-design
 
@@ -2192,7 +2195,7 @@
 | `sql-no-rename-column` | `ALTER TABLE ... RENAME COLUMN` breaks running deploys. | Use expand-contract: add the new column, dual-write from the app, backfill, switch reads, drop the old column in a later release. A single RENAME COLUMN is a breaking change for any process with cached query plans. |
 | `sql-no-reserved-keyword-identifiers` | PostgreSQL reserved words must not be used as table or column names. | Rename identifiers like `user`, `order`, `group`, `table` — otherwise every reference requires double-quoting, which leaks into ORMs and breaks silently. |
 | `sql-no-select-star` | `SELECT *` wastes bandwidth and prevents covering indexes. | List columns explicitly: `SELECT id, name, email` instead of `SELECT *`. Explicit columns enable index-only scans and make the API contract visible. |
-| `sql-no-select-then-insert-race` | Sequential SELECT + INSERT on the same key is a TOCTOU race. | Use `INSERT ... ON CONFLICT (key) DO NOTHING` (or `DO UPDATE`) in a single statement. Two round-trips let concurrent writers insert between the SELECT and INSERT. |
+| `sql-no-select-then-insert-race` | Sequential SELECT + INSERT on the same key is a TOCTOU race. Both must sit in one function: a race split across two functions is not flagged. | Use `INSERT ... ON CONFLICT (key) DO NOTHING` (or `DO UPDATE`) in a single statement. Two round-trips let concurrent writers insert between the SELECT and INSERT. |
 | `sql-no-serial-use-identity` | `SERIAL`/`BIGSERIAL`/`SMALLSERIAL` create implicit sequences with surprising ownership and permission semantics. | Use `GENERATED ALWAYS AS IDENTITY` (or `GENERATED BY DEFAULT AS IDENTITY`). Identity columns are SQL-standard, own their sequences cleanly, and survive `pg_dump --data-only` correctly. |
 | `sql-no-truncate-in-app` | `TRUNCATE` bypasses triggers, FK checks, and row-level audit. | Use `DELETE FROM table` so triggers, FK cascades and audit logs fire. `TRUNCATE` belongs to ops-only maintenance scripts, not application queries. |
 | `sql-no-union-when-union-all` | `UNION` forces a dedup sort; prefer `UNION ALL` when rows are already unique. | If both sides include a primary key or are otherwise guaranteed distinct, use `UNION ALL`. The dedup step in `UNION` requires a hash or sort across the combined set. |

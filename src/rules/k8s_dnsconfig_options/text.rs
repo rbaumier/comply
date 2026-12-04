@@ -3,14 +3,14 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) { return; }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     if !matches!(kind.as_str(), "Pod" | "Deployment" | "StatefulSet" | "DaemonSet") { return; }
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
 
     let has_options = y::descend_sequence(pod_spec, source, &["dnsConfig", "options"]).is_some();
-    if has_options { return; }
+    if has_options || y::is_patch(node, ctx) { return; }
 
     diagnostics.push(Diagnostic::at_node(
         ctx.path,

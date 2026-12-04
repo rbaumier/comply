@@ -5,6 +5,7 @@
 //! favor of HTTP-semantic resource paths.
 
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::rules::rust_helpers::is_test_only;
 
 crate::ast_check! { on ["string_literal", "raw_string_literal"] => |node, source, ctx, diagnostics|
     let Ok(text) = node.utf8_text(source) else {
@@ -13,6 +14,10 @@ crate::ast_check! { on ["string_literal", "raw_string_literal"] => |node, source
     let Some(verb) = super::verb_url_match::contains_verb_url(text) else {
         return;
     };
+    // Test-only URLs are fixtures.
+    if is_test_only(node, ctx) {
+        return;
+    }
     let pos = node.start_position();
     diagnostics.push(Diagnostic {
         path: std::sync::Arc::clone(&ctx.path_arc),

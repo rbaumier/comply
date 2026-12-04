@@ -2,6 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
+use crate::rules::rust_helpers::is_test_only;
 use crate::rules::sql_helpers::{RUST_STRING_KINDS, is_sql_string};
 
 #[derive(Debug)]
@@ -29,6 +30,9 @@ impl AstCheck for Check {
         let Some(func) = super::find_bad_func_in_where(text) else {
             return;
         };
+        if is_test_only(node, ctx) {
+            return;
+        }
         diagnostics.push(Diagnostic::at_node(
             ctx.path,
             &node,

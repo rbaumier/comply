@@ -24,7 +24,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ignore::gitignore::Gitignore;
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -33,6 +33,7 @@ use serde_json::Value;
 use crate::config::Config;
 use crate::files::SourceFile;
 use crate::frameworks::FrameworkDef;
+use crate::rules::path_utils::normalize_lexical;
 
 pub mod eslint_ignore;
 pub mod generated_shape_index;
@@ -1875,8 +1876,8 @@ fn quoted_string_literals(text: &str) -> impl Iterator<Item = &str> {
 /// `global-setup.ts` target; also handles a directory specifier resolving to its
 /// `index` file.
 fn specifier_resolves_to(config_dir: &Path, spec: &str, target: &Path) -> bool {
-    let resolved = lexical_normalize(&config_dir.join(spec));
-    let target = lexical_normalize(target);
+    let resolved = normalize_lexical(&config_dir.join(spec));
+    let target = normalize_lexical(target);
     let resolved_stem = strip_module_extension(&resolved);
     let target_stem = strip_module_extension(&target);
     resolved == target || resolved_stem == target_stem || resolved_stem.join("index") == target_stem
@@ -1891,26 +1892,6 @@ fn alias_suffix<'a>(key: &str, spec: &'a str) -> Option<&'a str> {
         Some(prefix) => spec.strip_prefix(prefix),
         None => (key == spec).then_some(""),
     }
-}
-
-/// `path` with `.` components dropped and `..` components collapsed against the
-/// preceding segment, without touching the filesystem. Lets a config specifier
-/// (`'./global-setup.ts'`) compare equal to the target's stored path
-/// (`<dir>/global-setup.ts`), whose components carry no `.`/`..`.
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// The fixed directory prefix of a tsconfig `include` entry: everything before
@@ -2122,6 +2103,21 @@ impl Tsconfig {
 /// resolver's `read_path_aliases_rec`. Guards against pathological cycles.
 pub(crate) const TSCONFIG_MAX_DEPTH: u8 = 10;
 
+/// The npm package manifest.
+const PACKAGE_JSON: &str = "package.json";
+
+/// The pnpm workspace file.
+const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
+
+/// The Prisma schema file.
+const PRISMA_SCHEMA: &str = "schema.prisma";
+
+/// The library root Cargo finds by default.
+const LIB_ROOT: &str = "src/lib.rs";
+
+/// The binary root Cargo finds by default.
+const MAIN_ROOT: &str = "src/main.rs";
+
 /// Read a tsconfig.json at `path`, follow its `extends` chain and project
 /// `references`, and return the merged result. Depth-tracked to bound recursion
 /// (shared across both `extends` and `references`) by [`TSCONFIG_MAX_DEPTH`].
@@ -2129,7 +2125,7 @@ fn load_tsconfig_file(path: &Path, depth: u8) -> Option<Tsconfig> {
     if depth >= TSCONFIG_MAX_DEPTH {
         return None;
     }
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = crate::index_view::read_to_string(path).ok()?;
     let json: Value = parse_jsonc(&raw)?;
 
     let mut merged = parse_tsconfig_value(&json);
@@ -2223,7 +2219,7 @@ fn resolve_extends(referrer: &Path, extends: &str) -> Option<PathBuf> {
     if extends.starts_with('.') || Path::new(extends).is_absolute() {
         let dir = referrer.parent().unwrap_or_else(|| Path::new("."));
         let mut candidate = dir.join(extends);
-        if candidate.extension().is_none() && !candidate.is_file() {
+        if candidate.extension().is_none() && !crate::index_view::is_file(&candidate) {
             candidate.set_extension("json");
         }
         return Some(candidate);
@@ -2478,6 +2474,13 @@ pub struct CargoManifest {
     explicit_target_paths: Vec<PathBuf>,
     /// `[lib] path`, relative to `manifest_dir`.
     lib_path: Option<PathBuf>,
+    /// `[[bin]] path` fields, relative to `manifest_dir`.
+    bin_paths: Vec<PathBuf>,
+    /// `[[example]] path` fields, relative to `manifest_dir`.
+    example_paths: Vec<PathBuf>,
+    test_paths: Vec<PathBuf>,
+    /// The files the package's targets reach, walked on first use.
+    module_reach: OnceLock<ModuleReach>,
     /// An async runtime (`tokio`, `async-std`, `futures`) is declared in any
     /// dependency section.
     async_runtime: bool,
@@ -2489,9 +2492,8 @@ pub struct CargoManifest {
     /// A derive-based error-handling library (`thiserror`, `snafu`, `miette`,
     /// `derive_more`, `error-stack`) is declared in any dependency section.
     error_derive_crate: bool,
-    /// `[package.metadata] cargo-fuzz = true`, or a fuzzing-runtime dependency
-    /// (`libfuzzer-sys`, `afl`, `honggfuzz`) is declared in any dependency
-    /// section — the crate is a fuzz harness.
+    /// The crate is a fuzz harness.
+    /// See [`CargoManifest::is_fuzz_crate`].
     fuzz_crate: bool,
     /// `[package].links` is set — the crate declares it links a native library.
     /// Cargo allows exactly one crate per native library to set this key, so its
@@ -2524,8 +2526,7 @@ impl CargoManifest {
     /// as async.
     const ASYNC_RUNTIMES: &'static [&'static str] = &["tokio", "async-std", "async_std", "futures"];
 
-    /// Fuzzing runtimes whose presence in any dependency section marks the crate
-    /// as a fuzz harness (cargo-fuzz `libfuzzer-sys`, AFL `afl`, honggfuzz).
+    /// Fuzzing engines: cargo-fuzz `libfuzzer-sys`, AFL `afl`, honggfuzz.
     const FUZZ_RUNTIMES: &'static [&'static str] = &["libfuzzer-sys", "afl", "honggfuzz"];
 
     /// Parse a `Cargo.toml`'s raw text. `manifest_dir` is the directory holding
@@ -2583,6 +2584,20 @@ impl CargoManifest {
             .and_then(toml::Value::as_str)
             .map(PathBuf::from);
 
+        let target_paths = |table: &str| -> Vec<PathBuf> {
+            value
+                .get(table)
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|target| target.get("path").and_then(toml::Value::as_str))
+                .map(PathBuf::from)
+                .collect()
+        };
+        let bin_paths = target_paths("bin");
+        let example_paths = target_paths("example");
+        let test_paths = target_paths("test");
+
         let async_runtime = ["dependencies", "dev-dependencies", "build-dependencies"]
             .iter()
             .filter_map(|section| value.get(section).and_then(toml::Value::as_table))
@@ -2603,11 +2618,17 @@ impl CargoManifest {
             .and_then(|metadata| metadata.get("cargo-fuzz"))
             .and_then(toml::Value::as_bool)
             .unwrap_or(false);
-        let fuzz_runtime_dep = ["dependencies", "dev-dependencies", "build-dependencies"]
-            .iter()
-            .filter_map(|section| value.get(section).and_then(toml::Value::as_table))
-            .any(|table| Self::FUZZ_RUNTIMES.iter().any(|rt| table.contains_key(*rt)));
-        let fuzz_crate = fuzz_metadata || fuzz_runtime_dep;
+        // A dev, build or optional engine stays out of the release build.
+        let fuzz_engine_required = value
+            .get("dependencies")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|deps| {
+                Self::FUZZ_RUNTIMES
+                    .iter()
+                    .filter_map(|engine| deps.get(*engine))
+                    .any(|spec| spec.get("optional").and_then(toml::Value::as_bool) != Some(true))
+            });
+        let fuzz_crate = fuzz_metadata || fuzz_engine_required;
 
         let no_std_category = value
             .get("package")
@@ -2649,6 +2670,10 @@ impl CargoManifest {
             has_bin_table,
             explicit_target_paths,
             lib_path,
+            bin_paths,
+            example_paths,
+            test_paths,
+            module_reach: OnceLock::new(),
             async_runtime,
             no_std_category,
             testing_crate,
@@ -2663,7 +2688,7 @@ impl CargoManifest {
     /// True when the crate builds no library target: no `[lib]` table and no
     /// `src/lib.rs` next to the manifest.
     pub fn is_binary_only(&self) -> bool {
-        !self.has_lib_table && !self.manifest_dir.join("src/lib.rs").is_file()
+        !self.has_lib_table && !crate::index_view::is_file(&self.manifest_dir.join(LIB_ROOT))
     }
 
     /// True when the crate builds at least one binary target: a `[[bin]]`
@@ -2681,20 +2706,19 @@ impl CargoManifest {
     ///
     /// [`is_binary_only`]: CargoManifest::is_binary_only
     pub fn declares_binary(&self) -> bool {
-        if self.has_bin_table || self.manifest_dir.join("src/main.rs").is_file() {
+        if self.has_bin_table || crate::index_view::is_file(&self.manifest_dir.join(MAIN_ROOT)) {
             return true;
         }
         // Only direct children of `src/bin/` are targets, in either of Cargo's
         // two shapes: the `foo.rs` file and the `foo/main.rs` directory. A
         // missing `src/bin/` yields `Err` and no match.
-        let Ok(entries) = std::fs::read_dir(self.manifest_dir.join("src/bin")) else {
+        let Ok(entries) = crate::index_view::read_dir(&self.manifest_dir.join("src/bin")) else {
             return false;
         };
-        entries.filter_map(Result::ok).any(|entry| {
-            let path = entry.path();
-            let names_rs_file = entry.file_type().is_ok_and(|file_type| file_type.is_file())
-                && path.extension().is_some_and(|ext| ext == "rs");
-            names_rs_file || path.join("main.rs").is_file()
+        entries.iter().any(|path| {
+            let names_rs_file =
+                crate::index_view::is_file(path) && path.extension().is_some_and(|ext| ext == "rs");
+            names_rs_file || crate::index_view::is_file(&path.join("main.rs"))
         })
     }
 
@@ -2734,6 +2758,78 @@ impl CargoManifest {
             || self.declares_executable_at(file_path)
     }
 
+    /// True when the library or a binary links `file_path` by `mod` items.
+    /// See [`walk_module_tree`] for the declarations read.
+    #[must_use]
+    pub fn release_target_links(&self, file_path: &Path) -> bool {
+        let reach = self.module_reach();
+        !reach.complete || reach.release.contains(&self.package_relative(file_path))
+    }
+
+    /// True when the library, a binary or an example links `file_path`.
+    /// Tests and benches build with `cfg(test)`.
+    #[must_use]
+    pub fn non_test_target_links(&self, file_path: &Path) -> bool {
+        let reach = self.module_reach();
+        !reach.complete || reach.non_test.contains(&self.package_relative(file_path))
+    }
+
+    /// True when the library, a binary, an example or a test declares `file_path`.
+    /// A `#[cfg(test)]` declaration counts.
+    #[must_use]
+    pub fn test_build_links(&self, file_path: &Path) -> bool {
+        self.module_reach()
+            .test_build
+            .contains(&self.package_relative(file_path))
+    }
+
+    /// `file_path` relative to the manifest directory, without `.` segments.
+    fn package_relative(&self, file_path: &Path) -> PathBuf {
+        let relative = file_path
+            .strip_prefix(&self.manifest_dir)
+            .unwrap_or(file_path);
+        path_segments(relative).iter().collect()
+    }
+
+    /// The files the package's targets reach, walked once.
+    fn module_reach(&self) -> &ModuleReach {
+        self.module_reach.get_or_init(|| {
+            let lib = self.lib_path.clone();
+            let mut release_roots = vec![
+                lib.unwrap_or_else(|| PathBuf::from(LIB_ROOT)),
+                PathBuf::from(MAIN_ROOT),
+            ];
+            release_roots.extend(self.bin_paths.iter().cloned());
+            release_roots.extend(auto_target_roots(&self.manifest_dir, "src/bin"));
+            // An example left out by `autoexamples = false` is no test code either.
+            let mut example_roots = self.example_paths.clone();
+            example_roots.extend(auto_target_roots(&self.manifest_dir, "examples"));
+
+            let mut test_roots = self.test_paths.clone();
+            test_roots.extend(auto_target_roots(&self.manifest_dir, "tests"));
+
+            let dir = &self.manifest_dir;
+            let mut release = FxHashSet::default();
+            let mut complete = walk_module_tree(dir, &release_roots, Build::Release, &mut release);
+            let mut non_test = release.clone();
+            complete &= walk_module_tree(dir, &example_roots, Build::Release, &mut non_test);
+            let mut test_build = FxHashSet::default();
+            let test_build_roots = [release_roots, example_roots, test_roots];
+            complete &= walk_module_tree(
+                dir,
+                test_build_roots.iter().flatten(),
+                Build::Test,
+                &mut test_build,
+            );
+            ModuleReach {
+                release,
+                non_test,
+                test_build,
+                complete,
+            }
+        })
+    }
+
     /// True when the crate builds a library target: a `[lib]` table is declared,
     /// or `src/lib.rs` exists next to the manifest. The inverse of
     /// [`is_binary_only`] — a crate is a library when it exposes a `[lib]`
@@ -2741,7 +2837,7 @@ impl CargoManifest {
     ///
     /// [`is_binary_only`]: CargoManifest::is_binary_only
     pub fn declares_library(&self) -> bool {
-        self.has_lib_table || self.manifest_dir.join("src/lib.rs").is_file()
+        self.has_lib_table || crate::index_view::is_file(&self.manifest_dir.join(LIB_ROOT))
     }
 
     /// True when the crate depends on an async runtime.
@@ -2786,14 +2882,11 @@ impl CargoManifest {
         self.testing_crate
     }
 
-    /// True when the crate is a fuzz harness, identified by
-    /// `[package.metadata] cargo-fuzz = true` or a dependency on a fuzzing
-    /// runtime (`libfuzzer-sys`, `afl`, `honggfuzz`). A fuzz harness feeds
-    /// arbitrary bytes to a call and deliberately discards the `Result` — only
-    /// a panic/crash matters — so `let _ = f(input)` and `panic!` are the
-    /// idiomatic crash-signaling mechanisms, regardless of the harness's
-    /// directory layout (cargo-fuzz `fuzz/fuzzers/`, AFL
-    /// `fuzz-afl/{fuzzers,reproducers}/`, or the classic `fuzz_targets/`).
+    /// True when the crate is a fuzz harness, whatever its layout.
+    /// It sets `[package.metadata] cargo-fuzz = true`.
+    /// Or `[dependencies]` requires a fuzzing engine.
+    /// A dev, build or optional engine leaves a crate shipping.
+    /// In a harness, `let _ = f(input)` and `panic!` signal crashes.
     pub fn is_fuzz_crate(&self) -> bool {
         self.fuzz_crate
     }
@@ -3271,6 +3364,14 @@ pub struct ProjectCtx {
     // (same value `apply_to_all` iterates), so no canonicalization is needed.
     clean_files: Mutex<FxHashSet<PathBuf>>,
 
+    // Files the engine held back unlinted, each with why.
+    // The run names them all; none passes for clear.
+    unlinted: Mutex<std::collections::BTreeMap<PathBuf, &'static str>>,
+
+    // Files the engine could not analyze, each with why.
+    // Other files' findings print, then the run is refused.
+    unanalyzed: Mutex<std::collections::BTreeMap<PathBuf, String>>,
+
     // Prisma soft-delete models from the downward `schema.prisma` scan rooted at a
     // directory, keyed by that directory: each soft-delete model's lowercase name
     // maps to the field a query must filter on (`deletedAt` / `deletedTime` / …).
@@ -3296,6 +3397,10 @@ pub struct ProjectCtx {
     // resolves the framework owning each file. Memoized per manifest dir — the
     // answer is identical for every file under the same package.json.
     path_frameworks_cache: Mutex<FxHashMap<PathBuf, Vec<&'static FrameworkDef>>>,
+
+    // The React Router app of each package that detects React Router, keyed
+    // by its manifest directory. Read once: every file of the package asks.
+    react_router_apps: Mutex<FxHashMap<PathBuf, Arc<crate::frameworks::react_router::App>>>,
 
     // `lib.entryFile` declared in each `ng-package.json`, keyed by that file's
     // directory. ng-packagr Angular libraries declare their public-API entry
@@ -3387,8 +3492,9 @@ pub struct ProjectCtx {
     // "Is this `.rs` file compiled only under `cfg(test)`?" — keyed by the file
     // path asked about. Answering walks the `mod` declaration chain up to the
     // crate root, reading one parent module file per link off disk, so the
-    // answer is memoized. See `rust_file_is_cfg_test_gated`.
-    rust_cfg_test_gated_cache: Mutex<FxHashMap<PathBuf, bool>>,
+    // answer is memoized, per path and per reading of the gate. See
+    // `rust_file_is_cfg_test_gated` and `rust_file_requires_cfg_test`.
+    rust_cfg_test_gated_cache: Mutex<FxHashMap<(PathBuf, bool), bool>>,
 
     // "Does this package register a global rate-limit middleware?" — i.e. an
     // `app.use(<rateLimiter>)` / `router.use(<rateLimiter>)` whose argument is a
@@ -3423,6 +3529,16 @@ impl ProjectCtx {
         Self::default()
     }
 
+    /// Empty instance holding `index` as its Kubernetes index.
+    /// Only the manifest rules read it.
+    #[must_use]
+    pub fn with_k8s_index(index: K8sIndex) -> Self {
+        Self {
+            k8s_index: OnceLock::from(index),
+            ..Self::default()
+        }
+    }
+
     /// Empty instance with `uses_tailwind()` forced to `true`. Lets Tailwind
     /// rule unit tests exercise their class-matching logic without staging a
     /// `tailwind.config` on disk.
@@ -3447,6 +3563,44 @@ impl ProjectCtx {
         self.clean_files.lock().unwrap().clone()
     }
 
+    /// Record that the engine lints nothing in `path`, and why.
+    pub fn note_unlinted(&self, path: &Path, why: &'static str) {
+        let mut unlinted = self.unlinted.lock().unwrap_or_else(PoisonError::into_inner);
+        unlinted.insert(path.to_path_buf(), why);
+    }
+
+    /// The files the engine held back, by path, with why.
+    #[must_use]
+    pub fn unlinted_snapshot(&self) -> Vec<(PathBuf, &'static str)> {
+        let unlinted = self.unlinted.lock().unwrap_or_else(PoisonError::into_inner);
+        unlinted
+            .iter()
+            .map(|(path, why)| (path.clone(), *why))
+            .collect()
+    }
+
+    /// Record that the engine could not analyze `path`, and why.
+    pub fn note_unanalyzed(&self, path: &Path, why: String) {
+        let mut unanalyzed = self
+            .unanalyzed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        unanalyzed.insert(path.to_path_buf(), why);
+    }
+
+    /// Each file the engine could not analyze, with why.
+    #[must_use]
+    pub fn unanalyzed_snapshot(&self) -> Vec<(PathBuf, String)> {
+        let unanalyzed = self
+            .unanalyzed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        unanalyzed
+            .iter()
+            .map(|(path, why)| (path.clone(), why.clone()))
+            .collect()
+    }
+
     /// Load once per run from the set of files being linted. Eagerly parses
     /// every TS/JS/TSX input to build `import_index` — cross-file rules are
     /// noisy/wrong without it, so we don't make that lookup lazy.
@@ -3454,7 +3608,7 @@ impl ProjectCtx {
         let root = detect_project_root(files);
         let pkg = root
             .as_ref()
-            .and_then(|r| load_manifest_at(r, "package.json", PackageJson::parse))
+            .and_then(|r| load_manifest_at(r, PACKAGE_JSON, PackageJson::parse))
             .map(Arc::new);
         let tsc = root.as_ref().and_then(|r| Tsconfig::load(r)).map(Arc::new);
         let framework = pkg.as_deref().map(detect_framework).unwrap_or_default();
@@ -3671,7 +3825,7 @@ impl ProjectCtx {
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(path) else {
+            let Ok(source) = crate::index_view::read_to_string(path) else {
                 continue;
             };
             if !source.contains("Debug") {
@@ -3738,7 +3892,7 @@ impl ProjectCtx {
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(path) else {
+            let Ok(source) = crate::index_view::read_to_string(path) else {
                 continue;
             };
             if !source.contains("trait") {
@@ -3802,7 +3956,7 @@ impl ProjectCtx {
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(path) else {
+            let Ok(source) = crate::index_view::read_to_string(path) else {
                 continue;
             };
             let declares_enum = source.lines().any(|line| {
@@ -3889,7 +4043,7 @@ impl ProjectCtx {
             ];
             MARKERS
                 .iter()
-                .any(|name| root.join(name).metadata().is_ok())
+                .any(|name| crate::index_view::exists(&root.join(name)))
         })
     }
 
@@ -3914,7 +4068,7 @@ impl ProjectCtx {
                 .any(|root| {
                     CONFIG_NAMES
                         .iter()
-                        .any(|name| root.join(name).metadata().is_ok())
+                        .any(|name| crate::index_view::exists(&root.join(name)))
                 });
             if has_config {
                 return true;
@@ -3970,7 +4124,7 @@ impl ProjectCtx {
             if self.nearest_package_json_dir(indexed) != boundary {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(indexed) else {
+            let Ok(source) = crate::index_view::read_to_string(indexed) else {
                 continue;
             };
             if !source.contains(".use(") {
@@ -4093,6 +4247,31 @@ impl ProjectCtx {
         detected
     }
 
+    /// The React Router app owning `path`: the one of its nearest
+    /// `package.json`, when that package detects React Router.
+    pub fn react_router_app(
+        &self,
+        path: &Path,
+    ) -> Option<Arc<crate::frameworks::react_router::App>> {
+        if !self
+            .frameworks_for_path(path)
+            .iter()
+            .any(|fw| fw.name == "react-router")
+        {
+            return None;
+        }
+        let manifest_dir = self.nearest_package_json_dir(path)?;
+        if let Some(app) = self.react_router_apps.lock().unwrap().get(&manifest_dir) {
+            return Some(Arc::clone(app));
+        }
+        let app = Arc::new(crate::frameworks::react_router::App::read(&manifest_dir));
+        self.react_router_apps
+            .lock()
+            .unwrap()
+            .insert(manifest_dir, Arc::clone(&app));
+        Some(app)
+    }
+
     /// Magic export names recognized for `path`: the union of the root-detected
     /// frameworks' magic exports and those of the framework owning `path` via its
     /// nearest `package.json`. A magic export (Next.js `metadata`/`default`,
@@ -4106,6 +4285,7 @@ impl ProjectCtx {
             names.extend(fw.magic_exports.names.iter().map(String::as_str));
         }
         self.extend_route_magic_exports(path, &mut names);
+        self.extend_react_router_exports(path, &mut names);
         if self.is_vitest_global_setup_file(path) {
             names.extend(VITEST_GLOBAL_SETUP_EXPORTS.iter().copied());
         }
@@ -4327,6 +4507,31 @@ impl ProjectCtx {
         }
     }
 
+    /// Add the exports React Router reads by name from `path` when its app
+    /// loads it as a route module, the root route, the route config or the
+    /// server entry. A same-named export in any other module stays flaggable.
+    fn extend_react_router_exports(&self, path: &Path, names: &mut FxHashSet<&str>) {
+        let Some(app) = self.react_router_app(path) else {
+            return;
+        };
+        let Some(react_router) = crate::frameworks::get_framework("react-router") else {
+            return;
+        };
+        let exports = &react_router.route_magic_exports;
+        let is = |file: &Option<PathBuf>| file.as_deref() == Some(path);
+        let read_by_name = [
+            (app.route_modules.contains(path), &exports.route_files),
+            (is(&app.root), &exports.root_route),
+            (is(&app.route_config), &exports.route_config),
+            (is(&app.server_entry), &exports.server_entry),
+        ];
+        for (applies, exports) in read_by_name {
+            if applies {
+                names.extend(exports.iter().map(String::as_str));
+            }
+        }
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn for_test_with_framework(name: &str) -> Self {
@@ -4431,9 +4636,8 @@ impl ProjectCtx {
     /// gate conservative rather than resolving to a wrong version.
     fn resolve_pnpm_catalog(&self, path: &Path, catalog_name: &str, dep: &str) -> Option<String> {
         let start_dir = path.parent()?;
-        let dir =
-            walk_up_finding_cached(&self.manifest_dir_cache, start_dir, "pnpm-workspace.yaml")?;
-        let raw = std::fs::read_to_string(dir.join("pnpm-workspace.yaml")).ok()?;
+        let dir = walk_up_finding_cached(&self.manifest_dir_cache, start_dir, PNPM_WORKSPACE)?;
+        let raw = crate::index_view::read_to_string(&dir.join(PNPM_WORKSPACE)).ok()?;
         let value = serde_yaml::from_str::<serde_yaml::Value>(&raw).ok()?;
         let catalog = if catalog_name.is_empty() || catalog_name == "default" {
             value.get("catalog")?
@@ -4465,14 +4669,14 @@ impl ProjectCtx {
             // No further manifest above the last marker: fall back to the
             // nearest one found rather than losing the boundary entirely.
             let Some(dir) =
-                walk_up_finding_cached(&self.manifest_dir_cache, &start_dir, "package.json")
+                walk_up_finding_cached(&self.manifest_dir_cache, &start_dir, PACKAGE_JSON)
             else {
                 break;
             };
             let Some(pkg) = nearest_parsed_at(
                 &self.package_json_cache,
                 &dir,
-                "package.json",
+                PACKAGE_JSON,
                 PackageJson::parse,
             ) else {
                 break;
@@ -4757,17 +4961,17 @@ impl ProjectCtx {
     ///
     /// [`is_script_entry_file`]: ProjectCtx::is_script_entry_file
     pub fn is_config_referenced_entry_file(&self, path: &Path) -> bool {
-        let target = lexical_normalize(path);
+        let target = normalize_lexical(path);
         self.project_root
             .iter()
             .chain(self.workspace_roots.iter())
             .filter_map(|dir| {
-                load_manifest_at(dir, "package.json", PackageJson::parse).map(|pkg| (dir, pkg))
+                load_manifest_at(dir, PACKAGE_JSON, PackageJson::parse).map(|pkg| (dir, pkg))
             })
             .any(|(dir, pkg)| {
                 pkg.config_referenced_files
                     .iter()
-                    .any(|entry| lexical_normalize(&dir.join(entry)) == target)
+                    .any(|entry| normalize_lexical(&dir.join(entry)) == target)
             })
     }
 
@@ -4987,7 +5191,7 @@ impl ProjectCtx {
         if let Some(hit) = self.ng_package_entry_cache.lock().ok()?.get(manifest_dir) {
             return hit.clone();
         }
-        let raw = std::fs::read_to_string(manifest_dir.join("ng-package.json")).ok();
+        let raw = crate::index_view::read_to_string(&manifest_dir.join("ng-package.json")).ok();
         let entry = raw.as_deref().and_then(parse_ng_package_entry_file);
         if let Ok(mut map) = self.ng_package_entry_cache.lock() {
             map.entry(manifest_dir.to_path_buf())
@@ -5010,7 +5214,7 @@ impl ProjectCtx {
         {
             return hit;
         }
-        let declares = std::fs::read_to_string(manifest_dir.join("BUILD.bazel"))
+        let declares = crate::index_view::read_to_string(&manifest_dir.join("BUILD.bazel"))
             .ok()
             .is_some_and(|raw| build_bazel_declares_ng_package(&raw));
         self.bazel_ng_package_cache
@@ -5121,7 +5325,7 @@ impl ProjectCtx {
             let mut d = path.parent();
             loop {
                 let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
+                if crate::index_view::is_file(&dir.join(PACKAGE_JSON)) {
                     break Some(dir.to_path_buf());
                 }
                 d = dir.parent();
@@ -5132,7 +5336,7 @@ impl ProjectCtx {
         while let Some(d) = dir {
             if VITEST_CONFIG_FILES
                 .iter()
-                .any(|name| d.join(name).is_file())
+                .any(|name| crate::index_view::is_file(&d.join(name)))
             {
                 return true;
             }
@@ -5174,7 +5378,7 @@ impl ProjectCtx {
             let mut d = path.parent();
             loop {
                 let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
+                if crate::index_view::is_file(&dir.join(PACKAGE_JSON)) {
                     break Some(dir.to_path_buf());
                 }
                 d = dir.parent();
@@ -5185,10 +5389,10 @@ impl ProjectCtx {
         while let Some(d) = dir {
             for name in TEST_CONFIG_FILES {
                 let cfg = d.join(name);
-                if !cfg.is_file() {
+                if !crate::index_view::is_file(&cfg) {
                     continue;
                 }
-                if let Ok(raw) = std::fs::read_to_string(&cfg)
+                if let Ok(raw) = crate::index_view::read_to_string(&cfg)
                     && config_global_setup_references(&raw, d, path)
                 {
                     return true;
@@ -5276,7 +5480,7 @@ impl ProjectCtx {
         if let Some(&v) = self.index_html_dir_cache.lock().unwrap().get(&dir) {
             return v;
         }
-        let v = dir.join("index.html").is_file();
+        let v = crate::index_view::is_file(&dir.join("index.html"));
         self.index_html_dir_cache.lock().unwrap().insert(dir, v);
         v
     }
@@ -5317,7 +5521,7 @@ impl ProjectCtx {
             let mut d = path.parent();
             loop {
                 let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
+                if crate::index_view::is_file(&dir.join(PACKAGE_JSON)) {
                     break Some(dir.to_path_buf());
                 }
                 d = dir.parent();
@@ -5328,10 +5532,10 @@ impl ProjectCtx {
         while let Some(d) = dir {
             for name in COMPILER_CONFIG_FILES {
                 let cfg = d.join(name);
-                if !cfg.is_file() {
+                if !crate::index_view::is_file(&cfg) {
                     continue;
                 }
-                if let Ok(raw) = std::fs::read_to_string(&cfg)
+                if let Ok(raw) = crate::index_view::read_to_string(&cfg)
                     && raw.contains(REACT_COMPILER_DEP)
                 {
                     return true;
@@ -5611,14 +5815,14 @@ impl ProjectCtx {
         let Some(start_dir) = path.parent() else {
             return ModuleType::CommonJs;
         };
-        let Some(dir) = walk_up_finding_cached(&self.manifest_dir_cache, start_dir, "package.json")
+        let Some(dir) = walk_up_finding_cached(&self.manifest_dir_cache, start_dir, PACKAGE_JSON)
         else {
             return ModuleType::CommonJs;
         };
         nearest_parsed_at(
             &self.package_json_cache,
             &dir,
-            "package.json",
+            PACKAGE_JSON,
             PackageJson::parse,
         )
         .map_or(ModuleType::CommonJs, |pkg| pkg.module_type)
@@ -5656,6 +5860,20 @@ impl ProjectCtx {
         tsc.out_dir.as_ref().map(|o| dir.join(o))
     }
 
+    /// Whether `specifier`, resolved from `importer`, lands in its outDir.
+    /// The comparison is lexical: a clean checkout lacks the outDir.
+    pub fn resolves_into_out_dir(&self, importer: &Path, specifier: &str) -> bool {
+        use crate::rules::path_utils::normalize_lexical;
+        let Some(out_dir) = self.tsconfig_out_dir(importer) else {
+            return false;
+        };
+        let Some(base_dir) = importer.parent() else {
+            return false;
+        };
+        let resolved = normalize_lexical(&base_dir.join(specifier));
+        resolved.starts_with(normalize_lexical(&out_dir))
+    }
+
     /// Absolute directories the TypeScript project governing `path` declares as
     /// the root of its input source tree. `compilerOptions.rootDir` names one
     /// outright; otherwise each top-level `include` entry contributes the fixed
@@ -5686,20 +5904,20 @@ impl ProjectCtx {
             return vec![config_dir];
         };
         if let Some(root_dir) = tsc.root_dir.as_ref() {
-            return vec![lexical_normalize(&config_dir.join(root_dir))];
+            return vec![normalize_lexical(&config_dir.join(root_dir))];
         }
         let Some(entries) = tsc.include.as_ref() else {
             return vec![config_dir];
         };
         let mut roots: Vec<PathBuf> = Vec::new();
         for entry in entries {
-            let candidate = lexical_normalize(&config_dir.join(include_fixed_prefix(entry)));
+            let candidate = normalize_lexical(&config_dir.join(include_fixed_prefix(entry)));
             // An `include` entry naming a single file (`src/index.ts`) points at
             // its directory; one naming a path the checkout does not hold — a
             // directory left behind in the config — names no root.
-            let root = if candidate.is_dir() {
+            let root = if crate::index_view::is_dir(&candidate) {
                 candidate
-            } else if candidate.is_file() {
+            } else if crate::index_view::is_file(&candidate) {
                 match candidate.parent() {
                     Some(parent) => parent.to_path_buf(),
                     None => continue,
@@ -5750,12 +5968,12 @@ impl ProjectCtx {
             return false;
         }
         let declared = manifest_dir.join(entry_rel);
-        if declared.is_file() {
-            return lexical_normalize(&declared) == target;
+        if crate::index_view::is_file(&declared) {
+            return normalize_lexical(&declared) == target;
         }
         // Anchor the tsconfig lookup on the manifest, not on the artifact path:
         // the artifact's directory need not exist.
-        let probe = manifest_dir.join("package.json");
+        let probe = manifest_dir.join(PACKAGE_JSON);
         let under_out_dir = self
             .nearest_tsconfig(&probe)
             .and_then(|tsc| tsc.out_dir.clone())
@@ -5781,7 +5999,7 @@ impl ProjectCtx {
         self.typescript_source_roots(&probe).iter().any(|root| {
             TS_SOURCE_EXTENSIONS.iter().any(|ext| {
                 let candidate = root.join(format!("{base_str}.{ext}"));
-                candidate.is_file() && lexical_normalize(&candidate) == target
+                crate::index_view::is_file(&candidate) && normalize_lexical(&candidate) == target
             })
         })
     }
@@ -5815,7 +6033,7 @@ impl ProjectCtx {
     /// [`declared_entry_produces`]: ProjectCtx::declared_entry_produces
     /// [`is_source_root_index`]: ProjectCtx::is_source_root_index
     pub fn is_declared_entry_source(&self, path: &Path) -> bool {
-        let target = lexical_normalize(path);
+        let target = normalize_lexical(path);
         if self.is_source_root_index(&target) {
             return true;
         }
@@ -5890,11 +6108,11 @@ impl ProjectCtx {
         }
 
         let candidate = manifest_dir.join("Cargo.toml");
-        let raw = std::fs::read_to_string(&candidate).ok()?;
+        let raw = crate::index_view::read_to_string(&candidate).ok()?;
         let mut manifest = match CargoManifest::parse(&raw, manifest_dir.clone()) {
             Some(manifest) => manifest,
             None => {
-                eprintln!("comply: ignoring malformed {}", candidate.display());
+                crate::output::warn(&format!("ignoring malformed {}", candidate.display()));
                 return None;
             }
         };
@@ -5946,7 +6164,7 @@ impl ProjectCtx {
         let mut dir = member_dir.parent();
         while let Some(current) = dir {
             let candidate = current.join("Cargo.toml");
-            if let Ok(raw) = std::fs::read_to_string(&candidate)
+            if let Ok(raw) = crate::index_view::read_to_string(&candidate)
                 && let Ok(value) = raw.parse::<toml::Value>()
                 && value.get("workspace").is_some()
             {
@@ -5981,8 +6199,8 @@ impl ProjectCtx {
             return *hit;
         }
 
-        let is_no_std = ["src/lib.rs", "src/main.rs"].iter().any(|root| {
-            std::fs::read_to_string(crate_dir.join(root))
+        let is_no_std = [LIB_ROOT, MAIN_ROOT].iter().any(|root| {
+            crate::index_view::read_to_string(&crate_dir.join(root))
                 .is_ok_and(|src| source_declares_no_std(&src))
         });
 
@@ -6017,7 +6235,7 @@ impl ProjectCtx {
         };
 
         for candidate in candidates {
-            let Ok(src) = std::fs::read_to_string(&candidate) else {
+            let Ok(src) = crate::index_view::read_to_string(&candidate) else {
                 continue;
             };
             match source_declares_module_private(&src, &module_name) {
@@ -6043,14 +6261,32 @@ impl ProjectCtx {
     /// whose provenance is unknown stays treated as production code. Memoized
     /// per queried path.
     pub fn rust_file_is_cfg_test_gated(&self, path: &Path) -> bool {
-        if let Some(&cached) = self.rust_cfg_test_gated_cache.lock().unwrap().get(path) {
+        self.rust_module_chain_gated(path, false)
+    }
+
+    /// Like [`Self::rust_file_is_cfg_test_gated`], but a gate counts only when
+    /// its predicate requires `test` (see `rust_helpers::cfg_requires`).
+    /// `#[cfg(any(test, feature = "x"))] mod m;` builds `m` with the feature
+    /// alone, so it does not count.
+    pub fn rust_file_requires_cfg_test(&self, path: &Path) -> bool {
+        self.rust_module_chain_gated(path, true)
+    }
+
+    fn rust_module_chain_gated(&self, path: &Path, requires: bool) -> bool {
+        let key = (path.to_path_buf(), requires);
+        if let Some(&cached) = self.rust_cfg_test_gated_cache.lock().unwrap().get(&key) {
             return cached;
         }
-        let is_gated = rust_module_chain_is_cfg_test_gated(path);
+        let gate = if requires {
+            crate::rules::rust_helpers::cfg_requires
+        } else {
+            crate::rules::rust_helpers::cfg_gates_compilation
+        };
+        let is_gated = rust_module_chain_is_cfg_test_gated(path, gate);
         self.rust_cfg_test_gated_cache
             .lock()
             .unwrap()
-            .insert(path.to_path_buf(), is_gated);
+            .insert(key, is_gated);
         is_gated
     }
 
@@ -6113,7 +6349,7 @@ impl ProjectCtx {
             self.workspace_roots
                 .iter()
                 .filter_map(|root| {
-                    let raw = std::fs::read_to_string(root.join("package.json")).ok()?;
+                    let raw = crate::index_view::read_to_string(&root.join(PACKAGE_JSON)).ok()?;
                     let pkg = PackageJson::parse(&raw)?;
                     pkg.name
                 })
@@ -6217,7 +6453,9 @@ impl ProjectCtx {
             let declares_npm_workspaces = self
                 .nearest_package_json(&probe)
                 .is_some_and(|pkg| !pkg.workspaces.is_empty());
-            if declares_npm_workspaces || manifest_dir.join("pnpm-workspace.yaml").is_file() {
+            if declares_npm_workspaces
+                || crate::index_view::is_file(&manifest_dir.join(PNPM_WORKSPACE))
+            {
                 return Some(manifest_dir);
             }
             probe = manifest_dir.parent()?.join("_");
@@ -6235,7 +6473,7 @@ impl ProjectCtx {
         let mut topmost: Option<PathBuf> = None;
         let mut dir = importer.parent();
         while let Some(d) = dir {
-            if d.join("package.json").is_file() {
+            if crate::index_view::is_file(&d.join(PACKAGE_JSON)) {
                 topmost = Some(d.to_path_buf());
             }
             dir = d.parent();
@@ -6345,7 +6583,7 @@ impl ProjectCtx {
             return empty();
         };
         let Some(schema_dir) =
-            walk_up_finding_cached(&self.manifest_dir_cache, start_dir, "schema.prisma")
+            walk_up_finding_cached(&self.manifest_dir_cache, start_dir, PRISMA_SCHEMA)
         else {
             return empty();
         };
@@ -6359,7 +6597,7 @@ impl ProjectCtx {
             return hit;
         }
 
-        let dirs = std::fs::read_to_string(schema_dir.join("schema.prisma"))
+        let dirs = crate::index_view::read_to_string(&schema_dir.join(PRISMA_SCHEMA))
             .ok()
             .map(|schema| {
                 parse_prisma_generator_outputs(&schema)
@@ -6436,12 +6674,12 @@ impl ProjectCtx {
             return hit;
         }
         let gitignore_path = dir.join(".gitignore");
-        let matcher = gitignore_path.is_file().then(|| {
-            // A malformed line is skipped by the builder rather than aborting;
-            // the resulting matcher simply omits it.
-            let (gi, _err) = Gitignore::new(&gitignore_path);
-            Arc::new(gi)
-        });
+        // A staged run reads the index; bad lines are skipped.
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+        let matcher = crate::index_view::add_ignore_lines(&mut builder, &gitignore_path)
+            .then(|| builder.build().ok())
+            .flatten()
+            .map(Arc::new);
         if let Ok(mut map) = self.gitignore_matcher_cache.lock() {
             map.entry(dir.to_path_buf())
                 .or_insert_with(|| matcher.clone());
@@ -6479,33 +6717,33 @@ fn collect_prisma_soft_delete_models(root: &Path) -> Option<FxHashMap<String, St
     let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = stack.pop() {
-        if let Ok(schema) = std::fs::read_to_string(dir.join("schema.prisma")) {
+        if let Ok(schema) = crate::index_view::read_to_string(&dir.join(PRISMA_SCHEMA)) {
             found_schema = true;
             models.extend(parse_prisma_soft_delete_models(&schema));
         }
         if depth >= MAX_DEPTH {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = crate::index_view::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let skip = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_none_or(|n| n == "node_modules" || n.starts_with('.'));
-            if skip {
-                continue;
-            }
-            stack.push((path, depth + 1));
-        }
+        let below = entries.into_iter().filter(|path| is_walked_dir(path));
+        stack.extend(below.map(|path| (path, depth.saturating_add(1))));
     }
 
     found_schema.then_some(models)
+}
+
+/// Whether a tree walk descends into `path`.
+fn is_walked_dir(path: &Path) -> bool {
+    is_walked_name(path) && crate::index_view::is_dir(path)
+}
+
+/// Whether a walk may enter a directory named as `path`.
+/// It skips installed packages and dot directories.
+fn is_walked_name(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str());
+    !name.is_none_or(|n| n == "node_modules" || n.starts_with('.'))
 }
 
 /// Parse a `schema.prisma` text and map each soft-delete model's lowercase name
@@ -6689,7 +6927,7 @@ fn resolve_workspace_roots(project_root: Option<&Path>, pkg: &PackageJson) -> Ve
     let mut roots = Vec::new();
     for pattern in &patterns {
         for dir in expand_workspace_glob(root, pattern) {
-            if dir.join("package.json").exists() {
+            if crate::index_view::is_file(&dir.join(PACKAGE_JSON)) {
                 roots.push(dir);
             }
         }
@@ -6706,7 +6944,7 @@ fn resolve_workspace_roots(project_root: Option<&Path>, pkg: &PackageJson) -> Ve
 /// be expanded as if they selected members. Returns an empty list when the file
 /// is absent, unparseable, or declares no `packages:` sequence.
 fn read_pnpm_workspace_globs(dir: &Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(dir.join("pnpm-workspace.yaml")) else {
+    let Ok(raw) = crate::index_view::read_to_string(&dir.join(PNPM_WORKSPACE)) else {
         return Vec::new();
     };
     let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&raw) else {
@@ -6730,19 +6968,17 @@ fn expand_workspace_glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
         let mut next = Vec::new();
         if segment.contains('*') {
             for base in &current {
-                if let Ok(entries) = std::fs::read_dir(base) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_dir() {
-                            next.push(path);
-                        }
-                    }
-                }
+                let entries = crate::index_view::read_dir(base).unwrap_or_default();
+                next.extend(
+                    entries
+                        .into_iter()
+                        .filter(|path| crate::index_view::is_dir(path)),
+                );
             }
         } else {
             for base in &current {
                 let path = base.join(segment);
-                if path.is_dir() {
+                if crate::index_view::is_dir(&path) {
                     next.push(path);
                 }
             }
@@ -6763,14 +6999,14 @@ fn expand_workspace_glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
 /// walk — so the cost is bounded by the number of workspace packages.
 fn collect_workspace_member_deps(root: &Path) -> FxHashSet<String> {
     let mut names = FxHashSet::default();
-    let Some(pkg) = std::fs::read_to_string(root.join("package.json"))
+    let Some(pkg) = crate::index_view::read_to_string(&root.join(PACKAGE_JSON))
         .ok()
         .and_then(|raw| PackageJson::parse(&raw))
     else {
         return names;
     };
     for member in resolve_workspace_roots(Some(root), &pkg) {
-        if let Ok(raw) = std::fs::read_to_string(member.join("package.json"))
+        if let Ok(raw) = crate::index_view::read_to_string(&member.join(PACKAGE_JSON))
             && let Some(member_pkg) = PackageJson::parse(&raw)
         {
             names.extend(member_pkg.all_deps().map(str::to_string));
@@ -6786,14 +7022,14 @@ fn collect_workspace_member_deps(root: &Path) -> FxHashSet<String> {
 /// `name` is skipped and the first directory wins for a duplicated name.
 fn collect_workspace_member_name_dirs(root: &Path) -> FxHashMap<String, PathBuf> {
     let mut map = FxHashMap::default();
-    let Some(pkg) = std::fs::read_to_string(root.join("package.json"))
+    let Some(pkg) = crate::index_view::read_to_string(&root.join(PACKAGE_JSON))
         .ok()
         .and_then(|raw| PackageJson::parse(&raw))
     else {
         return map;
     };
     for member in resolve_workspace_roots(Some(root), &pkg) {
-        if let Ok(raw) = std::fs::read_to_string(member.join("package.json"))
+        if let Ok(raw) = crate::index_view::read_to_string(&member.join(PACKAGE_JSON))
             && let Some(member_pkg) = PackageJson::parse(&raw)
             && let Some(name) = member_pkg.name
         {
@@ -6821,11 +7057,12 @@ fn nearest_story_dir(path: &Path) -> Option<PathBuf> {
 /// `.story.` or `.stories.` infix (`ComboboxBasic.story.vue`). Both infixes are
 /// the evidence [`crate::rules::file_ctx::scan_path`] reads from a filename.
 fn dir_holds_story_file(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = crate::index_view::read_dir(dir) else {
         return false;
     };
-    entries.flatten().any(|entry| {
-        entry.file_name().to_str().is_some_and(|name| {
+    entries.iter().any(|entry| {
+        let name = entry.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| {
             let lower = name.to_ascii_lowercase();
             lower.contains(".story.") || lower.contains(".stories.")
         })
@@ -6841,7 +7078,7 @@ fn collect_tree_dep_names(root: &Path) -> FxHashSet<String> {
     let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = stack.pop() {
-        if let Ok(raw) = std::fs::read_to_string(dir.join("package.json"))
+        if let Ok(raw) = crate::index_view::read_to_string(&dir.join(PACKAGE_JSON))
             && let Some(pkg) = PackageJson::parse(&raw)
         {
             names.extend(pkg.all_deps().map(str::to_string));
@@ -6850,23 +7087,11 @@ fn collect_tree_dep_names(root: &Path) -> FxHashSet<String> {
         if depth >= MAX_DEPTH {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = crate::index_view::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let skip = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_none_or(|n| n == "node_modules" || n.starts_with('.'));
-            if skip {
-                continue;
-            }
-            stack.push((path, depth + 1));
-        }
+        let below = entries.into_iter().filter(|path| is_walked_dir(path));
+        stack.extend(below.map(|path| (path, depth.saturating_add(1))));
     }
     names
 }
@@ -6887,29 +7112,22 @@ fn for_each_plugin_source(root: &Path, mut visit: impl FnMut(&Path, &str)) {
     let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = crate::index_view::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if depth >= MAX_DEPTH {
-                    continue;
-                }
-                let skip = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_none_or(|n| n == "node_modules" || n.starts_with('.'));
-                if !skip {
-                    stack.push((path, depth + 1));
-                }
-                continue;
-            }
+        let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) = entries
+            .into_iter()
+            .partition(|path| crate::index_view::is_dir(path));
+        if depth < MAX_DEPTH {
+            let below = dirs.into_iter().filter(|path| is_walked_name(path));
+            stack.extend(below.map(|path| (path, depth.saturating_add(1))));
+        }
+        for path in files {
             let is_plugin_source = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| PLUGIN_SOURCE_EXTS.contains(&e));
-            if is_plugin_source && let Ok(source) = std::fs::read_to_string(&path) {
+            if is_plugin_source && let Ok(source) = crate::index_view::read_to_string(&path) {
                 visit(&path, &source);
             }
         }
@@ -7165,11 +7383,11 @@ fn nearest_parsed_at<T>(
     }
 
     let candidate = manifest_dir.join(filename);
-    let raw = std::fs::read_to_string(&candidate).ok()?;
+    let raw = crate::index_view::read_to_string(&candidate).ok()?;
     let parsed = match parse(&raw) {
         Some(parsed) => parsed,
         None => {
-            eprintln!("comply: ignoring malformed {}", candidate.display());
+            crate::output::warn(&format!("ignoring malformed {}", candidate.display()));
             return None;
         }
     };
@@ -7183,7 +7401,7 @@ fn nearest_parsed_at<T>(
 
 fn detect_project_root(files: &[&SourceFile]) -> Option<PathBuf> {
     let start = common_ancestor(files)?;
-    if let Some(dir) = walk_up_finding(&start, "package.json") {
+    if let Some(dir) = walk_up_finding(&start, PACKAGE_JSON) {
         return Some(dir);
     }
     if let Some(dir) = walk_up_finding(&start, ".git") {
@@ -7269,28 +7487,45 @@ pub(crate) fn rust_module_parent_candidates(path: &Path) -> Option<(String, Vec<
 /// bound only caps the disk reads a pathologically deep layout would cost.
 pub(crate) const RUST_MODULE_CHAIN_MAX_DEPTH: usize = 32;
 
-/// True when some link in the chain of `mod` declarations reaching `path` from
-/// the crate root is gated on `cfg(test)`. Walks child → parent, reading each
-/// parent module file off disk; stops at the crate root, at the first
-/// unresolvable link, or at the depth cap.
-fn rust_module_chain_is_cfg_test_gated(path: &Path) -> bool {
-    let mut current = path.to_path_buf();
+/// A reading of a `cfg` gate on `test`: `rust_helpers::cfg_gates_compilation`
+/// or `rust_helpers::cfg_requires`.
+type CfgTestGate = fn(tree_sitter::Node, &[u8], &str) -> bool;
+
+/// True when only test builds reach `path` by `mod` declarations.
+/// Each declaring parent gates it on `test`, or is test-only.
+/// A crate root or an undeclared file ships.
+fn rust_module_chain_is_cfg_test_gated(path: &Path, gate: CfgTestGate) -> bool {
+    let mut frontier = vec![path.to_path_buf()];
+    let mut seen = FxHashSet::default();
     for _ in 0..RUST_MODULE_CHAIN_MAX_DEPTH {
-        let Some((module_name, candidates)) = rust_module_parent_candidates(&current) else {
-            return false;
-        };
-        let declaration = candidates.into_iter().find_map(|candidate| {
-            let src = std::fs::read_to_string(&candidate).ok()?;
-            let gated = source_gates_module_on_cfg_test(&src, &module_name)?;
-            Some((candidate, gated))
-        });
-        let Some((parent_file, is_gated)) = declaration else {
-            return false;
-        };
-        if is_gated {
+        let mut ungated_parents = Vec::new();
+        for file in &frontier {
+            let Some((module_name, candidates)) = rust_module_parent_candidates(file) else {
+                return false;
+            };
+            let declarations: Vec<(PathBuf, bool)> = candidates
+                .into_iter()
+                .filter_map(|candidate| {
+                    let src = crate::index_view::read_to_string(&candidate).ok()?;
+                    let gated = source_gates_module_on_cfg_test(&src, &module_name, gate)?;
+                    Some((candidate, gated))
+                })
+                .collect();
+            if declarations.is_empty() {
+                return false;
+            }
+            ungated_parents.extend(
+                declarations
+                    .into_iter()
+                    .filter(|(_, gated)| !gated)
+                    .map(|(parent, _)| parent)
+                    .filter(|parent| seen.insert(parent.clone())),
+            );
+        }
+        if ungated_parents.is_empty() {
             return true;
         }
-        current = parent_file;
+        frontier = ungated_parents;
     }
     false
 }
@@ -7317,17 +7552,313 @@ fn source_declares_module_private(parent_src: &str, name: &str) -> Option<bool> 
 }
 
 /// Whether `parent_src` gates its file-backed module `mod <name>;` on
-/// `cfg(test)`: `Some(true)` when the declaration carries a `cfg` predicate
-/// activating `test` or sits in a file headed by `#![cfg(test)]`, `Some(false)`
-/// when neither does, `None` when the module is not declared here (so the caller
-/// tries the next candidate parent file).
-fn source_gates_module_on_cfg_test(parent_src: &str, name: &str) -> Option<bool> {
+/// `cfg(test)`, as `gate` reads it: `Some(true)` when the declaration carries
+/// such a `cfg` predicate or sits in a file headed by `#![cfg(test)]`,
+/// `Some(false)` when neither does, `None` when the module is not declared here
+/// (so the caller tries the next candidate parent file).
+fn source_gates_module_on_cfg_test(
+    parent_src: &str,
+    name: &str,
+    gate: CfgTestGate,
+) -> Option<bool> {
     let tree = parse_rust_source(parent_src)?;
     let bytes = parent_src.as_bytes();
     let decl = find_file_backed_mod(tree.root_node(), name, bytes)?;
-    Some(crate::rules::rust_helpers::cfg_gates_compilation(
-        decl, bytes, "test",
-    ))
+    Some(gate(decl, bytes, "test"))
+}
+
+/// Ceiling on the files one package's module walk reads.
+const MODULE_TREE_MAX_FILES: usize = 16_384;
+
+/// The files a package's targets reach by `mod` items.
+/// Paths are relative to the manifest directory.
+#[derive(Debug, Clone)]
+struct ModuleReach {
+    /// Reached from the library or a binary.
+    release: FxHashSet<PathBuf>,
+    /// Reached from those or from an example.
+    non_test: FxHashSet<PathBuf>,
+    /// Reached from those or from a test, in a test build.
+    test_build: FxHashSet<PathBuf>,
+    /// False when a walk stopped at [`MODULE_TREE_MAX_FILES`].
+    /// Every file then counts as reached.
+    complete: bool,
+}
+
+/// Which `mod` items a walk follows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Build {
+    /// Those a release build may compile.
+    Release,
+    /// Those gated on `test` as well.
+    Test,
+}
+
+/// Add to `reached` the files that `roots` load in `build`.
+/// Paths are relative to `manifest_dir`.
+/// See [`declared_module_files`] for how Rust resolves them.
+/// False past [`MODULE_TREE_MAX_FILES`] files, or inline scopes of one file.
+fn walk_module_tree<'r>(
+    manifest_dir: &Path,
+    roots: impl IntoIterator<Item = &'r PathBuf>,
+    build: Build,
+    reached: &mut FxHashSet<PathBuf>,
+) -> bool {
+    // A crate root owns its directory, as a `mod.rs` does.
+    let mut pending: Vec<(PathBuf, bool)> = roots
+        .into_iter()
+        .filter_map(|root| Some((fold_relative(root)?, true)))
+        .collect();
+    // A file can be loaded both ways, and then names other files.
+    let mut visited = FxHashSet::default();
+    while let Some((file, owns_dir)) = pending.pop() {
+        if !crate::index_view::is_file(&manifest_dir.join(&file))
+            || !visited.insert((file.clone(), owns_dir))
+        {
+            continue;
+        }
+        reached.insert(file.clone());
+        if reached.len() > MODULE_TREE_MAX_FILES {
+            return false;
+        }
+        let Ok(src) = crate::index_view::read_to_string(&manifest_dir.join(&file)) else {
+            continue;
+        };
+        let Some(tree) = parse_rust_source(&src) else {
+            continue;
+        };
+        let Some(children) =
+            declared_module_files(&file, owns_dir, tree.root_node(), src.as_bytes(), build)
+        else {
+            return false;
+        };
+        pending.extend(
+            children.into_iter().filter_map(|(child, child_owns_dir)| {
+                Some((fold_relative(&child)?, child_owns_dir))
+            }),
+        );
+    }
+    true
+}
+
+/// The files that `file` may load in `build`.
+/// Each comes with whether it owns its directory.
+/// `None` past [`MODULE_TREE_MAX_FILES`] inline scopes.
+///
+/// - `mod a;` loads `a.rs` or `a/mod.rs` from the module's directory.
+/// - That is the file's directory for a `mod.rs` or a crate root.
+/// - Another file `x.rs` keeps its modules in `x/`.
+/// - `#[path = "p"]` loads `p` from the file's directory, and owns its own.
+/// - `#[cfg_attr(…, path = "p")]` may load either.
+/// - An inline `mod b { … }` adds `b/` for the items inside it.
+/// - `#[path = "p"] mod b { … }` adds `p/` to the file's directory.
+/// - `include!("p")` loads `p`, and [`macro_modules`] reads other macros.
+fn declared_module_files(
+    file: &Path,
+    owns_dir: bool,
+    root: tree_sitter::Node,
+    source: &[u8],
+    build: Build,
+) -> Option<Vec<(PathBuf, bool)>> {
+    use crate::rules::rust_helpers::{cfg_requires, outer_attributes};
+    let dir = file.parent().unwrap_or(Path::new(""));
+    let named = match file.file_stem() {
+        Some(stem) if !owns_dir && file.file_name() != Some(OsStr::new("mod.rs")) => dir.join(stem),
+        _ => dir.to_path_buf(),
+    };
+    let mut found = Vec::new();
+    let mut dirs = vec![ModuleDirs {
+        path: dir.to_path_buf(),
+        named,
+    }];
+    // Each scope to read, with its index in `dirs`.
+    let mut scopes = vec![(root, 0)];
+    while let Some((scope, at)) = scopes.pop() {
+        let mut cursor = scope.walk();
+        for item in scope.named_children(&mut cursor) {
+            match item.kind() {
+                "mod_item" if build == Build::Release && cfg_requires(item, source, "test") => {}
+                "mod_item" => {
+                    let Some(name) = item
+                        .child_by_field_name("name")
+                        .and_then(|name| name.utf8_text(source).ok())
+                        .map(|name| name.trim_start_matches("r#"))
+                    else {
+                        continue;
+                    };
+                    let attributes: Vec<&str> = outer_attributes(item, source).collect();
+                    let paths = attributes
+                        .iter()
+                        .flat_map(|attribute| attribute_paths(attribute));
+                    let is_renamed = attributes
+                        .iter()
+                        .any(|attribute| attr_is_path_override(attribute));
+                    if let Some(body) = item.child_by_field_name("body") {
+                        let mut inner: Vec<PathBuf> =
+                            paths.map(|path| dirs[at].path.join(path)).collect();
+                        if !is_renamed {
+                            inner.push(dirs[at].named.join(name));
+                        }
+                        for dir in inner {
+                            scopes.push((body, dirs.len()));
+                            dirs.push(ModuleDirs {
+                                path: dir.clone(),
+                                named: dir,
+                            });
+                        }
+                        if dirs.len() > MODULE_TREE_MAX_FILES {
+                            return None;
+                        }
+                        continue;
+                    }
+                    found.extend(paths.map(|path| dirs[at].path_file(path)));
+                    if !is_renamed {
+                        found.extend(dirs[at].named_files(name));
+                    }
+                }
+                "macro_invocation" if !cfg_requires(item, source, "test") => {
+                    for module in macro_modules(item, source) {
+                        match module {
+                            MacroModule::Named(name) => found.extend(dirs[at].named_files(name)),
+                            MacroModule::Path(path) => found.push(dirs[at].path_file(path)),
+                        }
+                    }
+                }
+                _ => scopes.push((item, at)),
+            }
+        }
+    }
+    Some(found)
+}
+
+/// Where a scope's `mod` items look for their files.
+struct ModuleDirs {
+    /// For a `#[path]` one.
+    path: PathBuf,
+    /// For one found by its name.
+    named: PathBuf,
+}
+
+impl ModuleDirs {
+    /// The files `mod name;` may load, and whether each owns its directory.
+    fn named_files(&self, name: &str) -> [(PathBuf, bool); 2] {
+        [
+            (self.named.join(format!("{name}.rs")), false),
+            (self.named.join(name).join("mod.rs"), false),
+        ]
+    }
+
+    /// The file `#[path = "path"]` loads: it owns its directory.
+    fn path_file(&self, path: &str) -> (PathBuf, bool) {
+        (self.path.join(path), true)
+    }
+}
+
+/// The files a `path = "…"` of an attribute names.
+/// `#[cfg_attr(…, path = "…")]` counts.
+fn attribute_paths(attribute: &str) -> impl Iterator<Item = &str> {
+    // Text and literals alternate.
+    let mut pieces = attribute.split('"');
+    std::iter::from_fn(move || Some((pieces.next()?, pieces.next()?))).filter_map(
+        |(text, literal)| {
+            let key = text.trim_end_matches(['r', '#']).trim_end();
+            let before = key.strip_suffix('=')?.trim_end().strip_suffix("path")?;
+            let is_whole_word = !before.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            is_whole_word.then_some(literal)
+        },
+    )
+}
+
+/// A module file a macro may load.
+enum MacroModule<'s> {
+    /// `name`, as `mod name;` would.
+    Named(&'s str),
+    /// The file of that path.
+    Path(&'s str),
+}
+
+/// The module files a macro call may load.
+///
+/// `include!` loads its literal, wherever it stands.
+/// An item macro may declare any name it reads.
+/// Its `.rs` literals may be paths.
+/// Over-reading only keeps a file linted as shipped.
+fn macro_modules<'s>(call: tree_sitter::Node, source: &'s [u8]) -> Vec<MacroModule<'s>> {
+    let macro_name = call
+        .child_by_field_name("macro")
+        .and_then(|name| name.utf8_text(source).ok());
+    let is_include = macro_name.is_some_and(|name| name.rsplit("::").next() == Some("include"));
+    let is_item = call.parent().is_some_and(|parent| {
+        let holder = if parent.kind() == "expression_statement" {
+            parent.parent()
+        } else {
+            Some(parent)
+        };
+        holder.is_some_and(|holder| matches!(holder.kind(), "source_file" | "declaration_list"))
+    });
+    if !is_include && !is_item {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut pending = vec![call];
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        for token in node.named_children(&mut cursor) {
+            let Ok(text) = token.utf8_text(source) else {
+                continue;
+            };
+            match token.kind() {
+                "token_tree" => pending.push(token),
+                "identifier" if !is_include && seen.insert(text) => {
+                    found.push(MacroModule::Named(text.trim_start_matches("r#")));
+                }
+                "string_literal" | "raw_string_literal" => found.extend(
+                    text.split('"')
+                        .nth(1)
+                        .filter(|path| is_include || path.ends_with(".rs"))
+                        .map(MacroModule::Path),
+                ),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// `path` with its `.` and `..` segments folded.
+/// `None` when it climbs above its start.
+fn fold_relative(path: &Path) -> Option<PathBuf> {
+    let mut folded = PathBuf::new();
+    for segment in path_segments(path) {
+        if segment != ".." {
+            folded.push(segment);
+        } else if !folded.pop() {
+            return None;
+        }
+    }
+    Some(folded)
+}
+
+/// The targets Cargo finds in `dir`: each `*.rs` and each `*/main.rs`.
+/// Paths are relative to `manifest_dir`.
+fn auto_target_roots(manifest_dir: &Path, dir: &str) -> Vec<PathBuf> {
+    let Ok(entries) = crate::index_view::read_dir(&manifest_dir.join(dir)) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| entry.file_name())
+        .take(MODULE_TREE_MAX_FILES)
+        .map(|name| {
+            let root = Path::new(dir).join(name);
+            if root.extension().is_some_and(|ext| ext == "rs") {
+                root
+            } else {
+                root.join("main.rs")
+            }
+        })
+        .collect()
 }
 
 /// Parse `src` with the Rust grammar, or `None` when the grammar cannot be
@@ -7504,15 +8035,23 @@ fn debug_impl_base_type_name<'a>(target: tree_sitter::Node, source: &'a [u8]) ->
     }
 }
 
+/// The nearest directory at or above `start` that holds `target`.
+/// The walk stops at the repository root.
+/// A staged run finds files in the index.
 pub(crate) fn walk_up_finding(start: &Path, target: &str) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
-        if dir.join(target).exists() {
-            return Some(dir.to_path_buf());
-        }
-        cur = dir.parent();
+    crate::files::ancestors_in_repo(start)
+        .find(|dir| holds_marker(dir, target))
+        .map(Path::to_path_buf)
+}
+
+/// Whether `dir` holds the file `target`, as comply reads it.
+/// No index holds `.git`, so the disk answers.
+fn holds_marker(dir: &Path, target: &str) -> bool {
+    let marker = dir.join(target);
+    if target == ".git" {
+        return marker.exists();
     }
-    None
+    crate::index_view::is_file(&marker)
 }
 
 /// Names of the TypeScript/JavaScript compiler-config file, in precedence order.
@@ -7527,17 +8066,12 @@ const TS_JS_CONFIG_FILES: &[&str] = &["tsconfig.json", "jsconfig.json"];
 /// within that directory `tsconfig.json` takes precedence over `jsconfig.json`
 /// (mirroring editor/`tsc` resolution). Returns `None` when neither is found.
 fn walk_up_finding_ts_js_config(start: &Path) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
-        for name in TS_JS_CONFIG_FILES {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        cur = dir.parent();
-    }
-    None
+    crate::files::ancestors_in_repo(start).find_map(|dir| {
+        TS_JS_CONFIG_FILES
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|candidate| crate::index_view::is_file(candidate))
+    })
 }
 
 /// [`walk_up_finding`] memoized by the per-run `manifest_dir_cache`. The walk
@@ -7579,7 +8113,7 @@ const TS_SOURCE_EXTENSIONS: &[&str] = &[
 /// resolved to its on-disk TS counterpart, or as a directory containing an
 /// `index.*` entry.
 fn local_source_exists(candidate: &Path) -> bool {
-    if candidate.is_file() {
+    if crate::index_view::is_file(candidate) {
         return true;
     }
     // TypeScript ESM (`"module": "NodeNext"`/`"Bundler"`) requires writing the
@@ -7588,7 +8122,7 @@ fn local_source_exists(candidate: &Path) -> bool {
     // JS-family extension and probe its TS counterparts on the stem.
     if let Some(ext) = candidate.extension().and_then(|e| e.to_str()) {
         for ts_ext in crate::project::import_index::ts_counterpart_exts(ext) {
-            if candidate.with_extension(ts_ext).is_file() {
+            if crate::index_view::is_file(&candidate.with_extension(ts_ext)) {
                 return true;
             }
         }
@@ -7597,14 +8131,14 @@ fn local_source_exists(candidate: &Path) -> bool {
         && let Some(parent) = candidate.parent()
     {
         for ext in TS_SOURCE_EXTENSIONS {
-            if parent.join(format!("{name}.{ext}")).is_file() {
+            if crate::index_view::is_file(&parent.join(format!("{name}.{ext}"))) {
                 return true;
             }
         }
     }
-    if candidate.is_dir() {
+    if crate::index_view::is_dir(candidate) {
         for ext in TS_SOURCE_EXTENSIONS {
-            if candidate.join(format!("index.{ext}")).is_file() {
+            if crate::index_view::is_file(&candidate.join(format!("index.{ext}"))) {
                 return true;
             }
         }
@@ -7618,10 +8152,10 @@ fn load_manifest_at<T>(
     parse: impl Fn(&str) -> Option<T>,
 ) -> Option<T> {
     let path = root.join(filename);
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let raw = crate::index_view::read_to_string(&path).ok()?;
     let parsed = parse(&raw);
     if parsed.is_none() {
-        eprintln!("comply: ignoring malformed {}", path.display());
+        crate::output::warn(&format!("ignoring malformed {}", path.display()));
     }
     parsed
 }
@@ -7706,7 +8240,7 @@ fn normalize_rel_path(rel: &str) -> String {
 /// probing as the import resolver. `None` when no matching file exists.
 fn resolve_local_source_path(base: &Path, rel: &str) -> Option<PathBuf> {
     let candidate = base.join(rel);
-    if candidate.is_file() {
+    if crate::index_view::is_file(&candidate) {
         return Some(candidate);
     }
     if let Some(name) = candidate.file_name().and_then(|n| n.to_str())
@@ -7714,7 +8248,7 @@ fn resolve_local_source_path(base: &Path, rel: &str) -> Option<PathBuf> {
     {
         for ext in TS_SOURCE_EXTENSIONS {
             let with_ext = parent.join(format!("{name}.{ext}"));
-            if with_ext.is_file() {
+            if crate::index_view::is_file(&with_ext) {
                 return Some(with_ext);
             }
         }
@@ -7810,7 +8344,7 @@ fn detect_framework(pkg: &PackageJson) -> Framework {
 /// Strip `//`-to-end-of-line comments, leaving `//` inside string literals
 /// alone. tsconfig.json is jsonc-ish; serde_json rejects line comments so we
 /// normalise first.
-fn parse_jsonc(raw: &str) -> Option<Value> {
+pub(crate) fn parse_jsonc(raw: &str) -> Option<Value> {
     use std::io::Read;
     let mut stripped = String::new();
     json_comments::StripComments::new(raw.as_bytes())
@@ -7902,6 +8436,41 @@ pub(crate) fn load_with_files(files: &[(&str, &str)]) -> (tempfile::TempDir, Pro
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    // A walk up stops at the repository root.
+    // A manifest above it is not the repo's.
+    #[test]
+    fn a_walk_up_stops_at_the_repository_root() {
+        let outer = TempDir::new().unwrap();
+        for name in ["package.json", "tsconfig.json"] {
+            std::fs::write(outer.path().join(name), "{}").unwrap();
+        }
+        let repo = outer.path().join("repo");
+        crate::files::git_init(&repo);
+        let src = repo.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        assert_eq!(walk_up_finding(&src, "package.json"), None);
+        assert_eq!(walk_up_finding_ts_js_config(&src), None);
+        assert_eq!(walk_up_finding(&src, ".git"), Some(repo.clone()));
+        std::fs::write(repo.join("package.json"), "{}").unwrap();
+        assert_eq!(walk_up_finding(&src, "package.json"), Some(repo));
+    }
+
+    // A directory named like a marker holds no marker.
+    #[test]
+    fn a_walk_up_skips_a_directory_named_like_its_target() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        crate::files::git_init(&repo);
+        let src = repo.join("src");
+        for name in ["package.json", "tsconfig.json", ".env.example"] {
+            std::fs::create_dir_all(src.join(name)).unwrap();
+            std::fs::write(repo.join(name), "{}").unwrap();
+            assert_eq!(walk_up_finding(&src, name), Some(repo.clone()), "{name}");
+        }
+        let config = walk_up_finding_ts_js_config(&src);
+        assert_eq!(config, Some(repo.join("tsconfig.json")));
+    }
 
     #[test]
     fn min_major_version_reads_lowest_token() {
@@ -10223,6 +10792,97 @@ tokio = "1"
         );
     }
 
+    // A fuzz harness requires its engine to build.
+    // A dev, build or optional engine leaves the crate shipping.
+    #[test]
+    fn cargo_manifest_is_a_fuzz_crate_only_when_its_build_needs_the_engine() {
+        let dir = PathBuf::from("/crate");
+        let fuzz = |sections: &str| {
+            let toml = format!("[package]\nname = \"app\"\n{sections}");
+            CargoManifest::parse(&toml, dir.clone())
+                .unwrap()
+                .is_fuzz_crate()
+        };
+        for engine in ["libfuzzer-sys", "afl", "honggfuzz"] {
+            assert!(
+                fuzz(&format!("[dependencies]\n{engine} = \"0.4\"\n")),
+                "{engine}"
+            );
+            assert!(
+                !fuzz(&format!("[dev-dependencies]\n{engine} = \"0.4\"\n")),
+                "{engine}"
+            );
+            assert!(
+                !fuzz(&format!("[build-dependencies]\n{engine} = \"0.4\"\n")),
+                "{engine}"
+            );
+        }
+        assert!(!fuzz(
+            "[dependencies]\nafl = { version = \"0.15\", optional = true }\n"
+        ));
+        assert!(fuzz(
+            "[dependencies]\nafl = { version = \"0.15\", optional = false }\n"
+        ));
+        assert!(fuzz("[dependencies]\nafl = { version = \"0.15\" }\n"));
+        assert!(fuzz("[package.metadata]\ncargo-fuzz = true\n"));
+        assert!(!fuzz("[dependencies]\nserde = \"1\"\n"));
+    }
+
+    // `path =` places a shipped root anywhere.
+    // Its ungated `mod` items ship with it.
+    #[test]
+    fn cargo_manifest_release_target_links_the_modules_of_a_declared_root() {
+        use std::fs;
+        let dir = tempfile::TempDir::new().unwrap();
+        let files = [
+            (
+                "examples/server.rs",
+                "mod auth;\n#[cfg(test)]\nmod fake;\nfn main() {}\n",
+            ),
+            ("examples/auth/mod.rs", "mod jwt;\n"),
+            ("examples/auth/jwt.rs", ""),
+            ("examples/fake.rs", ""),
+            ("examples/demo.rs", "fn main() {}\n"),
+            ("core/entry.rs", "mod store;\n"),
+            ("core/store.rs", "mod disk;\n"),
+            ("core/store/disk.rs", ""),
+        ];
+        for (rel, src) in files {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, src).unwrap();
+        }
+        let toml = "[package]\nname = \"app\"\n[lib]\npath = \"core/entry.rs\"\n\
+                    [[bin]]\nname = \"server\"\npath = \"examples/server.rs\"\n\
+                    [[example]]\nname = \"demo\"\npath = \"examples/demo.rs\"\n";
+        let manifest = CargoManifest::parse(toml, dir.path().to_path_buf()).unwrap();
+        let links = |rel: &str| manifest.release_target_links(&dir.path().join(rel));
+        for shipped in [
+            "examples/server.rs",
+            "examples/auth/mod.rs",
+            "examples/auth/jwt.rs",
+            "core/entry.rs",
+            "core/store.rs",
+            "core/store/disk.rs",
+        ] {
+            assert!(links(shipped), "{shipped}");
+        }
+        for left_out in [
+            "examples/fake.rs",
+            "examples/demo.rs",
+            "examples/auth/mod.txt",
+        ] {
+            assert!(!links(left_out), "{left_out}");
+        }
+        assert!(manifest.non_test_target_links(&dir.path().join("examples/demo.rs")));
+        let unlisted = CargoManifest::parse("[package]\nname = \"app\"\n", dir.path().into());
+        assert!(
+            !unlisted
+                .unwrap()
+                .release_target_links(&dir.path().join("examples/server.rs"))
+        );
+    }
+
     #[test]
     fn cargo_manifest_declares_executable_at_explicit_target_path() {
         let dir = PathBuf::from("/crate");
@@ -10896,67 +11556,73 @@ prost-build = "0.13"
 
     #[test]
     fn source_gates_module_on_cfg_test_reads_the_declaration_gate() {
-        assert_eq!(
-            source_gates_module_on_cfg_test("#[cfg(test)]\nmod unit;", "unit"),
-            Some(true)
-        );
+        use crate::rules::rust_helpers::cfg_gates_compilation;
+        let lax = |src: &str, name: &str| {
+            source_gates_module_on_cfg_test(src, name, cfg_gates_compilation)
+        };
+        assert_eq!(lax("#[cfg(test)]\nmod unit;", "unit"), Some(true));
         // Compound predicates activating `test` count too.
         assert_eq!(
-            source_gates_module_on_cfg_test("#[cfg(all(test, unix))]\nmod unit;", "unit"),
+            lax("#[cfg(all(test, unix))]\nmod unit;", "unit"),
             Some(true)
         );
         // A `#![cfg(test)]` file header gates every module it declares.
-        assert_eq!(
-            source_gates_module_on_cfg_test("#![cfg(test)]\nmod unit;", "unit"),
-            Some(true)
-        );
+        assert_eq!(lax("#![cfg(test)]\nmod unit;", "unit"), Some(true));
         // No attribute activating `test` → the file ships in release builds.
-        assert_eq!(
-            source_gates_module_on_cfg_test("mod unit;", "unit"),
-            Some(false)
-        );
-        assert_eq!(
-            source_gates_module_on_cfg_test("#[cfg(not(test))]\nmod unit;", "unit"),
-            Some(false)
-        );
+        assert_eq!(lax("mod unit;", "unit"), Some(false));
+        assert_eq!(lax("#[cfg(not(test))]\nmod unit;", "unit"), Some(false));
         // `cfg_attr` applies another attribute conditionally; the module itself
         // is compiled either way, so it is not a gate.
         assert_eq!(
-            source_gates_module_on_cfg_test(
-                "#[cfg_attr(test, allow(dead_code))]\nmod unit;",
-                "unit"
-            ),
+            lax("#[cfg_attr(test, allow(dead_code))]\nmod unit;", "unit"),
             Some(false)
         );
         // A feature *value* that spells `test` is not the `test` cfg option.
         assert_eq!(
-            source_gates_module_on_cfg_test("#[cfg(feature = \"test-util\")]\nmod unit;", "unit"),
+            lax("#[cfg(feature = \"test-util\")]\nmod unit;", "unit"),
             Some(false)
         );
         // Not declared here → the caller tries the next candidate parent file.
-        assert_eq!(source_gates_module_on_cfg_test("mod other;", "unit"), None);
+        assert_eq!(lax("mod other;", "unit"), None);
         // An inline module is not the parent of a split file.
-        assert_eq!(
-            source_gates_module_on_cfg_test("#[cfg(test)]\nmod unit {}", "unit"),
-            None
-        );
+        assert_eq!(lax("#[cfg(test)]\nmod unit {}", "unit"), None);
         // Nesting adds a path component: `mod harness { mod unit; }` backs
         // `<dir>/harness/unit.rs`, never the `<dir>/unit.rs` being walked.
         assert_eq!(
-            source_gates_module_on_cfg_test(
-                "#[cfg(test)]\nmod harness {\n    mod unit;\n}",
-                "unit"
-            ),
+            lax("#[cfg(test)]\nmod harness {\n    mod unit;\n}", "unit"),
             None
         );
         // A `#[path]` override decouples the module name from the file backing
         // it, so the declaration says nothing about `<dir>/unit.rs`.
         assert_eq!(
-            source_gates_module_on_cfg_test(
-                "#[cfg(test)]\n#[path = \"stubs/u.rs\"]\nmod unit;",
-                "unit"
-            ),
+            lax("#[cfg(test)]\n#[path = \"stubs/u.rs\"]\nmod unit;", "unit"),
             None
+        );
+    }
+
+    #[test]
+    fn source_gates_module_on_cfg_test_can_require_test() {
+        use crate::rules::rust_helpers::cfg_requires;
+        let requires =
+            |src: &str, name: &str| source_gates_module_on_cfg_test(src, name, cfg_requires);
+        assert_eq!(requires("#[cfg(test)]\nmod unit;", "unit"), Some(true));
+        assert_eq!(
+            requires("#[cfg(all(test, unix))]\nmod unit;", "unit"),
+            Some(true)
+        );
+        assert_eq!(requires("#![cfg(test)]\nmod unit;", "unit"), Some(true));
+        // The feature alone builds the module.
+        assert_eq!(
+            requires("#[cfg(any(test, feature = \"seed\"))]\nmod unit;", "unit"),
+            Some(false)
+        );
+        assert_eq!(
+            requires("#[cfg(not(test))]\nmod unit;", "unit"),
+            Some(false)
+        );
+        assert_eq!(
+            requires("#[cfg_attr(test, allow(dead_code))]\nmod unit;", "unit"),
+            Some(false)
         );
     }
 
@@ -11013,6 +11679,41 @@ prost-build = "0.13"
         fs::write(&leaf, "").unwrap();
 
         assert!(ProjectCtx::empty().rust_file_is_cfg_test_gated(&leaf));
+    }
+
+    // The library and the binary both declare modules.
+    // One ungated chain makes a file ship.
+    #[test]
+    fn rust_file_requires_cfg_test_only_when_every_declaration_does() {
+        use std::fs;
+        let dir = tempfile::TempDir::new().unwrap();
+        let files = [
+            (
+                "src/lib.rs",
+                "#[cfg(test)]\nmod helper;\n#[cfg(test)]\nmod fake;\nmod deep;\n",
+            ),
+            (
+                "src/main.rs",
+                "mod helper;\n#[cfg(test)]\nmod fake;\n#[cfg(test)]\nmod deep;\n",
+            ),
+            ("src/helper.rs", ""),
+            ("src/fake.rs", ""),
+            ("src/deep/mod.rs", "mod leaf;\n"),
+            ("src/deep/leaf.rs", ""),
+            ("src/orphan.rs", ""),
+        ];
+        for (rel, src) in files {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, src).unwrap();
+        }
+        let ctx = ProjectCtx::empty();
+        let requires = |rel: &str| ctx.rust_file_requires_cfg_test(&dir.path().join(rel));
+        assert!(!requires("src/helper.rs"));
+        assert!(requires("src/fake.rs"));
+        assert!(!requires("src/deep/leaf.rs"));
+        assert!(!requires("src/orphan.rs"));
+        assert!(!ctx.rust_file_is_cfg_test_gated(&dir.path().join("src/helper.rs")));
     }
 
     #[test]
@@ -11617,7 +12318,7 @@ model Envelope {
         // The empty prefix means the config directory itself: joining it must not
         // leave a trailing separator behind.
         assert_eq!(
-            lexical_normalize(&Path::new("/a/b").join(include_fixed_prefix("**/*"))),
+            normalize_lexical(&Path::new("/a/b").join(include_fixed_prefix("**/*"))),
             PathBuf::from("/a/b")
         );
     }

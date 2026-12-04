@@ -6,14 +6,15 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
     for container in y::containers_of_pod_spec(pod_spec, source, true) {
-        if !has_escalation_false(container, source) {
+        let path = ["securityContext", "allowPrivilegeEscalation"];
+        if !has_escalation_false(container, source) && !y::is_omitted_by_patch(node, container, &path, ctx) {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
                 &container,
@@ -32,7 +33,11 @@ fn has_escalation_false(container: tree_sitter::Node, source: &[u8]) -> bool {
     let Some(pair) = y::find_pair(sc, source, "allowPrivilegeEscalation") else {
         return false;
     };
-    y::pair_scalar_value(pair, source).as_deref() == Some("false")
+    // A template is judged once rendered.
+    matches!(
+        y::pair_bool_value(pair, source),
+        y::FieldValue::Read(false) | y::FieldValue::Templated
+    )
 }
 
 

@@ -15,10 +15,48 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::oxc_helpers::byte_offset_to_line_col;
 use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
-use oxc_span::Span;
+use oxc_ast::ast::{BindingPattern, VariableDeclarationKind};
+use oxc_semantic::{NodeId, Semantic};
+use oxc_span::{GetSpan, Span};
 use std::sync::Arc;
 
 pub struct Check;
+
+/// The span of the function holding `id`. `None` at module level.
+fn enclosing_function(semantic: &Semantic, id: NodeId) -> Option<Span> {
+    semantic
+        .nodes()
+        .ancestors(id)
+        .find_map(|ancestor| match ancestor.kind() {
+            AstKind::Function(f) => Some(f.span),
+            AstKind::ArrowFunctionExpression(a) => Some(a.span),
+            _ => None,
+        })
+}
+
+/// Where functions cite the module `const` whose value is `id`.
+/// Each citation gives its offset and its function.
+fn citations(semantic: &Semantic, id: NodeId) -> Vec<(usize, Span)> {
+    let AstKind::VariableDeclarator(declarator) = semantic.nodes().parent_kind(id) else {
+        return Vec::new();
+    };
+    let BindingPattern::BindingIdentifier(ident) = &declarator.id else {
+        return Vec::new();
+    };
+    let symbol = ident.symbol_id.get();
+    let Some(symbol) = symbol.filter(|_| declarator.kind == VariableDeclarationKind::Const)
+    else {
+        return Vec::new();
+    };
+    semantic
+        .symbol_references(symbol)
+        .filter_map(|reference| {
+            let node = reference.node_id();
+            let scope = enclosing_function(semantic, node)?;
+            Some((semantic.nodes().kind(node).span().start as usize, scope))
+        })
+        .collect()
+}
 
 impl OxcCheck for Check {
     fn interested_kinds(&self) -> &'static [AstType] {
@@ -49,7 +87,7 @@ impl OxcCheck for Check {
                     let s: String = tpl
                         .quasis
                         .iter()
-                        .map(|q| q.value.raw.as_str())
+                        .map(|q| q.value.cooked.as_ref().unwrap_or(&q.value.raw).as_str())
                         .collect::<Vec<_>>()
                         .join(" ");
                     (s, tpl.span.start as usize)
@@ -73,15 +111,20 @@ impl OxcCheck for Check {
             if is_data {
                 continue;
             }
-            let scope = semantic.nodes().ancestors(node.id()).find_map(|ancestor| {
-                match ancestor.kind() {
-                    AstKind::Function(f) => Some(f.span),
-                    AstKind::ArrowFunctionExpression(a) => Some(a.span),
-                    _ => None,
-                }
-            });
+            let scope = enclosing_function(semantic, node.id());
+            if scope.is_none() {
+                // A module `const` also runs where a function cites it.
+                collected.extend(citations(semantic, node.id()).into_iter().map(
+                    |(at, function)| Literal {
+                        text: text.clone(),
+                        offset: at,
+                        scope: Some(function),
+                    },
+                ));
+            }
             collected.push(Literal { text, offset, scope });
         }
+        collected.sort_by_key(|literal| literal.offset);
 
         let mut diagnostics = Vec::new();
         for (i, sel) in collected.iter().enumerate() {
@@ -222,6 +265,29 @@ mod tests {
                 await db.query('INSERT INTO user (email) VALUES ($1)', [email]),
               ];
               return results;
+            }
+        "#;
+        assert_eq!(run_on(src).len(), 1);
+    }
+
+    #[test]
+    fn an_escaped_line_break_ends_the_table_name() {
+        let src = r#"
+            async function upsert(db, email) {
+              await db.query(`SELECT id FROM users\nWHERE email = $1`, [email]);
+              await db.query('INSERT INTO users (email) VALUES ($1)', [email]);
+            }
+        "#;
+        assert_eq!(run_on(src).len(), 1);
+    }
+
+    #[test]
+    fn a_module_const_runs_in_each_function_citing_it() {
+        let src = r#"
+            const FIND_USER = 'SELECT id FROM users WHERE email = $1';
+            async function upsert(db, email) {
+              if (await db.query(FIND_USER, [email])) return;
+              await db.query('INSERT INTO users (email) VALUES ($1)', [email]);
             }
         "#;
         assert_eq!(run_on(src).len(), 1);

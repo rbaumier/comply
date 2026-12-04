@@ -7,7 +7,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { on ["stream"] prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { on ["stream"] => |node, source, ctx, diagnostics|
     let tree_docs = document_manifests(node, source);
     if tree_docs.is_empty() {
         return;
@@ -19,7 +19,8 @@ crate::ast_check! { on ["stream"] prefilter = ["apiVersion"] => |node, source, c
         return;
     }
     for (manifest, kind) in &tree_docs {
-        if kind == "Deployment" || kind == "StatefulSet" {
+        let is_workload = kind == "Deployment" || kind == "StatefulSet";
+        if is_workload && !y::is_patch(*manifest, ctx) {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
                 manifest,

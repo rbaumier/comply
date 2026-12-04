@@ -3,7 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) { return; }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
@@ -37,19 +37,17 @@ fn volume_mount_is_readonly(pod_spec: tree_sitter::Node, source: &[u8], vol_name
             continue;
         };
         for mount_map in y::sequence_item_mappings(mounts) {
-            let Some(name_pair) = y::find_pair(mount_map, source, "name") else {
+            let mname = y::find_pair(mount_map, source, "name")
+                .and_then(|p| y::pair_scalar_value(p, source));
+            if mname.as_deref() != Some(vol_name) {
                 continue;
-            };
-            let Some(mname) = y::pair_scalar_value(name_pair, source) else {
-                continue;
-            };
-            if mname == vol_name {
-                found_mount = true;
-                let ro = y::find_pair(mount_map, source, "readOnly")
-                    .and_then(|p| y::pair_scalar_value(p, source));
-                if ro.as_deref() != Some("true") {
-                    return false;
-                }
+            }
+            found_mount = true;
+            let ro = y::find_pair(mount_map, source, "readOnly")
+                .map(|p| y::pair_bool_value(p, source));
+            // A template is judged once rendered.
+            if !matches!(ro, Some(y::FieldValue::Read(true) | y::FieldValue::Templated)) {
+                return false;
             }
         }
     }

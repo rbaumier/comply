@@ -34,7 +34,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
 use crate::rules::rust_helpers::{
-    cfg_gates_compilation, enclosing_fn, is_in_trait_impl, is_test_code, macro_body,
+    cfg_gates_compilation, cfg_requires, enclosing_fn, is_in_trait_impl, is_test_code, macro_body,
     runs_at_compile_time, split_top_level_args, string_literal_content,
 };
 
@@ -76,6 +76,10 @@ impl AstCheck for Check {
         if is_test_code(node, source_bytes, ctx)
             || ctx.project.in_fuzz_crate(ctx.path)
         {
+            return;
+        }
+        // A statement only test builds compile never ships.
+        if cfg_requires(node, source_bytes, "test") {
             return;
         }
         // A panic-family macro gated by `#[cfg(debug_assertions)]` is compiled
@@ -623,6 +627,20 @@ libfuzzer-sys = "0.4"
         // the release artifact, so the runtime-abort premise does not hold.
         let source = "fn f() {\n    #[cfg(debug_assertions)]\n    panic!(\"invariant broken\");\n}";
         assert!(run_on(source).is_empty());
+    }
+
+    // A test seam inside a shipped function stays exempt.
+    #[test]
+    fn allows_panic_in_a_cfg_test_statement() {
+        let source = "fn f(probe: bool) {\n    #[cfg(test)]\n    if probe {\n        panic!(\"seam\");\n    }\n}\n";
+        assert!(run_on(source).is_empty());
+    }
+
+    // A feature alone still builds this statement.
+    #[test]
+    fn flags_panic_in_a_cfg_any_test_statement() {
+        let source = "fn f(probe: bool) {\n    #[cfg(any(test, feature = \"x\"))]\n    if probe {\n        panic!(\"seam\");\n    }\n}\n";
+        assert_eq!(run_on(source).len(), 1);
     }
 
     #[test]

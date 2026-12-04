@@ -3,16 +3,18 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
     for container in y::containers_of_pod_spec(pod_spec, source, true) {
-        if !has_request_scalar(container, source, "cpu")
-            || !has_request_scalar(container, source, "memory")
-        {
+        let is_lacking = |field: &str| {
+            let path = ["resources", "requests", field];
+            !has_request_scalar(container, source, field) && !y::is_omitted_by_patch(node, container, &path, ctx)
+        };
+        if is_lacking("cpu") || is_lacking("memory") {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
                 &container,
@@ -31,7 +33,7 @@ fn has_request_scalar(container: tree_sitter::Node, source: &[u8], field: &str) 
     let Some(pair) = y::find_pair(requests, source, field) else {
         return false;
     };
-    y::pair_scalar_value(pair, source).is_some_and(|v| !v.is_empty())
+    y::is_set(pair, source)
 }
 
 

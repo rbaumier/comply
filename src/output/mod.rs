@@ -20,7 +20,56 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::diagnostic::{Diagnostic, Severity};
+use regex::Regex;
+use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
+
+/// Controls, format characters such as bidi overrides, and line breaks.
+/// A terminal acts on them instead of showing them.
+static HIDDEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("a valid class"));
+
+/// The same characters, bar newlines and tabs.
+static HIDDEN_IN_LINES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]--[\t\n]]").expect("a valid class"));
+
+/// `text` on one line, every hidden character escaped.
+/// Text from the judged repo or a tool passes here.
+pub(crate) fn one_line(text: &str) -> Cow<'_, str> {
+    escaped(&HIDDEN, text)
+}
+
+/// `text` as a block of lines: newlines and tabs stay.
+pub(crate) fn lines(text: &str) -> Cow<'_, str> {
+    escaped(&HIDDEN_IN_LINES, text)
+}
+
+/// Prints `message` on stderr, as a comply warning.
+pub(crate) fn warn(message: &str) {
+    eprintln!("comply: {}", lines(message));
+}
+
+/// A path on one output line.
+pub(crate) fn path_line(path: &std::path::Path) -> String {
+    one_line(&path.display().to_string()).into_owned()
+}
+
+/// Whether `lines` would escape a character of `text`.
+pub(crate) fn has_hidden(text: &str) -> bool {
+    HIDDEN_IN_LINES.is_match(text)
+}
+
+/// `text` with each character `hidden` matches escaped.
+/// Escaping twice changes nothing.
+fn escaped<'a>(hidden: &Regex, text: &'a str) -> Cow<'a, str> {
+    hidden.replace_all(text, |found: &regex::Captures<'_>| {
+        found[0]
+            .chars()
+            .flat_map(char::escape_default)
+            .collect::<String>()
+    })
+}
 
 /// Average bytes per ESLint-line — used to pre-size the output buffer to
 /// avoid log-N reallocations on long diagnostic lists. Picked from observation:
@@ -38,12 +87,12 @@ pub(super) fn write_eslint_line(out: &mut String, d: &Diagnostic) {
     writeln!(
         out,
         "{}:{}:{}: {} [{}] {}",
-        d.path.display(),
+        path_line(&d.path),
         d.line,
         d.column,
         severity,
         d.rule_id,
-        d.message,
+        one_line(&d.message),
     )
     .expect("fmt::Write into String is infallible");
 }
@@ -146,5 +195,50 @@ mod tests {
     #[test]
     fn json_format_empty_array_for_no_diagnostics() {
         assert_eq!(format_json(&[]).unwrap(), "[]");
+    }
+
+    // A control character cannot forge a line.
+    #[test]
+    fn a_printed_path_escapes_its_control_characters() {
+        let path = Path::new("src/a\nb\u{1b}[31m.rs");
+        assert_eq!(path_line(path), "src/a\\nb\\u{1b}[31m.rs");
+        assert_eq!(path_line(Path::new("café.ts")), "café.ts");
+    }
+
+    // Bidi overrides and line separators hide text too.
+    // Lines keep newlines and tabs, nothing else.
+    #[test]
+    fn hidden_characters_are_escaped_once() {
+        let text = "a\u{202e}b\u{2028}c\td\re\n";
+        let escaped = "a\\u{202e}b\\u{2028}c\\td\\re\\n";
+        assert_eq!(one_line(text), escaped);
+        assert_eq!(lines(text), "a\\u{202e}b\\u{2028}c\td\\re\n");
+        assert_eq!(one_line(escaped), escaped);
+        assert!(matches!(one_line("plain é"), Cow::Borrowed("plain é")));
+    }
+
+    // A finding keeps its line.
+    #[test]
+    fn a_finding_prints_its_hidden_characters_escaped() {
+        let mut flawed = diag(Severity::Error);
+        flawed.path = std::sync::Arc::from(Path::new("a\u{202e}b.ts"));
+        flawed.message = "x\u{1b}[2J\nfake".into();
+        let line = format_eslint(&[flawed]);
+        assert_eq!(
+            line,
+            "a\\u{202e}b.ts:10:5: error [no-throw] x\\u{1b}[2J\\nfake\n"
+        );
+    }
+
+    // JSON escapes on its own. A consumer finds the file.
+    #[test]
+    fn json_keeps_paths_and_messages_verbatim() {
+        let mut finding = diag(Severity::Error);
+        finding.path = std::sync::Arc::from(Path::new("src/a\u{200d}b.ts"));
+        finding.message = "first\nsecond".into();
+        let json: serde_json::Value =
+            serde_json::from_str(&format_json(&[finding]).unwrap()).unwrap();
+        assert_eq!(json[0]["path"], "src/a\u{200d}b.ts");
+        assert_eq!(json[0]["message"], "first\nsecond");
     }
 }

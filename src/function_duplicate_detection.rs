@@ -94,6 +94,14 @@ fn any_divergent_module_local(
         })
 }
 
+/// Whether one body name is an own-module item in both.
+/// Two files make two modules, so two items.
+fn shares_own_module_item(a: &FnEntry, b: &FnEntry) -> bool {
+    a.own_module_refs
+        .iter()
+        .any(|name| b.own_module_refs.contains(name))
+}
+
 /// Whether the declaration at `decl` is `export`ed: a TS/JS `export` keyword
 /// wraps the declaration in an `export_statement` ancestor. Walks up because a
 /// `const` binding sits two levels under the `export_statement` (via its
@@ -179,6 +187,8 @@ struct FnEntry {
     /// each file's import map so a same-named alias resolving to a different
     /// module specifier per file is not treated as the same call.
     body_idents: FxHashSet<String>,
+    /// Free body names that own-module Rust items declare.
+    own_module_refs: FxHashSet<String>,
 }
 
 /// Catalog entry only; `main.rs` runs the detector itself.
@@ -369,6 +379,10 @@ pub fn lint_files(
             if any_divergent_module_local(entry, canonical, &module_local_decls) {
                 continue;
             }
+            // Bodies read per-module data: extraction would need a parameter.
+            if is_rust(entry) && shares_own_module_item(entry, canonical) {
+                continue;
+            }
             // Framework-adapter packages (`@xstate/svelte`, `@xstate/solid`,
             // `@xstate/vue`) each export the same thin public hook (`useMachine`,
             // `useStore`, `useAtomState`) whose byte-identical body delegates to a
@@ -436,7 +450,7 @@ fn extract_functions(
     file_idx: usize,
     min_body_tokens: usize,
 ) -> FileExtraction {
-    let Ok(source) = std::fs::read_to_string(&file.path) else {
+    let Ok(source) = crate::index_view::read_to_string(&file.path) else {
         return (Vec::new(), FxHashMap::default(), FxHashMap::default());
     };
     // Minified/bundled files (e.g. `*-min.js`, `*.min.js`, webpack bundles, or a
@@ -788,7 +802,6 @@ fn collect_bound_names(sig_node: Node, source: &[u8], out: &mut Vec<String>) {
             | "generator_function"
             | "generator_function_declaration" => node.child_by_field_name("name"),
             "arrow_function" | "catch_clause" => node.child_by_field_name("parameter"),
-            "let_declaration" | "for_expression" => node.child_by_field_name("pattern"),
             // `for (x of xs)` without `const` assigns an outer name.
             "for_in_statement" if node.child_by_field_name("kind").is_some() => {
                 node.child_by_field_name("left")
@@ -798,7 +811,43 @@ fn collect_bound_names(sig_node: Node, source: &[u8], out: &mut Vec<String>) {
         if let Some(binding) = binding {
             collect_pattern_names(binding, source, out);
         }
+        let rust_binding = match node.kind() {
+            "let_declaration" | "for_expression" | "let_condition" | "match_arm" => {
+                node.child_by_field_name("pattern")
+            }
+            _ => None,
+        };
+        if let Some(pattern) = rust_binding {
+            collect_rust_bindings(pattern, source, out);
+        }
         stack.extend(node.named_children(&mut node.walk()));
+    }
+}
+
+/// Names a Rust pattern binds, such as `text` in `Some(text)`.
+/// A capitalised name is a constant or a variant.
+/// Paths, struct names and match guards bind none.
+fn collect_rust_bindings(pattern: Node, source: &[u8], out: &mut Vec<String>) {
+    let mut stack = vec![pattern];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_field_identifier" => {
+                let text = node.utf8_text(source).unwrap_or_default();
+                let is_binding = text.starts_with(|c: char| c.is_lowercase() || c == '_');
+                out.extend(is_binding.then(|| text.to_owned()));
+            }
+            // A path or a macro binds nothing.
+            "scoped_identifier" | "scoped_type_identifier" | "macro_invocation" => {}
+            _ => {
+                let skipped = [
+                    node.child_by_field_name("type"),
+                    node.child_by_field_name("condition"),
+                ];
+                let mut cursor = node.walk();
+                let parts = node.named_children(&mut cursor);
+                stack.extend(parts.filter(|part| !skipped.contains(&Some(*part))));
+            }
+        }
     }
 }
 
@@ -851,7 +900,73 @@ fn build_entry(
         signature,
         renamed_signature,
         body_idents,
+        own_module_refs: own_module_refs(decl, body, source, &bound),
     })
+}
+
+/// Bare names, type names and path roots under `node`.
+/// A segment after `::` or a macro name resolves elsewhere.
+fn collect_path_heads(node: Node, source: &[u8], out: &mut FxHashSet<String>) {
+    let is_head = matches!(node.kind(), "identifier" | "type_identifier")
+        && node.prev_sibling().is_none_or(|prev| prev.kind() != "::")
+        && node
+            .parent()
+            .is_none_or(|parent| parent.kind() != "macro_invocation");
+    if is_head && let Ok(text) = node.utf8_text(source) {
+        out.insert(text.to_string());
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_path_heads(child, source, out);
+    }
+}
+
+/// Free path heads of `body` that own-module items declare.
+/// That module is the file or the nearest inline `mod`.
+fn own_module_refs(
+    decl: Node,
+    body: Node,
+    source: &[u8],
+    bound: &FxHashSet<String>,
+) -> FxHashSet<String> {
+    let Some(module) = std::iter::successors(decl.parent(), Node::parent).find(is_rust_module)
+    else {
+        return FxHashSet::default();
+    };
+    let mut heads = FxHashSet::default();
+    collect_path_heads(body, source, &mut heads);
+    let mut cursor = module.walk();
+    module
+        .named_children(&mut cursor)
+        .filter(|item| is_rust_named_item(item.kind()))
+        .filter_map(|item| item.child_by_field_name("name")?.utf8_text(source).ok())
+        .filter(|name| heads.contains(*name) && !bound.contains(*name))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `node` holds a Rust module's items.
+fn is_rust_module(node: &Node) -> bool {
+    node.kind() == "source_file"
+        || (node.kind() == "declaration_list"
+            && node
+                .parent()
+                .is_some_and(|owner| owner.kind() == "mod_item"))
+}
+
+/// Data, type and mod item kinds, never fn.
+/// A private fn call is judged by content above.
+fn is_rust_named_item(kind: &str) -> bool {
+    matches!(
+        kind,
+        "const_item"
+            | "static_item"
+            | "type_item"
+            | "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "mod_item"
+    )
 }
 
 /// Insert the text of every `identifier` leaf under `node` into `out`. Property
@@ -2297,5 +2412,234 @@ function helper(a: number, b: number): number {
             "a module-scope no-capture duplicate is still flagged"
         );
         assert!(diags[0].message.contains("`helper`"));
+    }
+
+    /// A k8s rule module: its own `META`, its child `text`.
+    fn k8s_rule_module(id: &str) -> String {
+        format!(
+            "mod text;\n\
+             \n\
+             use crate::rules::RuleDef;\n\
+             use crate::rules::backend::FindingScope;\n\
+             use crate::rules::meta::RuleMeta;\n\
+             \n\
+             pub const META: RuleMeta = RuleMeta {{\n\
+            \x20   id: \"{id}\",\n\
+            \x20   categories: &[\"kubernetes\"],\n\
+             }};\n\
+             \n\
+             pub fn register() -> RuleDef {{\n\
+            \x20   RuleDef {{\n\
+            \x20       meta: META,\n\
+            \x20       backends: crate::rules::yaml_k8s_helpers::manifest_backends(FindingScope::Document, || text::Check),\n\
+            \x20   }}\n\
+             }}\n"
+        )
+    }
+
+    #[test]
+    fn rust_register_naming_its_own_module_items_is_not_flagged() {
+        // Each `register` reads its own `META` and `text`.
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "Cargo.toml", "");
+        let a = write(
+            &dir,
+            "src/rules/k8s_deployment_anti_affinity/mod.rs",
+            &k8s_rule_module("k8s-deployment-anti-affinity"),
+        );
+        let b = write(
+            &dir,
+            "src/rules/k8s_non_canonical_manifest/mod.rs",
+            &k8s_rule_module("k8s-non-canonical-manifest"),
+        );
+        let diags = run(&[&a, &b]);
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// A `clamp` after `head`, bounded by the path `limit`.
+    fn clamp_module(head: &str, limit: &str) -> String {
+        format!(
+            "{head}\n\
+             pub fn clamp(values: &[u32]) -> Vec<u32> {{\n\
+            \x20   values.iter().map(|value| (*value).min({limit})).collect()\n\
+             }}\n"
+        )
+    }
+
+    /// Two sibling modules of one crate.
+    const SIBLINGS: [&str; 2] = ["src/a.rs", "src/b.rs"];
+
+    /// The duplicate findings of `module` copied to both `paths`.
+    fn run_copies(paths: [&str; 2], module: &str) -> Vec<Diagnostic> {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "Cargo.toml", "");
+        let [first, second] = paths.map(|path| write(&dir, path, module));
+        run(&[&first, &second])
+    }
+
+    #[test]
+    fn rust_copies_naming_one_imported_item_are_flagged() {
+        let module = clamp_module("use crate::limits::MAX;\n", "MAX");
+        let diags = run_copies(SIBLINGS, &module);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn rust_copies_naming_one_crate_item_are_flagged() {
+        // The path skips each module's own `MAX`.
+        let module = clamp_module("const MAX: u32 = 7;\n", "crate::limits::MAX");
+        let diags = run_copies(SIBLINGS, &module);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn rust_copies_naming_one_parent_module_item_are_flagged() {
+        // Sibling modules resolve `super::MAX` to one item.
+        let module = clamp_module("", "super::MAX");
+        let diags = run_copies(["src/limits/a.rs", "src/limits/b.rs"], &module);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn rust_long_copies_naming_no_own_module_item_are_flagged() {
+        // `lines` and `blank` are bound here, not module items.
+        let module = "\
+mod lines;
+
+const WIDTH: usize = 80;
+
+fn blank() -> usize {
+    WIDTH
+}
+
+pub fn summarize(lines: &[String]) -> (usize, usize) {
+    let mut words = 0;
+    let mut blank = 0;
+    for line in lines {
+        words += line.split_whitespace().count();
+        if line.trim().is_empty() {
+            blank += 1;
+        }
+    }
+    (words, blank)
+}
+";
+        let diags = run_copies(SIBLINGS, module);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("`summarize`"));
+    }
+
+    #[test]
+    fn rust_copies_binding_a_module_name_in_a_pattern_are_flagged() {
+        // `if let` binds `text`; the body never names the module.
+        let module = "\
+mod text;
+
+pub fn first_word(lines: &[String]) -> Option<&str> {
+    for line in lines {
+        if let Some(text) = line.split_whitespace().next() {
+            return Some(text);
+        }
+    }
+    None
+}
+";
+        let diags = run_copies(SIBLINGS, module);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn rust_copies_building_their_own_struct_are_not_flagged() {
+        // Each copy builds the struct declared beside it.
+        let module = "\
+struct Limits {
+    max: u32,
+    min: u32,
+}
+
+pub fn defaults(max: u32) -> Limits {
+    let min = max / 2;
+    Limits { max, min }
+}
+";
+        let diags = run_copies(SIBLINGS, module);
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn rust_copies_reading_a_module_item_in_a_match_guard_are_not_flagged() {
+        // The guard reads `limit`; a guard binds nothing.
+        let module = "\
+static limit: u32 = 9;
+
+pub fn capped(sizes: &[u32]) -> u32 {
+    match sizes.first() {
+        Some(size) if *size < limit => *size,
+        _ => 0,
+    }
+}
+";
+        let diags = run_copies(SIBLINGS, module);
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn rust_copies_matching_a_module_const_are_not_flagged() {
+        // A capitalised pattern names the const, binding nothing.
+        let module = "\
+const MAX: usize = 9;
+
+pub fn is_full(sizes: &[u32]) -> bool {
+    match sizes.len() {
+        MAX => true,
+        _ => false,
+    }
+}
+";
+        let diags = run_copies(SIBLINGS, module);
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn rust_recursive_copies_are_flagged() {
+        // The own name resolves to the copy itself.
+        let module = "\
+pub fn depth(node: &Node) -> usize {
+    let deepest = node.children.iter().map(depth).max();
+    deepest.map_or(1, |inner| inner + 1)
+}
+";
+        let diags = run_copies(SIBLINGS, module);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn rust_copies_calling_identical_private_fns_are_flagged() {
+        // Each `is_build` calls its own, identical `path_tail`.
+        let module = "\
+fn path_tail(path: &str) -> &str {
+    path.rsplit(\"::\").next().unwrap_or(path)
+}
+
+pub fn is_build(func: &str, owner: &str) -> bool {
+    path_tail(func) == \"build\" && path_tail(owner) == \"Cookie\"
+}
+";
+        let diags = run_copies(SIBLINGS, module);
+        let is_build_flagged = diags.iter().any(|diag| diag.message.contains("`is_build`"));
+        assert!(is_build_flagged, "{diags:?}");
+    }
+
+    #[test]
+    fn js_copies_naming_their_own_const_are_flagged() {
+        // JS keeps its policy: a module `const` exempts nothing.
+        let module = "\
+const MAX = 5;
+export function clampAll(values) {
+  return values.map((value) => Math.min(value, MAX)).filter((value) => value > 0);
+}
+";
+        let diags = run_copies(["a.js", "b.js"], module);
+        assert_eq!(diags.len(), 1, "{diags:?}");
     }
 }

@@ -1,14 +1,13 @@
 //! Project configuration loaded from `comply.toml`.
 //!
 //! Lookup order at startup:
-//!   1. Walk up from the current working directory looking for the
-//!      nearest `comply.toml`.
+//!   1. Walk up from a linted file to the nearest `comply.toml`.
 //!   2. If found, parse it and merge the user's overrides on top of
 //!      the hardcoded defaults from `defaults::build_default_config`.
 //!   3. If not found, use defaults verbatim.
 //!
 //! Public API for the rest of the codebase:
-//!   - `Config::load_from_cwd()` — entry point used by `main`
+//!   - `Config::load_from(dir)` — entry point used by `main`
 //!   - `Config::default()` — defaults only, used by tests
 //!   - `Config::is_rule_enabled(rule_id, file_path)` — combine global
 //!     `disabled = true` with per-glob `disable = [...]` overrides
@@ -62,6 +61,9 @@ pub struct Config {
     lang_config: LangConfigMap,
     /// Directory of the loaded `comply.toml`, `None` on defaults.
     dir: Option<PathBuf>,
+    /// Canonical `dir`, then the current directory, when they differ.
+    /// Override globs start from `dir`.
+    glob_anchor: Option<(PathBuf, PathBuf)>,
 }
 
 impl Config {
@@ -82,13 +84,26 @@ impl Config {
         let Some(path) = find_comply_toml(start_dir) else {
             return Ok(Self::default());
         };
-        let user_text = std::fs::read_to_string(&path)
+        let user_text = crate::index_view::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         let user: ComplyToml = toml::from_str(&user_text)
             .with_context(|| format!("failed to parse {}", path.display()))?;
+        let is_inside = |dir: &String| {
+            let mut parts = Path::new(dir).components().peekable();
+            parts.peek().is_some()
+                && parts.all(|part| matches!(part, std::path::Component::Normal(_)))
+        };
+        if let Some(dir) = user.generated.iter().find(|dir| !is_inside(dir)) {
+            anyhow::bail!(
+                "{}: `generated` entry {dir:?} must name a directory below this file, \
+                 without `..`",
+                path.display()
+            );
+        }
         let merged = merge(defaults::build_default_config(), user);
         let mut config = Self::from_raw(merged)?;
         config.dir = path.parent().map(Path::to_path_buf);
+        config.glob_anchor = config.dir.as_deref().and_then(glob_anchor);
         Ok(config)
     }
 
@@ -119,10 +134,24 @@ impl Config {
         &self.raw.entrypoints
     }
 
-    /// The `[clippy]` table, rendered as-is into the generated clippy.toml.
+    /// The directories a tool writes, as absolute paths.
     #[must_use]
-    pub fn clippy_passthrough(&self) -> &toml::Table {
-        &self.raw.clippy
+    pub fn generated_dirs(&self) -> Vec<PathBuf> {
+        let Some(dir) = self.dir.as_deref() else {
+            return Vec::new();
+        };
+        self.raw
+            .generated
+            .iter()
+            .map(|path| dir.join(path))
+            .collect()
+    }
+
+    /// The `[clippy]` table, copied as-is into the generated clippy.toml.
+    /// `None` when comply.toml has none.
+    #[must_use]
+    pub fn clippy_passthrough(&self) -> Option<&toml::Table> {
+        self.raw.clippy.as_ref()
     }
 
     /// True if `rule_id` is enabled for `file_path`. Combines:
@@ -146,19 +175,24 @@ impl Config {
         //   - `./src/foo.ts`  from the engine walker  → strip leading `./`
         //   - `/abs/path/src/foo.ts` from cross-file rules (unused-file)
         //     that store canonicalized absolute paths in the import index
-        //     → relativize against CWD (comply is always invoked from the
-        //     project root, which is where comply.toml and the override
-        //     globs are anchored).
-        let abs_relative: Option<PathBuf> = if file_path.is_absolute() {
+        //     → relativize against CWD.
+        // A comply.toml outside the current directory anchors them itself.
+        let plain = file_path.strip_prefix("./").unwrap_or(file_path);
+        let anchored: Option<PathBuf> = self.glob_anchor.as_ref().and_then(|(dir, cwd)| {
+            let absolute = cwd.join(plain);
+            absolute.strip_prefix(dir).ok().map(Path::to_path_buf)
+        });
+        let abs_relative: Option<PathBuf> = if anchored.is_none() && file_path.is_absolute() {
             std::env::current_dir()
                 .ok()
                 .and_then(|cwd| file_path.strip_prefix(&cwd).ok().map(|r| r.to_path_buf()))
         } else {
             None
         };
-        let relative: &Path = abs_relative
+        let relative: &Path = anchored
             .as_deref()
-            .unwrap_or_else(|| file_path.strip_prefix("./").unwrap_or(file_path));
+            .or(abs_relative.as_deref())
+            .unwrap_or(plain);
         for idx in self.glob_matcher.matches(relative) {
             if self.disable_lists[idx].iter().any(|d| d == rule_id) {
                 return false;
@@ -380,6 +414,7 @@ impl Config {
             disable_lists,
             lang_config,
             dir: None,
+            glob_anchor: None,
         })
     }
 }
@@ -443,20 +478,25 @@ fn build_lang_config(raw: &mut ComplyToml) -> Result<LangConfigMap> {
     Ok(lang_config)
 }
 
-/// Walk up from `start` looking for `comply.toml`. Returns the absolute
-/// path to the file if one is found, or `None` if we hit the filesystem
-/// root without finding one.
-fn find_comply_toml(start: &Path) -> Option<PathBuf> {
-    let mut cur = start.to_path_buf();
-    loop {
-        let candidate = cur.join(CONFIG_FILE_NAME);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        if !cur.pop() {
-            return None;
-        }
-    }
+/// `dir` and the current directory, canonical, when they differ.
+/// An unresolvable directory leaves globs at the current one.
+fn glob_anchor(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let dir = dir.canonicalize().ok()?;
+    let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
+    (dir != cwd).then_some((dir, cwd))
+}
+
+/// Walk up from `start` looking for `comply.toml`.
+/// The walk stops at the repository root.
+pub(crate) fn find_comply_toml(start: &Path) -> Option<PathBuf> {
+    crate::files::ancestors_in_repo(start)
+        .map(|dir| dir.join(CONFIG_FILE_NAME))
+        .find(|candidate| crate::index_view::is_file(candidate))
 }
 
 /// Layer `user` on top of `base`. Per-rule overrides merge field-by-field:
@@ -470,6 +510,7 @@ fn merge(mut base: ComplyToml, user: ComplyToml) -> ComplyToml {
     if !user.entrypoints.is_empty() {
         base.entrypoints = user.entrypoints;
     }
+    base.generated = user.generated;
     for (rule_id, user_rule) in user.rules {
         let entry = base.rules.entry(rule_id).or_default();
         if let Some(d) = user_rule.disabled {
@@ -485,7 +526,9 @@ fn merge(mut base: ComplyToml, user: ComplyToml) -> ComplyToml {
     for (glob, override_cfg) in user.overrides {
         base.overrides.insert(glob, override_cfg);
     }
-    base.clippy.extend(user.clippy);
+    if let Some(user_clippy) = user.clippy {
+        base.clippy.get_or_insert_default().extend(user_clippy);
+    }
     base
 }
 
@@ -552,6 +595,22 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    // A comply.toml above the repository root is not the repo's.
+    #[test]
+    fn a_config_above_the_repository_is_ignored() {
+        let outer = TempDir::new().unwrap();
+        let muted = "[rules.no-var]\ndisabled = true\n";
+        fs::write(outer.path().join(CONFIG_FILE_NAME), muted).unwrap();
+        let repo = outer.path().join("repo");
+        crate::files::git_init(&repo);
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let cfg = Config::load_from(&repo.join("src")).unwrap();
+        assert_eq!(cfg.dir(), None);
+        fs::write(repo.join(CONFIG_FILE_NAME), "").unwrap();
+        let cfg = Config::load_from(&repo.join("src")).unwrap();
+        assert_eq!(cfg.dir(), Some(repo.as_path()));
+    }
 
     #[test]
     #[should_panic(expected = "[rules.\"no-clones\"] min_distinct_trigrams")]

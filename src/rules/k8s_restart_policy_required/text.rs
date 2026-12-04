@@ -7,7 +7,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
@@ -16,7 +16,7 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
         return;
     }
     let Some(spec) = y::descend_mapping(node, source, &["spec"]) else { return; };
-    if y::find_pair(spec, source, "restartPolicy").is_none() {
+    if y::find_pair(spec, source, "restartPolicy").is_none() && !y::is_patch(node, ctx) {
         let kind_pair = y::find_pair(node, source, "kind").unwrap_or(node);
         diagnostics.push(Diagnostic::at_node(
             ctx.path,

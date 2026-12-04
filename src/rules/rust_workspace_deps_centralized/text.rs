@@ -3,6 +3,7 @@
 //! `[dependencies]`, `[dev-dependencies]` or `[build-dependencies]`
 //! must reference `workspace = true`. A plain `foo = "1.2.3"` or
 //! table entry without `workspace = true` is flagged.
+//! A member also has a workspace root above it.
 //!
 //! The check scans line-by-line — it doesn't round-trip TOML — because
 //! we only need to recognise section headers and simple `key = ...`
@@ -11,6 +12,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
+use crate::rules::rust_helpers::{has_workspace_above, is_workspace_manifest};
 
 #[derive(Debug)]
 pub struct Check;
@@ -24,11 +26,11 @@ impl TextCheck for Check {
 
         // A root workspace manifest defines `[workspace]`. We don't
         // enforce the rule on the root itself — only on member crates.
-        let is_workspace_root = ctx
-            .source
-            .lines()
-            .any(|l| l.trim_start().starts_with("[workspace]"));
-        if is_workspace_root {
+        if is_workspace_manifest(ctx.source) {
+            return diagnostics;
+        }
+        // A standalone crate has no workspace to inherit from.
+        if !has_workspace_above(ctx.path) {
             return diagnostics;
         }
 
@@ -85,33 +87,38 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-
-    fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("Cargo.toml"), source))
-    }
+    use crate::rules::test_helpers::run_manifest_check;
 
     #[test]
     fn flags_pinned_version_in_member_crate() {
         let src = "[package]\nname = \"foo\"\n\n[dependencies]\nserde = \"1.0\"\n";
-        assert_eq!(run(src).len(), 1);
+        assert_eq!(run_manifest_check(&Check, src, true).len(), 1);
     }
 
     #[test]
     fn allows_workspace_inherited_dep() {
         let src = "[package]\nname = \"foo\"\n\n[dependencies]\nserde = { workspace = true }\n";
-        assert!(run(src).is_empty());
+        assert!(run_manifest_check(&Check, src, true).is_empty());
     }
 
     #[test]
     fn skips_workspace_root() {
         let src = "[workspace]\nmembers = [\"a\"]\n\n[workspace.dependencies]\nserde = \"1.0\"\n";
-        assert!(run(src).is_empty());
+        assert!(run_manifest_check(&Check, src, true).is_empty());
     }
 
     #[test]
     fn flags_dev_dependency_pinning() {
         let src = "[package]\nname = \"foo\"\n\n[dev-dependencies]\ntempfile = \"3\"\n";
-        assert_eq!(run(src).len(), 1);
+        assert_eq!(run_manifest_check(&Check, src, true).len(), 1);
+    }
+
+    // A standalone crate has no workspace to inherit from.
+    // There, `workspace = true` would not even build.
+    #[test]
+    fn skips_a_crate_outside_any_workspace() {
+        let src = "[package]\nname = \"foo\"\n\n[dependencies]\nserde = \"1.0\"\n";
+        assert!(run_manifest_check(&Check, src, false).is_empty());
+        assert_eq!(run_manifest_check(&Check, src, true).len(), 1);
     }
 }

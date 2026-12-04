@@ -3,7 +3,9 @@
 //! rustc never compiles such a file: its code and tests are dead while grep
 //! still finds them. The usual cause is a file created without its `mod foo;`.
 
-mod text;
+pub(crate) mod text;
+
+pub(crate) use text::{declaring_dir, module_name};
 
 use crate::diagnostic::Severity;
 use crate::files::Language;

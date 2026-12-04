@@ -18,13 +18,10 @@ fn is_valid_iana_name(name: &str) -> bool {
         }
     }
     // Must contain at least one letter (IANA: not all digits).
-    if !bytes.iter().any(|b| b.is_ascii_lowercase()) {
-        return false;
-    }
-    true
+    bytes.iter().any(|b| b.is_ascii_lowercase())
 }
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) { return; }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
 

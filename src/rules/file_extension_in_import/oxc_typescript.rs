@@ -95,7 +95,7 @@ fn has_bundler_config(path: &std::path::Path) -> bool {
     while let Some(d) = dir {
         if BUNDLER_CONFIG_FILES
             .iter()
-            .any(|name| d.join(name).is_file())
+            .any(|name| crate::index_view::is_file(&d.join(name)))
         {
             return true;
         }

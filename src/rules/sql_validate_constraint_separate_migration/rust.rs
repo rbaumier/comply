@@ -3,6 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::oxc_helpers::byte_offset_to_line_col;
 use crate::rules::backend::{AstCheck, CheckCtx};
+use crate::rules::rust_helpers::is_test_only;
 use crate::rules::sql_helpers::{RUST_STRING_KINDS, is_migration_path};
 
 #[derive(Debug)]
@@ -26,6 +27,9 @@ impl AstCheck for Check {
         let Ok(text) = node.utf8_text(ctx.source.as_bytes()) else {
             return;
         };
+        if is_test_only(node, ctx) {
+            return;
+        }
         let offsets = super::validated_in_same_text(text)
             .into_iter()
             .filter_map(|offset| node.start_byte().checked_add(offset));

@@ -154,7 +154,7 @@ fn manifest_settles_missing_docs(ctx: &crate::rules::backend::CheckCtx) -> bool 
 /// Parse the `Cargo.toml` sitting in `dir`, or `None` when it cannot be read or
 /// is not valid TOML.
 fn read_manifest(dir: &Path) -> Option<toml::Value> {
-    std::fs::read_to_string(dir.join("Cargo.toml"))
+    crate::index_view::read_to_string(&dir.join("Cargo.toml"))
         .ok()?
         .parse::<toml::Value>()
         .ok()
