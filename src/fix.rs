@@ -196,7 +196,10 @@ fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
     for (workspace, files_in_ws) in workspaces {
         match workspace {
             Some(root) => {
-                let packages = crate::runner_helpers::cargo_package_args(&root, &files_in_ws);
+                let Some(packages) = crate::runner_helpers::cargo_package_args(&root, &files_in_ws)
+                else {
+                    continue;
+                };
                 if let Err(e) = invoke_clippy_fix(&root, &packages, config) {
                     eprintln!("comply: clippy --fix failed for {}: {e:#}", root.display());
                 } else {

@@ -69,20 +69,37 @@ pub fn find_cargo_workspace_root(path: &Path) -> Option<PathBuf> {
 
 /// Cargo's package selection for a clippy run over `files` in `workspace`:
 /// one `-p <name>` per package owning a file, so a scoped run builds only
-/// those crates. Falls back to `--workspace` when a file has no package.
+/// those crates. Files without a package are reported on stderr and left
+/// out. `None` when no file has one: an empty selection on a virtual
+/// manifest would lint every member, so the caller skips the run.
 #[must_use]
-pub fn cargo_package_args(workspace: &Path, files: &[&SourceFile]) -> Vec<String> {
-    let names: Option<std::collections::BTreeSet<String>> = files
-        .iter()
-        .map(|f| owning_package(workspace, &f.path))
-        .collect();
-    match names {
-        Some(names) if !names.is_empty() => names
+pub fn cargo_package_args(workspace: &Path, files: &[&SourceFile]) -> Option<Vec<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut orphans = Vec::new();
+    for f in files {
+        match owning_package(workspace, &f.path) {
+            Some(name) => {
+                names.insert(name);
+            }
+            None => orphans.push(f.path.display().to_string()),
+        }
+    }
+    if !orphans.is_empty() {
+        eprintln!(
+            "comply: clippy skipped {} file(s) — no owning package: {}",
+            orphans.len(),
+            orphans.join(", ")
+        );
+    }
+    if names.is_empty() {
+        return None;
+    }
+    Some(
+        names
             .into_iter()
             .flat_map(|name| ["-p".to_owned(), name])
             .collect(),
-        _ => vec!["--workspace".to_owned()],
-    }
+    )
 }
 
 /// Name of the nearest `[package]` manifest above `file`, searched up to
@@ -180,7 +197,7 @@ mod tests {
         tmp
     }
 
-    fn package_args_for(tmp: &tempfile::TempDir, paths: &[&str]) -> Vec<String> {
+    fn package_args_for(tmp: &tempfile::TempDir, paths: &[&str]) -> Option<Vec<String>> {
         let files: Vec<SourceFile> = paths
             .iter()
             .map(|p| SourceFile {
@@ -204,11 +221,11 @@ mod tests {
             ("b/src/lib.rs", ""),
         ]);
         assert_eq!(
-            package_args_for(&tmp, &["a/src/lib.rs", "a/tests/it.rs"]),
+            package_args_for(&tmp, &["a/src/lib.rs", "a/tests/it.rs"]).unwrap(),
             ["-p", "a"]
         );
         assert_eq!(
-            package_args_for(&tmp, &["b/src/lib.rs", "a/src/lib.rs"]),
+            package_args_for(&tmp, &["b/src/lib.rs", "a/src/lib.rs"]).unwrap(),
             ["-p", "a", "-p", "b"]
         );
     }
@@ -223,11 +240,14 @@ mod tests {
             ("src/main.rs", ""),
             ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
         ]);
-        assert_eq!(package_args_for(&tmp, &["src/main.rs"]), ["-p", "root"]);
+        assert_eq!(
+            package_args_for(&tmp, &["src/main.rs"]).unwrap(),
+            ["-p", "root"]
+        );
     }
 
     #[test]
-    fn package_args_fall_back_to_workspace_for_a_file_outside_any_package() {
+    fn package_args_leave_out_a_file_outside_any_package() {
         let tmp = fixture(&[
             ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
             ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
@@ -235,8 +255,18 @@ mod tests {
             ("scripts/loose.rs", ""),
         ]);
         assert_eq!(
-            package_args_for(&tmp, &["a/src/lib.rs", "scripts/loose.rs"]),
-            ["--workspace"]
+            package_args_for(&tmp, &["a/src/lib.rs", "scripts/loose.rs"]).unwrap(),
+            ["-p", "a"]
         );
+    }
+
+    #[test]
+    fn package_args_are_none_when_no_file_has_a_package() {
+        let tmp = fixture(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("scripts/loose.rs", ""),
+        ]);
+        assert_eq!(package_args_for(&tmp, &["scripts/loose.rs"]), None);
     }
 }

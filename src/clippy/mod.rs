@@ -100,7 +100,10 @@ pub fn lint_files(
                     .map(|f| canonicalize_or_self(&f.path))
                     .collect();
                 let packages = if is_partial {
-                    crate::runner_helpers::cargo_package_args(&root, &files_in_ws)
+                    match crate::runner_helpers::cargo_package_args(&root, &files_in_ws) {
+                        Some(packages) => packages,
+                        None => continue,
+                    }
                 } else {
                     vec!["--workspace".to_owned()]
                 };
