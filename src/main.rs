@@ -507,6 +507,7 @@ struct Timings {
     discovery: Duration,
     config: Duration,
     fix: Duration,
+    project_index: Duration,
     oxlint: Duration,
     engine_ts: Duration,
     type_aware: Duration,
@@ -531,6 +532,7 @@ fn print_timings(t: &Timings) {
     if t.fix > Duration::ZERO {
         eprintln!("  fix           {}", fmt_ms(t.fix));
     }
+    eprintln!("  project index {}", fmt_ms(t.project_index));
     eprintln!("  -- typescript --");
     eprintln!("{}", oxlint_timing_line(t));
     eprintln!("  engine (ts)   {}", fmt_ms(t.engine_ts));
@@ -934,8 +936,10 @@ fn collect_all_diagnostics(
     // it so it escapes for the post-filtering passes below.
     let engine_work =
         || -> Result<(std::sync::Arc<crate::project::ProjectCtx>, Vec<Diagnostic>)> {
+            let t_index = Instant::now();
             let project =
                 std::sync::Arc::new(crate::project::ProjectCtx::load(&index_refs, config));
+            timings.project_index = t_index.elapsed();
 
             if is_partial {
                 project.set_linted_paths(linted.clone());
