@@ -1,4 +1,6 @@
 //! Shared helpers for E2E tests.
+// Each test binary uses a subset of these helpers.
+#![allow(dead_code)]
 
 use std::fs;
 use std::path::PathBuf;
@@ -20,4 +22,38 @@ pub fn comply() -> assert_cmd::Command {
     let mut command = assert_cmd::Command::cargo_bin("comply").expect("comply binary");
     command.env("HOME", env!("CARGO_TARGET_TMPDIR"));
     command
+}
+
+/// A dir holding a fake `oxlint` 1.98.0 that lints nothing.
+/// Each lint call appends its arguments to `argv.log` there.
+/// Type-aware calls append `$OXLINT_TSGOLINT_PATH` to `handoff.txt`.
+#[cfg(unix)]
+pub fn fake_oxlint_dir() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let script = dir.path().join("oxlint");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = --version ] && {{ echo 'Version: 1.98.0'; exit 0; }}\n\
+             echo \"$*\" >> '{}'\n\
+             case \" $* \" in *' --type-aware '*) echo \"$OXLINT_TSGOLINT_PATH\" >> '{}';; esac\n\
+             echo '{{\"diagnostics\":[]}}'\n",
+            dir.path().join("argv.log").display(),
+            dir.path().join("handoff.txt").display()
+        ),
+    )
+    .expect("failed to write fake oxlint");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod fake oxlint");
+    dir
+}
+
+/// `PATH` with the fake oxlint first, then the host's.
+pub fn path_with(fake_oxlint: &TempDir) -> String {
+    format!(
+        "{}:{}",
+        fake_oxlint.path().display(),
+        std::env::var("PATH").expect("PATH is set")
+    )
 }

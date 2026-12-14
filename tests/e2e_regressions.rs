@@ -550,7 +550,7 @@ fn fix_still_runs_oxlint_fixers_issue_8610() {
     let root = dir.path();
     fs::write(
         root.join("a.ts"),
-        "export function f() { debugger; return 1; }\n",
+        "export function f() { var x = 1; return x; }\n",
     )
     .unwrap();
 
@@ -560,7 +560,7 @@ fn fix_still_runs_oxlint_fixers_issue_8610() {
         .assert()
         .stderr(predicate::str::contains("comply: ran 1 fixer(s)"));
     let ts = fs::read_to_string(root.join("a.ts")).unwrap();
-    assert!(!ts.contains("debugger"), "{ts}");
+    assert!(!ts.contains("var "), "{ts}");
 }
 
 #[test]
@@ -903,35 +903,17 @@ fn alias_repo_755() -> TempDir {
 #[cfg(unix)]
 #[test]
 fn partial_scan_passes_only_changed_ts_files_to_type_aware_backend_issue_8700() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = alias_repo_755();
-    let bin = TempDir::new().unwrap();
-    let log = bin.path().join("argv.log");
-    let shim = bin.path().join("oxlint");
-    fs::write(
-        &shim,
-        format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\necho '{{\"diagnostics\":[]}}'\n",
-            log.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        bin.path().display(),
-        std::env::var("PATH").unwrap()
-    );
+    let oxlint = common::fake_oxlint_dir();
 
     common::comply()
         .current_dir(repo.path())
-        .env("PATH", path)
+        .env("PATH", common::path_with(&oxlint))
         .arg("--last-commit")
         .assert()
         .stderr(predicate::str::contains("crashed unexpectedly").not());
 
-    let argv = fs::read_to_string(&log).unwrap();
+    let argv = fs::read_to_string(oxlint.path().join("argv.log")).unwrap();
     let type_aware: Vec<&str> = argv
         .lines()
         .filter(|l| l.contains("--type-aware"))

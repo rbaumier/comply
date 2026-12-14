@@ -2,8 +2,8 @@
 //! into unified Diagnostic structs.
 //!
 //! How it works:
-//! 1. `is_available()` checks the binary is on PATH. Result is cached in a
-//!    `OnceLock` so we don't fork oxlint on every invocation.
+//! 1. `check()` finds oxlint and enforces its minimum version.
+//!    `resolve_backend()` does the same for the type-aware backend.
 //! 2. `lint_files()` collects every `Backend::Oxlint` binding from the rule
 //!    registry, passes them to `oxlint_config::generate` to produce the
 //!    runtime config, then invokes `oxlint --format json -c <config>` with
@@ -21,11 +21,11 @@ pub use options::for_rule as options_for;
 
 use anyhow::{Context, Result, bail};
 use rustc_hash::FxHashMap;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::time::Duration;
 use wait_timeout::ChildExt;
 
@@ -42,35 +42,180 @@ const FILES_PER_BATCH: usize = 500;
 const ARGS_BYTES_MAX: usize = 256 * 1024;
 const OXLINT_BATCH_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Check if oxlint binary is on PATH. Result is cached for the process lifetime.
-pub fn is_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("oxlint")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
+/// Older oxlint releases silently skip rules comply delegates.
+const OXLINT_FLOOR: &str = "1.92";
+/// First tsrs release that ships `tsrs-lint`.
+const TSRS_LINT_FLOOR: &str = "0.21.0-ts7.1.0-beta";
+/// Older tsgolint panics with `unknown rule` on comply's rule set.
+const TSGOLINT_FLOOR: &str = "0.13.0";
+const BACKEND_INSTALL_CMD: &str = "npm install -g tsrs";
+
+const OXLINT_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The type-aware linter oxlint runs, as resolved by [`resolve_backend`].
+#[derive(Debug)]
+pub struct TypeAwareBackend {
+    pub name: &'static str,
+    pub path: PathBuf,
+    pub version: String,
+}
+
+/// Find oxlint on `path_env` and enforce its minimum version.
+pub fn check(path_env: Option<&OsStr>) -> Result<(), ToolchainError> {
+    let Some(oxlint) = find_on_path("oxlint", path_env) else {
+        return Err(ToolchainError::Missing {
+            what: "oxlint is required to lint TypeScript/JavaScript but was not found".to_owned(),
+            install_cmd: "npm install -g oxlint tsrs".to_owned(),
+        });
+    };
+    let oxlint_version = Command::new(&oxlint)
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()
+        .and_then(|child| drain_and_wait(child, OXLINT_VERSION_TIMEOUT).ok().flatten())
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .ok_or_else(|| ToolchainError::Unusable {
+            what: format!("`{} --version` failed", oxlint.display()),
+        })?;
+    // oxlint prints `Version: 1.98.0`.
+    let oxlint_version = oxlint_version
+        .strip_prefix("Version:")
+        .unwrap_or(&oxlint_version)
+        .trim();
+    require_at_least(
+        "oxlint",
+        oxlint_version,
+        &oxlint,
+        OXLINT_FLOOR,
+        "npm install -g oxlint",
+    )
+}
+
+/// Find the type-aware backend and enforce its minimum version.
+///
+/// `tsrs-lint` beats `tsgolint`; an outdated pick stops the run.
+/// Each looks in `node_modules/.bin` up from `start`, then `path_env`.
+pub fn resolve_backend(
+    start: &Path,
+    path_env: Option<&OsStr>,
+) -> Result<TypeAwareBackend, ToolchainError> {
+    let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let candidates = [
+        ("tsrs-lint", "tsrs", TSRS_LINT_FLOOR),
+        ("tsgolint", "oxlint-tsgolint", TSGOLINT_FLOOR),
+    ];
+    let Some((name, package, floor, path)) =
+        candidates.into_iter().find_map(|(name, package, floor)| {
+            let local = start
+                .ancestors()
+                .map(|dir| dir.join("node_modules/.bin").join(name))
+                .find(|bin| bin.is_file());
+            local
+                .or_else(|| find_on_path(name, path_env))
+                .map(|path| (name, package, floor, path))
+        })
+    else {
+        return Err(ToolchainError::Missing {
+            what: "type-aware rules need tsrs-lint or tsgolint, but neither was found".to_owned(),
+            install_cmd: BACKEND_INSTALL_CMD.to_owned(),
+        });
+    };
+    let version = package_version(&path, package).ok_or_else(|| ToolchainError::Unusable {
+        what: format!(
+            "cannot read the {package} version installed behind {}",
+            path.display()
+        ),
+    })?;
+    require_at_least(name, &version, &path, floor, BACKEND_INSTALL_CMD)?;
+    Ok(TypeAwareBackend {
+        name,
+        path,
+        version,
+    })
+}
+
+fn find_on_path(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path_env?)
+        .map(|dir| dir.join(name))
+        .find(|bin| bin.is_file())
+}
+
+/// The version in the `package.json` of `package` owning `bin`.
+///
+/// npm links `bin` into the package. A pnpm shim stays in `.bin`.
+/// Each ancestor therefore also probes its `node_modules/<package>`.
+fn package_version(bin: &Path, package: &str) -> Option<String> {
+    let bin = std::fs::canonicalize(bin).ok()?;
+    bin.parent()?.ancestors().find_map(|dir| {
+        let read = |manifest: PathBuf| -> Option<serde_json::Value> {
+            serde_json::from_str(&std::fs::read_to_string(manifest).ok()?).ok()
+        };
+        let own = read(dir.join("package.json"))
+            .filter(|manifest| manifest["name"] == package)
+            .or_else(|| read(dir.join("node_modules").join(package).join("package.json")))?;
+        own["version"].as_str().map(str::to_owned)
+    })
+}
+
+/// `VersionReq` and `Comparator` refuse every prerelease.
+/// The floor is therefore a plain `Version`, compared by precedence.
+fn require_at_least(
+    tool: &'static str,
+    found: &str,
+    path: &Path,
+    required: &'static str,
+    install_cmd: &'static str,
+) -> Result<(), ToolchainError> {
+    let found_version = semver::Version::parse(found).map_err(|_| ToolchainError::Unusable {
+        what: format!(
+            "{tool} at {} reports version `{found}`, which is not a semantic version",
+            path.display()
+        ),
+    })?;
+    let floor = semver::Comparator::parse(&format!(">={required}")).map_err(|_| {
+        ToolchainError::Unusable {
+            what: format!("comply's {tool} floor `{required}` is not a version"),
+        }
+    })?;
+    let floor = semver::Version {
+        major: floor.major,
+        minor: floor.minor.unwrap_or(0),
+        patch: floor.patch.unwrap_or(0),
+        pre: floor.pre,
+        build: semver::BuildMetadata::EMPTY,
+    };
+    if found_version >= floor {
+        return Ok(());
+    }
+    Err(ToolchainError::Outdated {
+        tool,
+        found: found.to_owned(),
+        path: path.to_path_buf(),
+        required,
+        install_cmd,
     })
 }
 
 /// Invoke oxlint on the given TS/JS files and return unified diagnostics.
 ///
-/// `type_aware` gates the tsgolint rule set (and the `--type-aware` oxlint flag
-/// that has oxlint-tsgolint build the TypeScript program). The caller sets it
-/// only when a rule needing that program is still enabled; otherwise the pass
-/// stays syntactic and fast.
+/// `backend` gates the tsgolint rule set and the `--type-aware` flag.
+/// oxlint receives it through `OXLINT_TSGOLINT_PATH`.
+/// Without one, the pass stays syntactic and fast.
 #[must_use = "diagnostics from oxlint must be reported"]
 pub fn lint_files(
     files: &[&SourceFile],
     config: &crate::config::Config,
     project: &ProjectCtx,
-    type_aware: bool,
+    backend: Option<&TypeAwareBackend>,
 ) -> Result<Vec<Diagnostic>> {
     if files.is_empty() {
         return Ok(vec![]);
     }
     let oxlint_bindings = crate::rules::collect_oxlint_bindings();
-    let tsgolint_bindings = if type_aware {
+    let tsgolint_bindings = if backend.is_some() {
         crate::rules::collect_tsgolint_bindings()
     } else {
         Vec::new()
@@ -88,7 +233,7 @@ pub fn lint_files(
             files,
             config,
             &standard_oxlint,
-            false,
+            None,
         )?);
     }
 
@@ -98,7 +243,7 @@ pub fn lint_files(
             &type_aware_ts,
             config,
             &tsgolint_bindings,
-            true,
+            backend,
         )?);
     }
 
@@ -108,7 +253,7 @@ pub fn lint_files(
             &esm,
             config,
             &module_aware_oxlint,
-            false,
+            None,
         )?);
     }
 
@@ -261,7 +406,7 @@ fn lint_files_with_bindings(
     files: &[&SourceFile],
     config: &crate::config::Config,
     bindings: &[(&'static str, &'static RuleMeta, Severity)],
-    type_aware: bool,
+    backend: Option<&TypeAwareBackend>,
 ) -> Result<Vec<Diagnostic>> {
     let rule_entries: Vec<crate::oxlint_config::RuleEntry> = bindings
         .iter()
@@ -271,14 +416,14 @@ fn lint_files_with_bindings(
     let remap = remap::build_table(bindings);
 
     // Each type-aware call rebuilds the TS program. Split at ARG_MAX only.
-    let batches: Vec<&[&SourceFile]> = if type_aware {
+    let batches: Vec<&[&SourceFile]> = if backend.is_some() {
         arg_batches(files)
     } else {
         files.chunks(FILES_PER_BATCH).collect()
     };
     let mut all = Vec::with_capacity(files.len());
     for batch in batches {
-        let output = invoke_oxlint(batch, Some(oxlint_config.path()), type_aware)?;
+        let output = invoke_oxlint(batch, Some(oxlint_config.path()), backend)?;
         all.extend(parse_json_bytes(&output.stdout, &output.stderr, &remap)?);
     }
     Ok(all)
@@ -312,13 +457,15 @@ fn arg_batches<'a>(files: &'a [&'a SourceFile]) -> Vec<&'a [&'a SourceFile]> {
 fn invoke_oxlint(
     files: &[&SourceFile],
     config_path: Option<&Path>,
-    type_aware: bool,
+    backend: Option<&TypeAwareBackend>,
 ) -> Result<std::process::Output> {
     let mut cmd = Command::new("oxlint");
     cmd.args(["--format", "json"]);
     cmd.arg(format!("--threads={}", rayon::current_num_threads()));
-    if type_aware {
-        cmd.arg("--type-aware");
+    if let Some(backend) = backend {
+        // Overrides oxlint's own lookup, which picks a stale global.
+        cmd.arg("--type-aware")
+            .env("OXLINT_TSGOLINT_PATH", &backend.path);
     }
     if let Some(cfg) = config_path {
         cmd.arg("-c").arg(cfg);
@@ -334,7 +481,7 @@ fn invoke_oxlint(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("failed to invoke oxlint — install it with: npm install -g oxlint")?;
+        .context("failed to invoke oxlint — install it with: npm install -g oxlint tsrs")?;
     let output =
         drain_and_wait(child, OXLINT_BATCH_TIMEOUT)?.ok_or_else(|| timeout_error(files.len()))?;
 
@@ -432,8 +579,8 @@ fn parse_json_bytes(
             Err(_) => {
                 if let Some(panic) = tsgolint_panic_summary(stdout, stderr) {
                     eprintln!(
-                        "comply: the type-aware checker (tsgolint) crashed on a file in this \
-                         batch; skipping its type-aware diagnostics. tsgolint panic: {panic}"
+                        "comply: the type-aware checker crashed on a file in this \
+                         batch; skipping its type-aware diagnostics. panic: {panic}"
                     );
                     return Ok(Vec::new());
                 }
@@ -981,5 +1128,162 @@ mod tests {
             matches!(&err, ToolchainError::Unusable { what } if what.contains("on 3 file(s)")),
             "{err}"
         );
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// npm layout: `root/node_modules/<package>/bin/<bin>`, linked from `.bin`.
+    #[cfg(unix)]
+    fn install_package(root: &Path, package: &str, version: &str, bin: &str) -> PathBuf {
+        let package_dir = root.join("node_modules").join(package);
+        write_executable(&package_dir.join("bin").join(bin), "exit 0");
+        std::fs::write(
+            package_dir.join("package.json"),
+            format!(r#"{{"name":"{package}","version":"{version}"}}"#),
+        )
+        .unwrap();
+        let link = root.join("node_modules/.bin").join(bin);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(package_dir.join("bin").join(bin), &link).unwrap();
+        link
+    }
+
+    /// A `PATH`: a fake `oxlint` at `oxlint_version`, then `extra`.
+    #[cfg(unix)]
+    fn path_env(root: &Path, oxlint_version: &str, extra: &[PathBuf]) -> std::ffi::OsString {
+        let oxlint_dir = root.join("oxlint-bin");
+        write_executable(
+            &oxlint_dir.join("oxlint"),
+            &format!("echo 'Version: {oxlint_version}'"),
+        );
+        std::env::join_paths(std::iter::once(oxlint_dir).chain(extra.iter().cloned())).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_tsrs_lint_wins_over_global_tsgolint() {
+        let (_tmp, tmp) = canonical_tmp();
+        let project = tmp.join("proj");
+        let local = install_package(&project, "tsrs", "7.1.0-rc.4", "tsrs-lint");
+        let global = tmp.join("global");
+        install_package(&global, "oxlint-tsgolint", "0.21.1", "tsgolint");
+        let path = path_env(&tmp, "1.98.0", &[global.join("node_modules/.bin")]);
+
+        let backend =
+            resolve_backend(&project, Some(&path)).expect("type-aware run resolves a backend");
+
+        assert_eq!(backend.name, "tsrs-lint");
+        assert_eq!(backend.path, local);
+        assert_eq!(backend.version, "7.1.0-rc.4");
+    }
+
+    /// A canonical temp root, so symlinked tempdirs compare equal.
+    #[cfg(unix)]
+    fn canonical_tmp() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        (dir, root)
+    }
+
+    #[cfg(unix)]
+    fn missing_install_cmd(err: ToolchainError) -> String {
+        match err {
+            ToolchainError::Missing { install_cmd, .. } => install_cmd,
+            other => panic!("expected Missing, got {other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tsgolint_is_the_fallback_backend() {
+        let (_tmp, tmp) = canonical_tmp();
+        let global = tmp.join("global");
+        let bin = install_package(&global, "oxlint-tsgolint", "7.0.2009", "tsgolint");
+        let path = path_env(&tmp, "1.98.0", &[global.join("node_modules/.bin")]);
+
+        let backend = resolve_backend(&tmp.join("proj"), Some(&path))
+            .expect("type-aware run resolves a backend");
+
+        assert_eq!(backend.name, "tsgolint");
+        assert_eq!(backend.path, bin);
+        assert_eq!(backend.version, "7.0.2009");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outdated_tsrs_lint_stops_even_beside_a_valid_tsgolint() {
+        let (_tmp, tmp) = canonical_tmp();
+        let project = tmp.join("proj");
+        install_package(&project, "tsrs", "0.20.0", "tsrs-lint");
+        let global = tmp.join("global");
+        install_package(&global, "oxlint-tsgolint", "0.21.1", "tsgolint");
+        let path = path_env(&tmp, "1.98.0", &[global.join("node_modules/.bin")]);
+
+        let err = resolve_backend(&project, Some(&path)).expect_err("outdated tsrs-lint stops");
+
+        assert!(matches!(err, ToolchainError::Outdated { .. }), "{err}");
+        assert!(err.to_string().starts_with("tsrs-lint 0.20.0 at"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outdated_tsgolint_as_only_backend_stops() {
+        let (_tmp, tmp) = canonical_tmp();
+        let global = tmp.join("global");
+        let bin = install_package(&global, "oxlint-tsgolint", "0.12.0", "tsgolint");
+        let path = path_env(&tmp, "1.98.0", &[global.join("node_modules/.bin")]);
+
+        let err = resolve_backend(&tmp.join("proj"), Some(&path))
+            .expect_err("outdated tsgolint stops");
+
+        assert!(matches!(err, ToolchainError::Outdated { .. }), "{err}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "tsgolint 0.12.0 at {} is too old (need >= 0.13.0). Install: npm install -g tsrs",
+                bin.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outdated_oxlint_stops_with_its_path() {
+        let (_tmp, tmp) = canonical_tmp();
+        let path = path_env(&tmp, "1.80.0", &[]);
+
+        let err = check(Some(&path)).expect_err("outdated oxlint stops");
+
+        assert!(matches!(err, ToolchainError::Outdated { .. }), "{err}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "oxlint 1.80.0 at {} is too old (need >= 1.92). Install: npm install -g oxlint",
+                tmp.join("oxlint-bin/oxlint").display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_tools_hint_names_tsrs_not_tsgolint() {
+        let (_tmp, tmp) = canonical_tmp();
+        let project = tmp.join("proj");
+
+        let no_oxlint = check(Some(OsStr::new(""))).expect_err("oxlint missing");
+        let no_backend = resolve_backend(&project, Some(&path_env(&tmp, "1.98.0", &[])))
+            .expect_err("backend missing");
+
+        for err in [no_oxlint, no_backend] {
+            let install_cmd = missing_install_cmd(err);
+            assert!(install_cmd.contains("tsrs"), "{install_cmd}");
+            assert!(!install_cmd.contains("tsgolint"), "{install_cmd}");
+        }
     }
 }

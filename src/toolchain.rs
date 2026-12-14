@@ -19,6 +19,19 @@ pub enum ToolchainError {
     /// An interpreter with no one-line install, a checker API that won't start.
     #[error("{what}.")]
     Unusable { what: String },
+
+    /// Installed, but older than comply's minimum version.
+    #[error(
+        "{tool} {found} at {} is too old (need >= {required}). Install: {install_cmd}",
+        path.display()
+    )]
+    Outdated {
+        tool: &'static str,
+        found: String,
+        path: std::path::PathBuf,
+        required: &'static str,
+        install_cmd: &'static str,
+    },
 }
 
 #[cfg(test)]
@@ -43,5 +56,21 @@ mod tests {
             what: "`node` was not found".to_owned(),
         };
         assert_eq!(err.to_string(), "`node` was not found.");
+    }
+
+    #[test]
+    fn outdated_renders_tool_version_path_floor_and_install() {
+        let err = ToolchainError::Outdated {
+            tool: "oxlint",
+            found: "1.80.0".to_owned(),
+            path: "/usr/local/bin/oxlint".into(),
+            required: "1.92",
+            install_cmd: "npm install -g oxlint",
+        };
+        assert_eq!(
+            err.to_string(),
+            "oxlint 1.80.0 at /usr/local/bin/oxlint is too old (need >= 1.92). \
+             Install: npm install -g oxlint"
+        );
     }
 }

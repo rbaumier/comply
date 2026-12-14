@@ -59,6 +59,24 @@ for (const pkg of [
     break;
   } catch {
     apiMod = undefined; // typescript 5 or 6 has no such subpath: try the next one.
+    if (pkg === "@typescript/native-preview") await failIfPreviewOutdated();
+  }
+}
+
+// An installed preview without `unstable/sync` predates its first build.
+async function failIfPreviewOutdated() {
+  const pkg = "@typescript/native-preview";
+  for (const nodeModules of require.resolve.paths(pkg) ?? []) {
+    const dir = path.join(nodeModules, pkg);
+    try {
+      const { version } = JSON.parse(await fs.promises.readFile(path.join(dir, "package.json")));
+      fail(
+        `package-outdated: ${pkg} ${version} at ${dir} is too old ` +
+          "(need >= 7.0.0-dev.20260515.1). Install: npm install --save-dev typescript@^7",
+      );
+    } catch {
+      // No readable preview here: try the next ancestor.
+    }
   }
 }
 if (!apiMod) fail("package-not-found");
