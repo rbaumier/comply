@@ -1076,8 +1076,9 @@ mod tests {
         (0..count)
             .map(|index| {
                 let name = format!("/{index:07}");
+                let padding = "a".repeat(path_len - name.len());
                 SourceFile {
-                    path: PathBuf::from(format!("{name:a<path_len$}")),
+                    path: PathBuf::from(name + &padding),
                     language: crate::files::Language::TypeScript,
                 }
             })
