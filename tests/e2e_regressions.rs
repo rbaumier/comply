@@ -976,3 +976,38 @@ fn timings_prints_project_index_on_full_and_partial_runs_issue_8704() {
             .stderr(predicate::str::contains("project index"));
     }
 }
+
+#[test]
+fn sidecar_failure_fails_the_run_despite_other_findings_issue_8703() {
+    // Other phases' findings never downgrade the sidecar error to exit 1.
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("package.json"), "{\"name\":\"t\"}\n").unwrap();
+    fs::write(
+        dir.path().join("tsconfig.json"),
+        "{\"compilerOptions\":{\"strict\":true},\"include\":[\"src\"]}\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/index.ts"),
+        "export const pick = (a: boolean, b: boolean) => (a ? (b ? 1 : 2) : 3);\n",
+    )
+    .unwrap();
+
+    common::comply()
+        .arg(dir.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "comply: type-aware analysis needs",
+        ))
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+
+    // Without a tsconfig the sidecar returns nothing: the findings surface.
+    fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
+    common::comply()
+        .arg(dir.path())
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("no-nested-ternary"));
+}

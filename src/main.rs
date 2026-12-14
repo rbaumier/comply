@@ -1237,8 +1237,17 @@ fn lint_typescript(
             t.elapsed(),
         )
     };
+    // Only rules needing resolved types drive the typescript-go sidecar.
+    let sidecar_phase = || -> PhaseOut {
+        if !type_aware {
+            return (Ok(vec![]), Duration::ZERO);
+        }
+        let t = Instant::now();
+        (typeaware::lint_files(ts_files, config), t.elapsed())
+    };
 
-    let (oxlint_out, engine_out) = rayon::join(oxlint_phase, engine_phase);
+    let (oxlint_out, (engine_out, sidecar_out)) =
+        rayon::join(oxlint_phase, || rayon::join(engine_phase, sidecar_phase));
 
     let mut diagnostics = Vec::new();
 
@@ -1251,15 +1260,9 @@ fn lint_typescript(
     timings.engine_ts = engine_dur;
     diagnostics.extend(engine_res?);
 
-    // Type-aware sidecar phase: only when a rule still needs it. Drives a
-    // TypeScript checker (typescript-go) through a Node sidecar to run the
-    // custom rules that need resolved types.
-    if type_aware {
-        let t = Instant::now();
-        let res = typeaware::lint_files(ts_files, config);
-        timings.type_aware = t.elapsed();
-        diagnostics.extend(res?);
-    }
+    let (sidecar_res, sidecar_dur) = sidecar_out;
+    timings.type_aware = sidecar_dur;
+    diagnostics.extend(sidecar_res?);
 
     Ok(diagnostics)
 }
