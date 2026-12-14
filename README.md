@@ -149,12 +149,13 @@ Run `comply explain <rule-id>` for the full rationale behind any of these, or br
 - The delegated linters comply depends on. **oxlint** is required to lint TypeScript/JS; **clippy** and **cargo-shear** are required to lint Rust. comply errors out if it needs one that isn't on your `PATH`. Install them all at once:
   ```bash
   # TypeScript/JS
-  npm install -g oxlint oxlint-tsgolint
+  npm install -g oxlint tsrs
 
   # Rust
   rustup component add clippy
   cargo install cargo-shear
   ```
+- For type-aware rules comply prefers **tsrs** (`tsrs-lint`) and falls back to tsgolint. A project-local `node_modules/.bin` install beats a global one.
 
 ### Build
 

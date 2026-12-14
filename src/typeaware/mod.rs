@@ -238,8 +238,8 @@ fn wait_for_sidecar(child: &mut Child, timeout: Duration) -> Result<()> {
 }
 
 /// Build the hard error for a sidecar-reported environment-config failure. The
-/// sidecar only reports `error` for `package-not-found`, `api-init-failed: …`,
-/// and `snapshot-failed: …` — all toolchain gaps that must fail loud so a clean
+/// sidecar only reports `error` for `package-not-found`, `package-outdated: …`,
+/// `api-init-failed: …`, and `snapshot-failed: …` — all toolchain gaps that must fail loud so a clean
 /// exit is never confused with type-aware not having run. A missing package has
 /// one install command; an API that refuses to start does not.
 fn sidecar_error(err: &str) -> ToolchainError {

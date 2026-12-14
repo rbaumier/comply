@@ -304,3 +304,73 @@ fn jobs_caps_cargo_clippy_issue_8702() {
         .unwrap_or_else(|| panic!("no cargo clippy call:\n{argv}"));
     assert!(clippy.ends_with("CARGO_BUILD_JOBS=2"), "{clippy}");
 }
+
+/// A TS project linking a local `tsrs-lint` 7.1.0-rc.4.
+#[cfg(unix)]
+fn ts_project_with_local_tsrs() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/tsrs/bin")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    std::fs::write(root.join("package.json"), r#"{"name":"fixture"}"#).unwrap();
+    std::fs::write(root.join("tsconfig.json"), r#"{"include":["src"]}"#).unwrap();
+    std::fs::write(root.join("src/index.ts"), "export const answer = 42;\n").unwrap();
+    std::fs::write(
+        root.join("node_modules/tsrs/package.json"),
+        r#"{"name":"tsrs","version":"7.1.0-rc.4"}"#,
+    )
+    .unwrap();
+    let bin = root.join("node_modules/tsrs/bin/tsrs-lint");
+    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&bin, root.join("node_modules/.bin/tsrs-lint")).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn type_aware_batch_receives_the_resolved_backend_issue_8699() {
+    let oxlint = common::fake_oxlint_dir();
+    let project = ts_project_with_local_tsrs();
+
+    // Exit code unchecked: the sidecar may fail afterwards.
+    common::comply()
+        .env("PATH", common::path_with(&oxlint))
+        .arg(project.path())
+        .output()
+        .unwrap();
+
+    let handoff = std::fs::read_to_string(oxlint.path().join("handoff.txt")).unwrap();
+    assert!(!handoff.is_empty(), "no type-aware oxlint call");
+    for line in handoff.lines() {
+        assert!(line.ends_with("node_modules/.bin/tsrs-lint"), "{line}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn outdated_typescript_go_package_exits_2_issue_8699() {
+    let oxlint = common::fake_oxlint_dir();
+    let project = ts_project_with_local_tsrs();
+    let preview = project.path().join("node_modules/@typescript/native-preview");
+    std::fs::create_dir_all(&preview).unwrap();
+    std::fs::write(
+        preview.join("package.json"),
+        r#"{"name":"@typescript/native-preview","version":"7.0.0-dev.20260501.1"}"#,
+    )
+    .unwrap();
+
+    common::comply()
+        .env("PATH", common::path_with(&oxlint))
+        .arg(project.path())
+        .assert()
+        .code(2)
+        .stderr(
+            predicate::str::contains("needs Node.js on PATH").or(predicate::str::contains(
+                "@typescript/native-preview 7.0.0-dev.20260501.1 at",
+            )
+            .and(predicate::str::contains("need >= 7.0.0-dev.20260515.1"))),
+        );
+}

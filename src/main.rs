@@ -132,6 +132,25 @@ mod tests {
         assert!(format!("{err:#}").contains("worker pool"), "{err:#}");
     }
 
+    #[test]
+    fn timings_oxlint_line_names_the_type_aware_backend() {
+        let mut timings = Timings {
+            type_aware_backend: Some(oxlint::TypeAwareBackend {
+                name: "tsrs-lint",
+                path: "/proj/node_modules/.bin/tsrs-lint".into(),
+                version: "7.1.0-rc.4".to_owned(),
+            }),
+            ..Timings::default()
+        };
+        assert!(
+            oxlint_timing_line(&timings).ends_with("(type-aware: tsrs-lint 7.1.0-rc.4)"),
+            "{}",
+            oxlint_timing_line(&timings)
+        );
+        timings.type_aware_backend = None;
+        assert!(!oxlint_timing_line(&timings).contains('('));
+    }
+
     fn write_ts(dir: &tempfile::TempDir, name: &str, content: &str) -> SourceFile {
         let path = dir.path().join(name);
         std::fs::write(&path, content).unwrap();
@@ -491,6 +510,7 @@ struct Timings {
     oxlint: Duration,
     engine_ts: Duration,
     type_aware: Duration,
+    type_aware_backend: Option<oxlint::TypeAwareBackend>,
     clippy: Duration,
     cargo_shear: Duration,
     engine_rs: Duration,
@@ -512,7 +532,7 @@ fn print_timings(t: &Timings) {
         eprintln!("  fix           {}", fmt_ms(t.fix));
     }
     eprintln!("  -- typescript --");
-    eprintln!("  oxlint        {}", fmt_ms(t.oxlint));
+    eprintln!("{}", oxlint_timing_line(t));
     eprintln!("  engine (ts)   {}", fmt_ms(t.engine_ts));
     if t.type_aware > Duration::ZERO {
         eprintln!("  type-aware    {}", fmt_ms(t.type_aware));
@@ -528,6 +548,14 @@ fn print_timings(t: &Timings) {
     eprintln!("  post-filter   {}", fmt_ms(t.post));
     eprintln!("  -----");
     eprintln!("  TOTAL         {}", fmt_ms(t.total));
+}
+
+fn oxlint_timing_line(t: &Timings) -> String {
+    let line = format!("  oxlint        {}", fmt_ms(t.oxlint));
+    match &t.type_aware_backend {
+        Some(backend) => format!("{line} (type-aware: {} {})", backend.name, backend.version),
+        None => line,
+    }
 }
 
 /// Cargo-backed subprocess detectors, absent from `all_rule_defs()`.
@@ -1178,11 +1206,15 @@ fn lint_typescript(
     // oxlint is not optional: it backs comply's TS/JS lints, so a missing
     // oxlint would silently under-report. Refuse to run rather than report a
     // false "clean".
-    require_linter(
-        oxlint::is_available(),
-        "oxlint is required to lint TypeScript/JavaScript but was not found",
-        "npm install -g oxlint oxlint-tsgolint",
-    )?;
+    let start = project
+        .project_root
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let path_env = std::env::var_os("PATH");
+    oxlint::check(path_env.as_deref())?;
+    let backend = type_aware
+        .then(|| oxlint::resolve_backend(&start, path_env.as_deref()))
+        .transpose()?;
 
     type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
 
@@ -1190,7 +1222,7 @@ fn lint_typescript(
     let oxlint_phase = || -> PhaseOut {
         let t = Instant::now();
         (
-            oxlint::lint_files(ts_files, config, project, type_aware),
+            oxlint::lint_files(ts_files, config, project, backend.as_ref()),
             t.elapsed(),
         )
     };
@@ -1208,6 +1240,7 @@ fn lint_typescript(
 
     let (oxlint_res, oxlint_dur) = oxlint_out;
     timings.oxlint = oxlint_dur;
+    timings.type_aware_backend = backend;
     diagnostics.extend(oxlint_res?);
 
     let (engine_res, engine_dur) = engine_out;

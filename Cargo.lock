@@ -352,6 +352,7 @@ dependencies = [
  "rayon",
  "regex",
  "rustc-hash",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
