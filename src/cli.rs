@@ -65,6 +65,10 @@ pub struct Cli {
     #[arg(long)]
     pub timings: bool,
 
+    /// Cap every parallel stage at N workers.
+    #[arg(long, value_name = "N")]
+    pub jobs: Option<std::num::NonZeroUsize>,
+
     /// Launch an interactive TUI to explore diagnostics.
     #[arg(long, conflicts_with_all = ["should_emit_json", "fix"])]
     pub tui: bool,
@@ -217,6 +221,7 @@ mod tests {
             should_emit_json: false,
             fix: false,
             timings: false,
+            jobs: None,
             tui: false,
             path: None,
         }

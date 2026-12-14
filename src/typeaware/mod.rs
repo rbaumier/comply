@@ -18,13 +18,13 @@
 //! *toolchain* failure — `node` absent, none of `typescript` >= 7,
 //! `@typescript/native` or `@typescript/native-preview` resolvable, the checker API failing to
 //! initialize, or the program snapshot failing — is a hard `ToolchainError`:
-//! non-zero exit, and the remedy comply knows. A missing tsconfig (nothing to type-check) and a sidecar timeout (a
-//! hang, not a toolchain gap) stay graceful: a one-line stderr notice and no
-//! diagnostics.
+//! non-zero exit, and the remedy comply knows. A sidecar timeout fails the run
+//! the same way. Only a missing tsconfig stays graceful.
+//! It prints a one-line stderr notice and no diagnostics.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -127,10 +127,7 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
     })
     .to_string();
 
-    let response = match run_sidecar(&project_dir, &request)? {
-        Some(r) => r,
-        None => return Ok(vec![]),
-    };
+    let response = run_sidecar(&project_dir, &request)?;
 
     if let Some(err) = response.error.as_deref() {
         return Err(sidecar_error(err).into());
@@ -168,9 +165,8 @@ fn find_tsconfig(files: &[&SourceFile]) -> Option<PathBuf> {
 }
 
 /// Write the sidecar to a temp file, run it with the request on stdin, and
-/// parse its JSON response. Returns `None` (with a stderr notice) on spawn
-/// failure or timeout.
-fn run_sidecar(project_dir: &Path, request: &str) -> Result<Option<SidecarResponse>> {
+/// parse its JSON response.
+fn run_sidecar(project_dir: &Path, request: &str) -> Result<SidecarResponse> {
     let sidecar_path =
         std::env::temp_dir().join(format!("comply-typeaware-{}.mjs", std::process::id()));
     std::fs::write(&sidecar_path, SIDECAR_SRC)
@@ -207,18 +203,7 @@ fn run_sidecar(project_dir: &Path, request: &str) -> Result<Option<SidecarRespon
         .write_all(request.as_bytes())
         .context("failed to send request to the type-aware sidecar")?;
 
-    let Some(_status) = child
-        .wait_timeout(SIDECAR_TIMEOUT)
-        .context("failed to wait for the type-aware sidecar")?
-    else {
-        let _ = child.kill();
-        let _ = child.wait();
-        eprintln!(
-            "comply: type-aware sidecar timed out after {}s — skipping type-aware rules.",
-            SIDECAR_TIMEOUT.as_secs()
-        );
-        return Ok(None);
-    };
+    wait_for_sidecar(&mut child, SIDECAR_TIMEOUT)?;
 
     let stdout = out_reader
         .join()
@@ -229,7 +214,27 @@ fn run_sidecar(project_dir: &Path, request: &str) -> Result<Option<SidecarRespon
         let stderr = err_reader.join().unwrap_or_default();
         format!("failed to parse type-aware sidecar output. sidecar stderr: {stderr}")
     })?;
-    Ok(Some(response))
+    Ok(response)
+}
+
+/// Wait up to `timeout` for the sidecar. A timeout kills it.
+fn wait_for_sidecar(child: &mut Child, timeout: Duration) -> Result<()> {
+    if child
+        .wait_timeout(timeout)
+        .context("failed to wait for the type-aware sidecar")?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(ToolchainError::Unusable {
+        what: format!(
+            "the type-aware sidecar timed out after {}s; re-run with a higher --jobs or on fewer files",
+            timeout.as_secs()
+        ),
+    }
+    .into())
 }
 
 /// Build the hard error for a sidecar-reported environment-config failure. The
@@ -397,6 +402,22 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("api-init-failed: boom"), "{msg}");
         assert!(msg.contains("toolchain"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_timeout_fails_the_scan_issue_8702() {
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let err = wait_for_sidecar(&mut child, Duration::from_millis(100)).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<ToolchainError>(),
+                Some(ToolchainError::Unusable { .. })
+            ),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("timed out") && msg.contains("--jobs"), "{msg}");
     }
 
     /// The custom type-aware rules are registered with `Backend::TypeAware` so

@@ -152,3 +152,155 @@ fn list_shows_no_require_imports_once_issue_8701() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn jobs_rejects_zero_and_non_integers_naming_the_flag_issue_8702() {
+    let (_dir, path) = write_ts_file("clean.ts", "export const GREETING = \"hello\";\n");
+    for value in ["0", "two", "-1"] {
+        common::comply()
+            .arg("--jobs")
+            .arg(value)
+            .arg(&path)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("--jobs"));
+    }
+}
+
+/// PATH dir holding an executable `name` running the sh `script`.
+/// Returns the dir, its `argv.log` and the new `PATH`.
+#[cfg(unix)]
+fn path_shim(name: &str, script: &str) -> (TempDir, std::path::PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = TempDir::new().unwrap();
+    let shim = bin.path().join(name);
+    std::fs::write(&shim, format!("#!/bin/sh\n{script}")).unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let log = bin.path().join("argv.log");
+    (bin, log, path)
+}
+
+/// An `oxlint` logging each lint call's argv and cap variables.
+#[cfg(unix)]
+fn oxlint_shim() -> (TempDir, std::path::PathBuf, String) {
+    path_shim(
+        "oxlint",
+        "if [ \"$1\" = --version ]; then echo 'Version: 1.98.0'; exit 0; fi\n\
+         echo \"$* GOMAXPROCS=$GOMAXPROCS RAYON_NUM_THREADS=$RAYON_NUM_THREADS \
+         CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS\" >> \"$(dirname \"$0\")/argv.log\"\n\
+         echo '{\"diagnostics\":[]}'\n",
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn jobs_caps_oxlint_and_its_children_issue_8702() {
+    let (_dir, file) = write_ts_file("app.ts", "export const GREETING = \"hello\";\n");
+    let (_bin, log, path) = oxlint_shim();
+
+    common::comply()
+        .env("PATH", path)
+        .args(["--jobs", "2"])
+        .arg(&file)
+        .assert()
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+
+    let argv = std::fs::read_to_string(&log).expect("no oxlint lint call");
+    for line in argv.lines() {
+        assert!(line.contains("--threads=2 "), "{line}");
+        assert!(
+            line.ends_with("GOMAXPROCS=2 RAYON_NUM_THREADS=2 CARGO_BUILD_JOBS=2"),
+            "{line}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn without_jobs_oxlint_keeps_its_default_and_no_cap_is_set_issue_8702() {
+    let (_dir, file) = write_ts_file("app.ts", "export const GREETING = \"hello\";\n");
+    let (_bin, log, path) = oxlint_shim();
+
+    common::comply()
+        .env("PATH", path)
+        .env_remove("GOMAXPROCS")
+        .env_remove("RAYON_NUM_THREADS")
+        .env_remove("CARGO_BUILD_JOBS")
+        .arg(&file)
+        .assert()
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+
+    let cores = std::thread::available_parallelism().unwrap();
+    let argv = std::fs::read_to_string(&log).expect("no oxlint lint call");
+    for line in argv.lines() {
+        assert!(line.contains(&format!("--threads={cores} ")), "{line}");
+        assert!(
+            line.ends_with("GOMAXPROCS= RAYON_NUM_THREADS= CARGO_BUILD_JOBS="),
+            "{line}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn jobs_caps_oxlint_fix_issue_8702() {
+    let (_dir, file) = write_ts_file("app.ts", "export const GREETING = \"hello\";\n");
+    let (_bin, log, path) = oxlint_shim();
+
+    common::comply()
+        .env("PATH", path)
+        .args(["--fix", "--jobs", "2"])
+        .arg(&file)
+        .assert()
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+
+    let argv = std::fs::read_to_string(&log).expect("no oxlint call");
+    let fix_calls: Vec<&str> = argv.lines().filter(|l| l.starts_with("--fix ")).collect();
+    assert!(!fix_calls.is_empty(), "no oxlint --fix call:\n{argv}");
+    for line in fix_calls {
+        assert!(line.contains("--threads=2 "), "{line}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn jobs_caps_cargo_clippy_issue_8702() {
+    let krate = TempDir::new().unwrap();
+    std::fs::write(
+        krate.path().join("Cargo.toml"),
+        "[package]\nname = \"capped\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir(krate.path().join("src")).unwrap();
+    std::fs::write(
+        krate.path().join("src/lib.rs"),
+        "pub fn one() -> u8 {\n    1\n}\n",
+    )
+    .unwrap();
+
+    let (_bin, log, path) = path_shim(
+        "cargo",
+        "case \" $* \" in *' --version '*) echo 'cargo 1.90.0'; exit 0;; esac\n\
+         echo \"$* CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS\" >> \"$(dirname \"$0\")/argv.log\"\n",
+    );
+
+    common::comply()
+        .env("PATH", path)
+        .args(["--jobs", "2"])
+        .arg(krate.path())
+        .assert()
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+
+    let argv = std::fs::read_to_string(&log).expect("no cargo call");
+    let clippy = argv
+        .lines()
+        .find(|l| l.starts_with("clippy "))
+        .unwrap_or_else(|| panic!("no cargo clippy call:\n{argv}"));
+    assert!(clippy.ends_with("CARGO_BUILD_JOBS=2"), "{clippy}");
+}
