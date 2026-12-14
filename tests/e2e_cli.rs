@@ -137,3 +137,18 @@ fn explain_and_list_know_the_cross_file_rules_issue_8611() {
         assert!(stdout.contains(id), "`comply list` omits {id}");
     }
 }
+
+#[test]
+fn list_shows_no_require_imports_once_issue_8701() {
+    let listed = common::comply().arg("list").assert().success();
+    let stdout = String::from_utf8_lossy(&listed.get_output().stdout);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains("no-require-imports"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("typescript/no-require-imports"),
+        "{lines:?}"
+    );
+}

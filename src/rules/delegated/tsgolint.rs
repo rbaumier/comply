@@ -431,12 +431,6 @@ pub fn register_all() -> Vec<RuleDef> {
             "Remove the empty export.",
         ),
         entry(
-            "no-require-imports",
-            "no-require-imports",
-            "`require()` is CommonJS — use ES `import`.",
-            "Replace with `import x from 'module'`.",
-        ),
-        entry(
             "no-var-requires",
             "no-var-requires",
             "`const x = require()` is CommonJS — use ES `import`.",

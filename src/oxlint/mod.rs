@@ -33,10 +33,13 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
 use crate::project::ProjectCtx;
 use crate::rules::meta::RuleMeta;
+use crate::toolchain::ToolchainError;
 use schema::{OxlintDiag, OxlintOutput};
 
-/// Max files per oxlint invocation. Conservative chunk size to avoid ARG_MAX.
+/// Max files per syntactic oxlint invocation. Conservative chunk size to avoid ARG_MAX.
 const FILES_PER_BATCH: usize = 500;
+/// Path bytes per type-aware call. A quarter of macOS `ARG_MAX`, leaving room for env.
+const ARGS_BYTES_MAX: usize = 256 * 1024;
 const OXLINT_BATCH_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Check if oxlint binary is on PATH. Result is cached for the process lifetime.
@@ -78,9 +81,6 @@ pub fn lint_files(
     let (module_aware_oxlint, standard_oxlint): (Vec<_>, Vec<_>) = oxlint_bindings
         .into_iter()
         .partition(|(key, _, _)| is_require_import_rule(key));
-    let (module_aware_tsgolint, standard_tsgolint): (Vec<_>, Vec<_>) = tsgolint_bindings
-        .into_iter()
-        .partition(|(key, _, _)| is_require_import_rule(key));
 
     let mut all = Vec::new();
     if !standard_oxlint.is_empty() {
@@ -93,11 +93,11 @@ pub fn lint_files(
     }
 
     let type_aware_ts = type_aware_files(files);
-    if !type_aware_ts.is_empty() && !standard_tsgolint.is_empty() {
+    if !type_aware_ts.is_empty() && !tsgolint_bindings.is_empty() {
         all.extend(lint_files_with_bindings(
             &type_aware_ts,
             config,
-            &standard_tsgolint,
+            &tsgolint_bindings,
             true,
         )?);
     }
@@ -109,16 +109,6 @@ pub fn lint_files(
             config,
             &module_aware_oxlint,
             false,
-        )?);
-    }
-
-    let type_aware_esm = type_aware_files(&esm);
-    if !type_aware_esm.is_empty() && !module_aware_tsgolint.is_empty() {
-        all.extend(lint_files_with_bindings(
-            &type_aware_esm,
-            config,
-            &module_aware_tsgolint,
-            true,
         )?);
     }
 
@@ -210,7 +200,7 @@ fn keep_jest_no_export(diag: &Diagnostic, project: &ProjectCtx) -> bool {
 }
 
 fn is_require_import_rule(key: &str) -> bool {
-    matches!(key, "typescript/no-require-imports" | "no-require-imports")
+    key == "typescript/no-require-imports"
 }
 
 /// The delegated eslint-plugin-jest rule ids (see `rules::delegated::jest`).
@@ -280,12 +270,38 @@ fn lint_files_with_bindings(
     let oxlint_config = crate::oxlint_config::generate(&rule_entries)?;
     let remap = remap::build_table(bindings);
 
+    // Each type-aware call rebuilds the TS program. Split at ARG_MAX only.
+    let batches: Vec<&[&SourceFile]> = if type_aware {
+        arg_batches(files)
+    } else {
+        files.chunks(FILES_PER_BATCH).collect()
+    };
     let mut all = Vec::with_capacity(files.len());
-    for batch in files.chunks(FILES_PER_BATCH) {
+    for batch in batches {
         let output = invoke_oxlint(batch, Some(oxlint_config.path()), type_aware)?;
         all.extend(parse_json_bytes(&output.stdout, &output.stderr, &remap)?);
     }
     Ok(all)
+}
+
+/// Fewest contiguous batches whose path bytes fit `ARGS_BYTES_MAX`.
+fn arg_batches<'a>(files: &'a [&'a SourceFile]) -> Vec<&'a [&'a SourceFile]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0_usize;
+    for (index, file) in files.iter().enumerate() {
+        let cost = file.path.as_os_str().len().saturating_add(1);
+        if index > start && bytes.saturating_add(cost) > ARGS_BYTES_MAX {
+            batches.push(&files[start..index]);
+            start = index;
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(cost);
+    }
+    if start < files.len() {
+        batches.push(&files[start..]);
+    }
+    batches
 }
 
 /// Spawn oxlint as a subprocess and validate exit status.
@@ -318,18 +334,8 @@ fn invoke_oxlint(
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to invoke oxlint — install it with: npm install -g oxlint")?;
-    let Some(output) = drain_and_wait(child, OXLINT_BATCH_TIMEOUT)? else {
-        eprintln!(
-            "comply: oxlint timed out after {}s on {} file(s); continuing with partial results",
-            OXLINT_BATCH_TIMEOUT.as_secs(),
-            files.len()
-        );
-        return Ok(std::process::Output {
-            status: timeout_exit_status(),
-            stdout: b"{\"diagnostics\":[]}".to_vec(),
-            stderr: Vec::new(),
-        });
-    };
+    let output =
+        drain_and_wait(child, OXLINT_BATCH_TIMEOUT)?.ok_or_else(|| timeout_error(files.len()))?;
 
     // oxlint exits 1 when violations are found — that is normal, not an error.
     if !output.status.success() && output.status.code() != Some(1) {
@@ -386,16 +392,13 @@ fn drain_and_wait(
     }))
 }
 
-#[cfg(unix)]
-fn timeout_exit_status() -> std::process::ExitStatus {
-    use std::os::unix::process::ExitStatusExt;
-    std::process::ExitStatus::from_raw(0)
-}
-
-#[cfg(windows)]
-fn timeout_exit_status() -> std::process::ExitStatus {
-    use std::os::windows::process::ExitStatusExt;
-    std::process::ExitStatus::from_raw(0)
+fn timeout_error(file_count: usize) -> ToolchainError {
+    ToolchainError::Unusable {
+        what: format!(
+            "oxlint timed out after {}s on {file_count} file(s); comply refuses a partial scan",
+            OXLINT_BATCH_TIMEOUT.as_secs()
+        ),
+    }
 }
 
 /// Parse oxlint JSON output bytes into unified Diagnostic structs.
@@ -918,6 +921,64 @@ mod tests {
                 "A.spec.ts",
             ),
             "a non-test consumer must not exempt the export"
+        );
+    }
+
+    fn source_files_with_path_len(count: usize, path_len: usize) -> Vec<SourceFile> {
+        (0..count)
+            .map(|index| {
+                let name = format!("/{index:07}");
+                SourceFile {
+                    path: PathBuf::from(format!("{name:a<path_len$}")),
+                    language: crate::files::Language::TypeScript,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn arg_batches_keep_a_large_scan_in_one_call_issue_8701() {
+        let owned = source_files_with_path_len(1819, 100);
+        let files: Vec<&SourceFile> = owned.iter().collect();
+
+        let batches = arg_batches(&files);
+
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 1819);
+    }
+
+    #[test]
+    fn arg_batches_split_only_past_the_arg_budget_issue_8701() {
+        // Each path costs `len + 1` = ARGS_BYTES_MAX / 3 + 1: two fit, three do not.
+        let owned = source_files_with_path_len(7, ARGS_BYTES_MAX / 3);
+        let files: Vec<&SourceFile> = owned.iter().collect();
+
+        let batches = arg_batches(&files);
+
+        let sizes: Vec<usize> = batches.iter().map(|batch| batch.len()).collect();
+        assert_eq!(sizes, [2, 2, 2, 1]);
+        let rejoined: Vec<&SourceFile> = batches.concat();
+        assert!(rejoined.iter().zip(&files).all(|(a, b)| a.path == b.path));
+        assert_eq!(rejoined.len(), files.len());
+    }
+
+    #[test]
+    fn oxlint_timeout_fails_the_scan_issue_8701() {
+        let child = Command::new("sleep")
+            .arg("5")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+
+        let err = drain_and_wait(child, Duration::from_millis(100))
+            .expect("wait must not error")
+            .ok_or_else(|| timeout_error(3))
+            .expect_err("a timed-out call must fail, not return partial results");
+
+        assert!(
+            matches!(&err, ToolchainError::Unusable { what } if what.contains("on 3 file(s)")),
+            "{err}"
         );
     }
 }
