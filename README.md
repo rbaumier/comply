@@ -148,8 +148,8 @@ Run `comply explain <rule-id>` for the full rationale behind any of these, or br
 - A recent **Rust toolchain** (edition 2024) — install via [rustup](https://rustup.rs/).
 - The delegated linters comply depends on. **oxlint** is required to lint TypeScript/JS; **clippy** and **cargo-shear** are required to lint Rust. comply errors out if it needs one that isn't on your `PATH`. Install them all at once:
   ```bash
-  # TypeScript/JS
-  npm install -g oxlint oxlint-tsgolint
+  # TypeScript/JS (the versions comply is tested with)
+  npm install -g oxlint@1.90.0 oxlint-tsgolint@7.0.2005
 
   # Rust
   rustup component add clippy

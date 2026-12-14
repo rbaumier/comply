@@ -548,9 +548,10 @@ fn fix_leaves_raw_literal_invisible_reported_issue_8610() {
 fn fix_still_runs_oxlint_fixers_issue_8610() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
+    // `no-useless-rename` carries a safe fix, which `oxlint --fix` applies.
     fs::write(
         root.join("a.ts"),
-        "export function f() { debugger; return 1; }\n",
+        "export function f(o: { a: number }) { const { a: a } = o; return a; }\n",
     )
     .unwrap();
 
@@ -560,7 +561,29 @@ fn fix_still_runs_oxlint_fixers_issue_8610() {
         .assert()
         .stderr(predicate::str::contains("comply: ran 1 fixer(s)"));
     let ts = fs::read_to_string(root.join("a.ts")).unwrap();
-    assert!(!ts.contains("debugger"), "{ts}");
+    assert!(ts.contains("const { a } = o"), "{ts}");
+}
+
+// `no-debugger` has only a suggestion in oxlint 1.90.
+#[test]
+fn fix_never_applies_an_oxlint_suggestion() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let ts = "export function f() { debugger; return 1; }\n";
+    fs::write(root.join("a.ts"), ts).unwrap();
+
+    common::comply()
+        .arg("--fix")
+        .arg(root)
+        .assert()
+        .stderr(predicate::str::contains("comply: ran 1 fixer(s)"));
+    assert_eq!(
+        fs::read_to_string(root.join("a.ts")).unwrap(),
+        ts,
+        "`comply --fix` applied an oxlint suggestion. A suggestion can change \
+         what the code does: check that this fix is safe before accepting \
+         the new oxlint version."
+    );
 }
 
 #[test]
