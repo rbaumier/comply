@@ -850,15 +850,6 @@ fn collect_all_diagnostics(
         full_project_files = Vec::new();
         discovered.iter().collect()
     };
-    let type_program_ts: Vec<&SourceFile> = if is_partial && type_aware {
-        full_project_files
-            .iter()
-            .filter(|f| f.language.is_typescript_family())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
     let linted: Vec<std::path::PathBuf> = if is_partial {
         discovered
             .iter()
@@ -907,7 +898,6 @@ fn collect_all_diagnostics(
                     &project,
                     timings,
                     type_aware,
-                    &type_program_ts,
                 )?);
             }
             if !by_lang.rs.is_empty() {
@@ -1161,7 +1151,6 @@ fn lint_typescript(
     project: &std::sync::Arc<crate::project::ProjectCtx>,
     timings: &mut Timings,
     type_aware: bool,
-    type_program_ts: &[&SourceFile],
 ) -> Result<Vec<Diagnostic>> {
     // oxlint is not optional: it backs comply's TS/JS lints, so a missing
     // oxlint would silently under-report. Refuse to run rather than report a
@@ -1174,17 +1163,11 @@ fn lint_typescript(
 
     type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
 
-    let type_program_opt: Option<&[&SourceFile]> = if type_program_ts.is_empty() {
-        None
-    } else {
-        Some(type_program_ts)
-    };
-
     let project2 = std::sync::Arc::clone(project);
     let oxlint_phase = || -> PhaseOut {
         let t = Instant::now();
         (
-            oxlint::lint_files(ts_files, config, project, type_aware, type_program_opt),
+            oxlint::lint_files(ts_files, config, project, type_aware),
             t.elapsed(),
         )
     };
