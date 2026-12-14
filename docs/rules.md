@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2096 rules across 153 categories.
+2095 rules across 153 categories.
 
 ## Categories
 
@@ -150,7 +150,7 @@
 - [typescript > code-quality](#typescript-code-quality) (1 rules)
 - [typescript > jsdoc](#typescript-jsdoc) (2 rules)
 - [typescript > security](#typescript-security) (1 rules)
-- [typescript > type-aware](#typescript-type-aware) (80 rules)
+- [typescript > type-aware](#typescript-type-aware) (79 rules)
 - [ui](#ui) (28 rules)
 - [vue](#vue) (67 rules)
 - [vue > security](#vue-security) (4 rules)
@@ -2782,7 +2782,6 @@
 | `no-non-null-asserted-nullish-coalescing` | `x! ?? y` is contradictory — `!` asserts non-null. | Remove the `!` or the `??`. |
 | `no-redundant-nullish-coalescing-null` | `?? null` / `?? undefined` is redundant when the left operand's type already includes that nullish value. | Drop the `?? null` (or `?? undefined`) — it cannot change the value or the type. |
 | `no-redundant-type-constituents` | `string \| "foo"` is redundant — the literal is subsumed. | Remove the redundant type constituent. |
-| `no-require-imports` | `require()` is CommonJS — use ES `import`. | Replace with `import x from 'module'`. |
 | `no-this-alias` | `const self = this` is legacy — use arrow functions. | Replace callback with arrow function to preserve `this`. |
 | `no-unnecessary-boolean-literal-compare` | `x === true` is verbose — use `x` directly. | Remove the comparison: `if (x)` instead of `if (x === true)`. |
 | `no-unnecessary-condition` | Condition is always truthy or always falsy based on types. | Remove the condition or fix the type. |
