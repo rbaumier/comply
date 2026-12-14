@@ -949,3 +949,30 @@ fn alias_import_from_unchanged_file_has_no_unsafe_fp_issue_755() {
         );
     }
 }
+
+#[test]
+fn timings_prints_project_index_on_full_and_partial_runs_issue_8704() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(root.join("a.ts"), "export const one = 1;\n").unwrap();
+    fs::write(root.join("b.ts"), "export const two = 2;\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    fs::write(
+        root.join("a.ts"),
+        "export const one = 1;\nexport const three = 3;\n",
+    )
+    .unwrap();
+    git(root, &["commit", "-qam", "edit a"]);
+
+    for run_args in [vec!["--timings", "."], vec!["--timings", "--last-commit"]] {
+        common::comply()
+            .current_dir(root)
+            .args(&run_args)
+            .assert()
+            .stderr(predicate::str::contains("project index"));
+    }
+}
