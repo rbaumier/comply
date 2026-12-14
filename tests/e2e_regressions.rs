@@ -867,8 +867,8 @@ fn alias_repo_755() -> TempDir {
     fs::write(root.join("package.json"), "{\"name\":\"t\"}\n").unwrap();
     fs::write(
         root.join("tsconfig.json"),
-        "{\"compilerOptions\":{\"strict\":true,\"baseUrl\":\".\",\
-         \"paths\":{\"@/*\":[\"src/*\"]}},\"include\":[\"src\"]}\n",
+        "{\"compilerOptions\":{\"strict\":true,\
+         \"paths\":{\"@/*\":[\"./src/*\"]}},\"include\":[\"src\"]}\n",
     )
     .unwrap();
     // No typescript-go package here: the sidecar would exit 2.
