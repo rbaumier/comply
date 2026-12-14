@@ -166,6 +166,7 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
 
     let mut cmd = Command::new("oxlint");
     cmd.arg("--fix");
+    cmd.arg(format!("--threads={}", rayon::current_num_threads()));
     cmd.arg("-c").arg(config_file.path());
     cmd.arg("--");
     for f in files {

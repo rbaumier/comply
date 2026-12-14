@@ -48,10 +48,11 @@ mod typeaware;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::IsTerminal;
+use std::num::NonZeroUsize;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use cli::{Cli, Command, ConfigAction, ScanMode};
 use config::Config;
@@ -68,10 +69,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const RAYON_WORKER_STACK_SIZE_BYTES: usize = 32 * 1024 * 1024;
 
 fn main() -> ExitCode {
-    rayon::ThreadPoolBuilder::new()
-        .stack_size(RAYON_WORKER_STACK_SIZE_BYTES)
-        .build_global()
-        .ok();
     match run() {
         Ok(true) => ExitCode::from(1),  // violations found
         Ok(false) => ExitCode::from(0), // clean
@@ -80,6 +77,24 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Build comply's worker pool, sized to `jobs`.
+/// `jobs` also caps every child through env vars.
+fn cap_parallelism(jobs: Option<NonZeroUsize>) -> Result<()> {
+    let mut pool = rayon::ThreadPoolBuilder::new().stack_size(RAYON_WORKER_STACK_SIZE_BYTES);
+    if let Some(n) = jobs {
+        let count = n.to_string();
+        // SAFETY: called before comply spawns any thread.
+        unsafe {
+            std::env::set_var("GOMAXPROCS", &count);
+            std::env::set_var("RAYON_NUM_THREADS", &count);
+            std::env::set_var("CARGO_BUILD_JOBS", &count);
+        }
+        pool = pool.num_threads(n.get());
+    }
+    pool.build_global()
+        .context("failed to start comply's worker pool")
 }
 
 /// The stderr text for a failed run.
@@ -108,6 +123,13 @@ mod tests {
     #[test]
     fn rayon_worker_stack_size_covers_deep_project_walks() {
         const { assert!(RAYON_WORKER_STACK_SIZE_BYTES >= 32 * 1024 * 1024) };
+    }
+
+    #[test]
+    fn worker_pool_build_error_surfaces_issue_8702() {
+        let _ = cap_parallelism(None);
+        let err = cap_parallelism(None).expect_err("the global pool builds once per process");
+        assert!(format!("{err:#}").contains("worker pool"), "{err:#}");
     }
 
     fn write_ts(dir: &tempfile::TempDir, name: &str, content: &str) -> SourceFile {
@@ -350,6 +372,7 @@ mod tests {
 /// Dispatch on the top-level subcommand. Default = lint.
 fn run() -> Result<bool> {
     let cli = Cli::parse();
+    cap_parallelism(cli.jobs)?;
     if cli.tui && cli.command.is_some() {
         eprintln!("warning: --tui is ignored when a subcommand is specified");
     }

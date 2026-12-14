@@ -316,6 +316,7 @@ fn invoke_oxlint(
 ) -> Result<std::process::Output> {
     let mut cmd = Command::new("oxlint");
     cmd.args(["--format", "json"]);
+    cmd.arg(format!("--threads={}", rayon::current_num_threads()));
     if type_aware {
         cmd.arg("--type-aware");
     }
