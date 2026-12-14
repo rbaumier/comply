@@ -854,3 +854,116 @@ fn discarded_silent_catch_yields_one_diagnostic_issue_8679() {
         .stdout(predicate::str::contains("no-empty-catch"))
         .stderr(predicate::str::contains("comply: 1 violation found"));
 }
+
+/// The #755 repo: `page.ts` imports `hooks.ts` through an alias.
+/// The last commit edits `page.ts` only.
+/// Its line 3 adds a deliberate `JSON.parse` member read.
+fn alias_repo_755() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(root.join("package.json"), "{\"name\":\"t\"}\n").unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        "{\"compilerOptions\":{\"strict\":true,\"baseUrl\":\".\",\
+         \"paths\":{\"@/*\":[\"src/*\"]}},\"include\":[\"src\"]}\n",
+    )
+    .unwrap();
+    // No typescript-go package here: the sidecar would exit 2.
+    fs::write(
+        root.join("comply.toml"),
+        "[rules.no-duplicate-type-definition]\ndisabled = true\n\
+         [rules.no-redundant-nullish-coalescing-null]\ndisabled = true\n\
+         [rules.ts-no-in-operator]\ndisabled = true\n\
+         [rules.ts-no-typeof-operator]\ndisabled = true\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/hooks.ts"),
+        "export function useUser(): { name: string } {\n  return { name: \"a\" };\n}\n",
+    )
+    .unwrap();
+    let page =
+        "import { useUser } from \"@/hooks\";\nexport const name: string = useUser().name;\n";
+    fs::write(root.join("src/page.ts"), page).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    fs::write(
+        root.join("src/page.ts"),
+        format!("{page}export const raw = JSON.parse(\"{{}}\").x;\n"),
+    )
+    .unwrap();
+    git(root, &["commit", "-qam", "edit page"]);
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn partial_scan_passes_only_changed_ts_files_to_type_aware_backend_issue_8700() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = alias_repo_755();
+    let bin = TempDir::new().unwrap();
+    let log = bin.path().join("argv.log");
+    let shim = bin.path().join("oxlint");
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho '{{\"diagnostics\":[]}}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+
+    common::comply()
+        .current_dir(repo.path())
+        .env("PATH", path)
+        .arg("--last-commit")
+        .assert()
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+
+    let argv = fs::read_to_string(&log).unwrap();
+    let type_aware: Vec<&str> = argv
+        .lines()
+        .filter(|l| l.contains("--type-aware"))
+        .collect();
+    assert!(!type_aware.is_empty(), "no type-aware oxlint call:\n{argv}");
+    for line in type_aware {
+        assert!(line.contains("page.ts"), "{line}");
+        assert!(!line.contains("hooks.ts"), "unchanged file linted: {line}");
+    }
+}
+
+#[test]
+fn alias_import_from_unchanged_file_has_no_unsafe_fp_issue_755() {
+    let repo = alias_repo_755();
+    let out = common::comply()
+        .current_dir(repo.path())
+        .arg("--last-commit")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let unsafe_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.contains("no-unsafe-"))
+        .collect();
+    assert!(
+        !unsafe_lines.is_empty(),
+        "type-aware pass did not run:\n{stdout}"
+    );
+    for line in unsafe_lines {
+        assert!(
+            line.contains("page.ts:3:"),
+            "no-unsafe off the JSON.parse line: {line}"
+        );
+    }
+}
