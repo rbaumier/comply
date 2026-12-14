@@ -990,7 +990,7 @@ fn sidecar_failure_fails_the_run_despite_other_findings_issue_8703() {
     fs::create_dir(dir.path().join("src")).unwrap();
     fs::write(
         dir.path().join("src/index.ts"),
-        "export const pick = (a: boolean, b: boolean) => (a ? (b ? 1 : 2) : 3);\n",
+        "export const pick = (a: boolean, b: boolean) => (a ? b ? 1 : 2 : 3);\n",
     )
     .unwrap();
 
