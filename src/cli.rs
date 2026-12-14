@@ -66,7 +66,7 @@ pub struct Cli {
     pub timings: bool,
 
     /// Cap every parallel stage at N workers.
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
     pub jobs: Option<std::num::NonZeroUsize>,
 
     /// Launch an interactive TUI to explore diagnostics.
