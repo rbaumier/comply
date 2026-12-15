@@ -1148,7 +1148,7 @@ pub fn source_type_for_path(path: &Path) -> SourceType {
     }
 }
 
-#[cfg(test)]
+/// Parses `source` and runs `f` on its semantic model.
 pub fn with_semantic<F, R>(source: &str, source_type: SourceType, f: F) -> R
 where
     F: for<'a> FnOnce(&'a Semantic<'a>) -> R,

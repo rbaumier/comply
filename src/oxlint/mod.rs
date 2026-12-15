@@ -683,9 +683,13 @@ fn into_diagnostic(
 ) -> Option<Diagnostic> {
     let oxlint_code = d.code?;
 
-    let (line, column) = d
-        .labels
-        .first()
+    // no-dupe-else-if's last label is the dead branch.
+    let anchor = if oxlint_code == "eslint(no-dupe-else-if)" {
+        d.labels.last()
+    } else {
+        d.labels.first()
+    };
+    let (line, column) = anchor
         .map(|l| (l.span.line.max(1), l.span.column.max(1)))
         .unwrap_or((1, 1));
 

@@ -333,6 +333,17 @@ pub fn register_all() -> Vec<RuleDef> {
              misused constructor.",
             Some(Arc::new(NoNewFilter)),
         ),
+        entry_with_filter(
+            "no-dupe-else-if",
+            "no-dupe-else-if",
+            Severity::Error,
+            "An `else if` condition already covered by an earlier branch \
+             never runs.",
+            "Change or remove the `else if` condition. An earlier branch of \
+             the chain already matches every case it covers, so its body is \
+             dead code.",
+            Some(Arc::new(NoDupeElseIfFilter)),
+        ),
         entry(
             "no-ex-assign",
             "no-ex-assign",
@@ -868,17 +879,14 @@ impl PostFilter for NoTemplateCurlyInStringFilter {
 
 /// Byte offset of the `(line, column)` position (both 1-based) into `src`.
 fn byte_offset(src: &str, line: usize, column: usize) -> Option<usize> {
-    if line == 0 || column == 0 {
-        return None;
-    }
-    let mut offset = 0usize;
-    for (idx, l) in src.lines().enumerate() {
-        if idx + 1 == line {
-            return Some(offset + (column - 1).min(l.len()));
-        }
-        offset += l.len() + 1;
-    }
-    None
+    let mut lines = src.split_inclusive('\n');
+    let preceding: usize = lines
+        .by_ref()
+        .take(line.checked_sub(1)?)
+        .map(str::len)
+        .sum();
+    let content_len = lines.next()?.trim_end_matches(['\r', '\n']).len();
+    preceding.checked_add(column.checked_sub(1)?.min(content_len))
 }
 
 /// Extracts the raw content of the string literal whose opening quote sits at
@@ -1004,6 +1012,35 @@ fn placeholder_leading_identifiers(value: &str) -> impl Iterator<Item = &str> {
                 return Some(&trimmed[..len]);
             }
         }
+    })
+}
+
+/// Drops exact duplicates: native `no-identical-conditions` already reports them.
+struct NoDupeElseIfFilter;
+
+impl PostFilter for NoDupeElseIfFilter {
+    fn keep(&self, diag: &crate::diagnostic::Diagnostic, source: Option<&str>) -> bool {
+        let Some(src) = source else {
+            return true;
+        };
+        let Some(offset) =
+            byte_offset(src, diag.line, diag.column).and_then(|o| u32::try_from(o).ok())
+        else {
+            return true;
+        };
+        !is_in_identical_condition(src, &diag.path, offset)
+    }
+}
+
+/// True when byte `offset` falls inside a condition `no-identical-conditions` flags.
+fn is_in_identical_condition(src: &str, path: &std::path::Path, offset: u32) -> bool {
+    let source_type = crate::oxc_helpers::source_type_for_path(path);
+    crate::oxc_helpers::with_semantic(src, source_type, |semantic| {
+        semantic.nodes().iter().any(|node| {
+            crate::rules::no_identical_conditions::duplicate_condition_spans(node, semantic, src)
+                .iter()
+                .any(|span| span.start <= offset && offset < span.end)
+        })
     })
 }
 

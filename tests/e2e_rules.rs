@@ -240,3 +240,57 @@ fn runtime_idiom_rules_are_opt_in_and_configurable() {
         "{configured}"
     );
 }
+
+/// `(ruleId, line, column)` of each duplicate-condition finding on `source`.
+fn duplicate_condition_findings(source: &str) -> Vec<(String, u64, u64)> {
+    let (_dir, path) = write_ts_file("chain.ts", source);
+    let output = common::comply().arg(&path).arg("--json").output().unwrap();
+    let findings: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    findings
+        .iter()
+        .filter(|f| f["ruleId"] == "no-dupe-else-if" || f["ruleId"] == "no-identical-conditions")
+        .map(|f| {
+            (
+                f["ruleId"].as_str().unwrap().to_string(),
+                f["line"].as_u64().unwrap(),
+                f["column"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn no_dupe_else_if_reports_a_subset_condition_on_the_else_if() {
+    let source =
+        "declare const a: boolean;\ndeclare const b: boolean;\nif (a || b) {\n} else if (b) {\n}\n";
+    assert_eq!(
+        duplicate_condition_findings(source),
+        vec![("no-dupe-else-if".to_string(), 4, 12)]
+    );
+}
+
+#[test]
+fn exact_duplicate_else_if_is_reported_once_by_no_identical_conditions() {
+    let source = "declare const a: boolean;\nif (a) {\n} else if (a) {\n}\n";
+    assert_eq!(
+        duplicate_condition_findings(source),
+        vec![("no-identical-conditions".to_string(), 3, 12)]
+    );
+}
+
+#[test]
+fn exact_duplicate_in_crlf_file_is_reported_once() {
+    let source = "declare const a: boolean;\r\ndeclare const b: boolean;\r\n\r\n\
+                  if (a) {\r\n} else if (b) {\r\n} else if (a) {\r\n}\r\n";
+    assert_eq!(
+        duplicate_condition_findings(source),
+        vec![("no-identical-conditions".to_string(), 6, 12)]
+    );
+}
+
+#[test]
+fn distinct_else_if_conditions_report_no_duplicate() {
+    let source =
+        "declare const a: boolean;\ndeclare const b: boolean;\nif (a) {\n} else if (b) {\n}\n";
+    assert!(duplicate_condition_findings(source).is_empty());
+}
