@@ -6,7 +6,9 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use rayon::prelude::*;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
 use crate::config::Config;
@@ -160,7 +162,10 @@ fn has_enclosing_scope_capture(
 }
 
 /// A named function eligible to be compared against others.
+#[derive(Clone, Serialize, Deserialize)]
 struct FnEntry {
+    /// Set by `lint_files` from the file order, never cached.
+    #[serde(skip)]
     file_idx: usize,
     name: String,
     line: usize,
@@ -204,6 +209,7 @@ pub fn lint_files(
     files: &[&SourceFile],
     reference: &[&SourceFile],
     config: &Config,
+    cache_dir: Option<&Path>,
 ) -> Vec<Diagnostic> {
     // Sample/example/docs/fixture/fuzz-harness dirs hold intentionally
     // self-contained, duplicated code; generated files are machine-emitted. Drop
@@ -247,19 +253,23 @@ pub fn lint_files(
     // non-exported name → signature fingerprint). `collect` preserves file
     // order, so `import_maps[idx]` and `module_local_decls[idx]` belong to the
     // file whose functions carry `file_idx == idx`.
-    let per_file: Vec<FileExtraction> = files
-        .par_iter()
-        .enumerate()
-        .map_init(Parser::new, |parser, (idx, file)| {
-            extract_functions(parser, file, idx, min_body_tokens)
-        })
-        .collect();
+    let per_file = crate::cross_file_cache::extract_per_file(
+        &files,
+        cache_dir,
+        RULE_ID,
+        min_body_tokens,
+        |parser, file, source| extract_functions(parser, file, source, min_body_tokens),
+    );
     let mut entries: Vec<FnEntry> = Vec::new();
     let mut import_maps: Vec<FxHashMap<String, String>> = Vec::with_capacity(per_file.len());
     let mut module_local_decls: Vec<FxHashMap<String, Vec<u8>>> =
         Vec::with_capacity(per_file.len());
-    for (file_entries, imports, locals) in per_file {
-        entries.extend(file_entries);
+    for (file_idx, (_, (file_entries, imports, locals))) in per_file.into_iter().enumerate() {
+        entries.extend(
+            file_entries
+                .into_iter()
+                .map(|entry| FnEntry { file_idx, ..entry }),
+        );
         import_maps.push(imports);
         module_local_decls.push(locals);
     }
@@ -433,20 +443,17 @@ type FileExtraction = (
 fn extract_functions(
     parser: &mut Parser,
     file: &SourceFile,
-    file_idx: usize,
+    source: &str,
     min_body_tokens: usize,
 ) -> FileExtraction {
-    let Ok(source) = std::fs::read_to_string(&file.path) else {
-        return (Vec::new(), FxHashMap::default(), FxHashMap::default());
-    };
     // Minified/bundled files (e.g. `*-min.js`, `*.min.js`, webpack bundles, or a
     // multi-KB single payload line) are machine-emitted build artifacts whose
     // inlined/copy-pasted helpers flood this pass. Skip them via the same
     // predicate the per-file engine uses, so cross-file detection stays scoped to
     // authored source. (Reads source here because the name marker alone misses
     // unmarked bundles that the content heuristic catches.)
-    if crate::rules::file_ctx::is_generated_content(&source)
-        || crate::rules::file_ctx::scan_minified(&file.path, &source)
+    if crate::rules::file_ctx::is_generated_content(source)
+        || crate::rules::file_ctx::scan_minified(&file.path, source)
     {
         return (Vec::new(), FxHashMap::default(), FxHashMap::default());
     }
@@ -479,8 +486,7 @@ fn extract_functions(
             collect_use(argument, "", bytes, &mut import_map);
         }
         if let Some((name, decl, sig_node, body)) = named_function_parts(node)
-            && let Some(entry) =
-                build_entry(name, decl, sig_node, body, bytes, file_idx, min_body_tokens)
+            && let Some(entry) = build_entry(name, decl, sig_node, body, bytes, min_body_tokens)
         {
             entries.push((entry, is_nested_function(decl)));
         }
@@ -808,7 +814,6 @@ fn build_entry(
     sig_node: Node,
     body: Node,
     source: &[u8],
-    file_idx: usize,
     min_body_tokens: usize,
 ) -> Option<FnEntry> {
     let name_text = source.get(name.start_byte()..name.end_byte())?;
@@ -842,7 +847,7 @@ fn build_entry(
 
     let pos = name.start_position();
     Some(FnEntry {
-        file_idx,
+        file_idx: 0,
         name: name_str,
         line: pos.row + 1,
         column: pos.column + 1,
@@ -947,7 +952,7 @@ mod tests {
     }
 
     fn run(files: &[&SourceFile]) -> Vec<Diagnostic> {
-        lint_files(files, &[], &Config::default())
+        lint_files(files, &[], &Config::default(), None)
     }
 
     /// Drop a `package.json` (so a file under it resolves to that package root)

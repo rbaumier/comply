@@ -706,6 +706,232 @@ fn two_staged_copies_are_reported_once_on_the_last_path_issue_8611() {
     }
 }
 
+/// Output of `comply --staged --diff-only` in `root`.
+/// Its cache lives under `cache_home`.
+/// A regular file as `cache_home` leaves comply without cache.
+fn staged_output_8705(
+    root: &std::path::Path,
+    cache_home: &std::path::Path,
+) -> std::process::Output {
+    common::comply()
+        .current_dir(root)
+        .env("XDG_CACHE_HOME", cache_home)
+        .args(["--staged", "--diff-only"])
+        .output()
+        .unwrap()
+}
+
+/// Stdout of `staged_output_8705`.
+fn staged_scan_8705(root: &std::path::Path, cache_home: &std::path::Path) -> String {
+    String::from_utf8(staged_output_8705(root, cache_home).stdout).unwrap()
+}
+
+/// Temp dir, a no-cache file path, a cache home.
+fn caches_8705() -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let caches = TempDir::new().unwrap();
+    let no_cache = caches.path().join("not-a-dir");
+    fs::write(&no_cache, "").unwrap();
+    let cache_home = caches.path().join("cache");
+    (caches, no_cache, cache_home)
+}
+
+/// The `comply/cross-file/*/*.bin` files under `cache_home`.
+fn cache_files_8705(cache_home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(project_dirs) = fs::read_dir(cache_home.join("comply/cross-file")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = project_dirs
+        .flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "bin"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// The 8611 repository with a staged copy `b.ts` of `a.ts`.
+fn repo_with_staged_copy_8705() -> TempDir {
+    let dir = repo_with_committed_original_8611();
+    fs::write(dir.path().join("b.ts"), duplicated_module_8611()).unwrap();
+    git(dir.path(), &["add", "b.ts"]);
+    dir
+}
+
+#[test]
+fn staged_duplicates_match_across_cold_warm_and_no_cache_issue_8705() {
+    let dir = repo_with_staged_copy_8705();
+    let (_caches, no_cache, cache_home) = caches_8705();
+
+    let uncached = staged_scan_8705(dir.path(), &no_cache);
+    let cold = staged_scan_8705(dir.path(), &cache_home);
+    let warm = staged_scan_8705(dir.path(), &cache_home);
+
+    for rule in [
+        "no-clones",
+        "no-duplicate-comments",
+        "no-duplicate-function",
+    ] {
+        let tag = format!("[{rule}]");
+        assert!(
+            uncached
+                .lines()
+                .any(|line| line.contains("b.ts:") && line.contains(&tag)),
+            "{rule} missing on b.ts: {uncached}"
+        );
+    }
+    assert_eq!(cold, uncached);
+    assert_eq!(warm, uncached);
+}
+
+#[test]
+fn warm_staged_scan_reuses_cache_without_rewriting_issue_8705() {
+    let dir = repo_with_staged_copy_8705();
+    let (_caches, _no_cache, cache_home) = caches_8705();
+
+    staged_scan_8705(dir.path(), &cache_home);
+    let written = cache_files_8705(&cache_home);
+    let modified = |files: &[std::path::PathBuf]| -> Vec<std::time::SystemTime> {
+        files
+            .iter()
+            .map(|file| fs::metadata(file).unwrap().modified().unwrap())
+            .collect()
+    };
+    let after_cold = modified(&written);
+    staged_scan_8705(dir.path(), &cache_home);
+
+    assert!(!written.is_empty(), "no cache file written");
+    assert_eq!(cache_files_8705(&cache_home), written);
+    assert_eq!(modified(&written), after_cold);
+}
+
+#[test]
+fn edited_unchanged_file_is_reanalysed_issue_8705() {
+    let dir = repo_with_staged_copy_8705();
+    let (_caches, no_cache, cache_home) = caches_8705();
+    staged_scan_8705(dir.path(), &cache_home);
+
+    fs::write(dir.path().join("a.ts"), "export const unrelated = 1;\n").unwrap();
+    let warm = staged_scan_8705(dir.path(), &cache_home);
+
+    assert_eq!(warm, staged_scan_8705(dir.path(), &no_cache));
+    for rule in [
+        "no-clones",
+        "no-duplicate-comments",
+        "no-duplicate-function",
+    ] {
+        assert!(!warm.contains(rule), "{rule} reported: {warm}");
+    }
+}
+
+#[test]
+fn lowered_threshold_discards_cached_pass_data_issue_8705() {
+    let dir = repo_with_staged_copy_8705();
+    let (_caches, no_cache, cache_home) = caches_8705();
+    let config = dir.path().join("comply.toml");
+    fs::write(
+        &config,
+        "[rules.no-duplicate-function]\nmin_body_tokens = 100000\n\n[rules.no-duplicate-comments]\nmin_words = 100000\n",
+    )
+    .unwrap();
+    staged_scan_8705(dir.path(), &cache_home);
+
+    fs::remove_file(&config).unwrap();
+    let warm = staged_scan_8705(dir.path(), &cache_home);
+
+    assert_eq!(warm, staged_scan_8705(dir.path(), &no_cache));
+    for rule in ["no-duplicate-function", "no-duplicate-comments"] {
+        let tag = format!("[{rule}]");
+        assert!(
+            warm.lines()
+                .any(|line| line.contains("b.ts:") && line.contains(&tag)),
+            "{rule} missing on b.ts: {warm}"
+        );
+    }
+}
+
+#[test]
+fn rebuilt_binary_discards_cached_pass_data_issue_8705() {
+    let dir = repo_with_staged_copy_8705();
+    let (caches, _no_cache, cache_home) = caches_8705();
+    let binary = caches.path().join("comply-copy");
+    fs::copy(assert_cmd::cargo::cargo_bin("comply"), &binary).unwrap();
+    let run = || -> String {
+        let out = assert_cmd::Command::new(&binary)
+            .current_dir(dir.path())
+            .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+            .env("XDG_CACHE_HOME", &cache_home)
+            .args(["--staged", "--diff-only"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let cache_bytes = || -> Vec<Vec<u8>> {
+        cache_files_8705(&cache_home)
+            .iter()
+            .map(|file| fs::read(file).unwrap())
+            .collect()
+    };
+    let cold = run();
+    let before = cache_bytes();
+
+    let rebuilt_at =
+        fs::metadata(&binary).unwrap().modified().unwrap() + std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(&binary)
+        .unwrap()
+        .set_modified(rebuilt_at)
+        .unwrap();
+    let after_rebuild = run();
+
+    assert!(!before.is_empty(), "no cache file written");
+    assert_ne!(cache_bytes(), before);
+    assert_eq!(after_rebuild, cold);
+}
+
+#[test]
+fn truncated_cache_file_runs_normally_issue_8705() {
+    let dir = repo_with_staged_copy_8705();
+    let (_caches, no_cache, cache_home) = caches_8705();
+    staged_scan_8705(dir.path(), &cache_home);
+    let written = cache_files_8705(&cache_home);
+    assert!(!written.is_empty(), "no cache file written");
+    for file in &written {
+        let half = fs::metadata(file).unwrap().len() / 2;
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_len(half)
+            .unwrap();
+    }
+
+    let truncated = staged_output_8705(dir.path(), &cache_home);
+    let uncached = staged_output_8705(dir.path(), &no_cache);
+
+    assert_eq!(truncated.status.code(), uncached.status.code());
+    assert_eq!(truncated.stdout, uncached.stdout);
+    let stderr = String::from_utf8_lossy(&truncated.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!stderr.contains("crashed unexpectedly"), "{stderr}");
+}
+
+#[test]
+fn concurrent_staged_scans_match_no_cache_issue_8705() {
+    let dir = repo_with_staged_copy_8705();
+    let (_caches, no_cache, cache_home) = caches_8705();
+    let uncached = staged_scan_8705(dir.path(), &no_cache);
+
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| staged_scan_8705(dir.path(), &cache_home));
+        let second = scope.spawn(|| staged_scan_8705(dir.path(), &cache_home));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+
+    assert_eq!(first, uncached);
+    assert_eq!(second, uncached);
+}
+
 /// A one-crate workspace holding `files` (path, content).
 fn rust_crate(files: &[(&str, &str)]) -> TempDir {
     let dir = TempDir::new().unwrap();

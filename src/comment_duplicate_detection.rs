@@ -19,8 +19,8 @@
 use rustc_hash::FxHashSet;
 use std::path::Path;
 
-use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use tree_sitter::Parser;
 
 use crate::config::Config;
@@ -500,7 +500,7 @@ fn line_is_marker(stripped_line: &str) -> bool {
 /// copy-paste. The surface is the *type*, not the block, so a type whose methods
 /// are split across several `impl` blocks (Rust's usual way of varying trait
 /// bounds) still reads as one surface.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum ApiSurface {
     /// A named type, trait, class, interface, or module.
     Named(String),
@@ -512,7 +512,10 @@ enum ApiSurface {
 }
 
 /// A comment eligible to be compared against others.
+#[derive(Clone, Serialize, Deserialize)]
 struct CommentEntry {
+    /// Set by `lint_files` from the file order, never cached.
+    #[serde(skip)]
     file_idx: usize,
     line: usize,
     column: usize,
@@ -701,6 +704,7 @@ pub fn lint_files(
     files: &[&SourceFile],
     reference: &[&SourceFile],
     config: &Config,
+    cache_dir: Option<&Path>,
 ) -> Vec<Diagnostic> {
     let is_checked = |f: &&SourceFile| {
         is_target_language(f.language)
@@ -724,14 +728,21 @@ pub fn lint_files(
     let prefix_words = config.threshold(RULE_ID, "shared_prefix_words", Language::TypeScript);
     let prefix_pct = config.float(RULE_ID, "prefix_pct", Language::TypeScript);
 
-    let entries: Vec<CommentEntry> = files
-        .par_iter()
-        .enumerate()
-        .map_init(Parser::new, |parser, (idx, file)| {
-            extract_entries(parser, file, idx, min_words, prefix_words)
-        })
-        .flatten()
-        .collect();
+    let entries: Vec<CommentEntry> = crate::cross_file_cache::extract_per_file(
+        &files,
+        cache_dir,
+        RULE_ID,
+        (min_words, prefix_words),
+        |parser, file, source| extract_entries(parser, file, source, min_words, prefix_words),
+    )
+    .into_iter()
+    .enumerate()
+    .flat_map(|(file_idx, (_, file_entries))| {
+        file_entries
+            .into_iter()
+            .map(move |entry| CommentEntry { file_idx, ..entry })
+    })
+    .collect();
 
     let mut buckets: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
     for (i, entry) in entries.iter().enumerate() {
@@ -1157,14 +1168,11 @@ fn is_suffixed_variant(root: &str, name: &str) -> bool {
 fn extract_entries(
     parser: &mut Parser,
     file: &SourceFile,
-    file_idx: usize,
+    source: &str,
     min_words: usize,
     prefix_words: usize,
 ) -> Vec<CommentEntry> {
-    let Ok(source) = std::fs::read_to_string(&file.path) else {
-        return Vec::new();
-    };
-    if crate::rules::file_ctx::is_generated_content(&source) {
+    if crate::rules::file_ctx::is_generated_content(source) {
         return Vec::new();
     }
     let Some(tree) = parse_with_grammar(parser, file.language, source.as_bytes()) else {
@@ -1172,7 +1180,7 @@ fn extract_entries(
     };
 
     let raws = collect_raw_comments(&tree, source.as_bytes());
-    let groups = merge_groups(&raws, &source);
+    let groups = merge_groups(&raws, source);
 
     // `prefix` slicing requires at least `prefix_words`; never index past the
     // word count even if a project misconfigures `min_words` below it.
@@ -1186,7 +1194,7 @@ fn extract_entries(
         let lower = group.stripped.to_lowercase();
         if is_excluded_comment(&lower)
             || is_citation_comment(&lower)
-            || is_directive_or_pragma_comment(&group, &source)
+            || is_directive_or_pragma_comment(&group, source)
         {
             continue;
         }
@@ -1209,7 +1217,7 @@ fn extract_entries(
             .map(str::to_lowercase)
             .collect();
         entries.push(CommentEntry {
-            file_idx,
+            file_idx: 0,
             line: group.line,
             column: group.column,
             span: (group.start_byte, group.end_byte - group.start_byte),
@@ -1806,7 +1814,7 @@ mod tests {
     }
 
     fn run(files: &[&SourceFile]) -> Vec<Diagnostic> {
-        lint_files(files, &[], &Config::default())
+        lint_files(files, &[], &Config::default(), None)
     }
 
     const C1: &str = "\
@@ -4878,7 +4886,7 @@ pub fn aes128_decrypt(x: u8) -> u8 { x }
         let dir = tempfile::TempDir::new().unwrap();
         let changed = write(&dir, "a.ts", C1);
         let original = write(&dir, "z.ts", &format!("const pad = 0;\n{C1}"));
-        let diags = lint_files(&[&changed], &[&original], &Config::default());
+        let diags = lint_files(&[&changed], &[&original], &Config::default(), None);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].path.as_ref(), changed.path.as_path());
         assert!(

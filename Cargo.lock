@@ -331,6 +331,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
+ "bincode",
  "clap",
  "crossterm",
  "globset",

@@ -134,7 +134,7 @@ pub fn materialize(config: &Config) -> Result<PathBuf> {
 /// A per-user cache, not the temp dir: macOS purges `$TMPDIR` after a few idle
 /// days (one full re-lint each time), and a shared `/tmp` path is predictable
 /// to other users.
-fn user_cache_dir() -> PathBuf {
+pub(crate) fn user_cache_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
         return dir.into();
     }

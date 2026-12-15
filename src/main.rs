@@ -22,6 +22,7 @@ mod clippy;
 mod clone_detection;
 mod comment_duplicate_detection;
 mod config;
+mod cross_file_cache;
 mod diagnostic;
 mod engine;
 mod explain;
@@ -47,6 +48,7 @@ mod tui;
 mod typeaware;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::hash::{Hash, Hasher};
 use std::io::IsTerminal;
 use std::num::NonZeroUsize;
 use std::process::ExitCode;
@@ -644,13 +646,23 @@ fn run_cross_file_rules(
     let mut out = Vec::new();
     if files.len() >= 2 {
         if wants(clone_detection::RULE_ID) {
-            out.extend(clone_detection::lint_files(files, config));
+            out.extend(clone_detection::lint_files(files, config, None));
         }
         if wants(comment_duplicate_detection::RULE_ID) {
-            out.extend(comment_duplicate_detection::lint_files(files, &[], config));
+            out.extend(comment_duplicate_detection::lint_files(
+                files,
+                &[],
+                config,
+                None,
+            ));
         }
         if wants(function_duplicate_detection::RULE_ID) {
-            out.extend(function_duplicate_detection::lint_files(files, &[], config));
+            out.extend(function_duplicate_detection::lint_files(
+                files,
+                &[],
+                config,
+                None,
+            ));
         }
     }
     out
@@ -920,6 +932,19 @@ fn collect_all_diagnostics(
         })
         .collect();
 
+    // Only partial scans re-read the same unchanged files.
+    let cache_dir = is_partial
+        .then(|| {
+            let cwd = std::fs::canonicalize(std::env::current_dir().ok()?).ok()?;
+            let mut hasher = rustc_hash::FxHasher::default();
+            cwd.hash(&mut hasher);
+            let dir = clippy::config_writer::user_cache_dir()
+                .join("comply/cross-file")
+                .join(format!("{:016x}", hasher.finish()));
+            std::fs::create_dir_all(&dir).ok()?;
+            Some(dir)
+        })
+        .flatten();
     let clones_enabled =
         index_refs.len() >= 2 && !config.is_rule_globally_disabled(clone_detection::RULE_ID);
     let dup_comments_enabled = index_refs.len() >= 2
@@ -1006,7 +1031,7 @@ fn collect_all_diagnostics(
         let t = Instant::now();
         // The first file seen is canonical, so references go first.
         let all_refs: Vec<&SourceFile> = reference.iter().copied().chain(discovered).collect();
-        let d = clone_detection::lint_files(&all_refs, config);
+        let d = clone_detection::lint_files(&all_refs, config, cache_dir.as_deref());
         (d, t.elapsed())
     };
     let dup_comments_work = || -> Vec<Diagnostic> {
@@ -1014,14 +1039,19 @@ fn collect_all_diagnostics(
             return Vec::new();
         }
         let all_refs: Vec<&SourceFile> = discovered.iter().collect();
-        comment_duplicate_detection::lint_files(&all_refs, &reference, config)
+        comment_duplicate_detection::lint_files(&all_refs, &reference, config, cache_dir.as_deref())
     };
     let func_dups_work = || -> Vec<Diagnostic> {
         if !func_dups_enabled {
             return Vec::new();
         }
         let all_refs: Vec<&SourceFile> = discovered.iter().collect();
-        function_duplicate_detection::lint_files(&all_refs, &reference, config)
+        function_duplicate_detection::lint_files(
+            &all_refs,
+            &reference,
+            config,
+            cache_dir.as_deref(),
+        )
     };
 
     let (engine_res, ((clone_diags, clones_elapsed), (dup_diags, func_dup_diags))) =

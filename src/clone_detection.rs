@@ -4,9 +4,12 @@
 //! - Hash sliding windows of `min_tokens` tokens (`[rules.no-clones]`)
 //! - Cross-file collisions with token-by-token verification = clones
 
+use std::path::Path;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use tree_sitter::Parser;
 
 use crate::config::Config;
@@ -19,6 +22,7 @@ pub const RULE_ID: &str = "no-clones";
 const WINDOW_HASH_MULT: u64 = 6_364_136_223_846_793_005;
 const BUCKET_SATURATED: usize = 64;
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Token {
     kind_id: u16,
     start_byte: usize,
@@ -59,7 +63,11 @@ pub fn register() -> crate::rules::RuleDef {
 }
 
 #[must_use]
-pub fn lint_files(files: &[&SourceFile], config: &Config) -> Vec<Diagnostic> {
+pub fn lint_files(
+    files: &[&SourceFile],
+    config: &Config,
+    cache_dir: Option<&Path>,
+) -> Vec<Diagnostic> {
     // One window serves all languages; lookup language is immaterial.
     let min_tokens = config.threshold(RULE_ID, "min_tokens", Language::TypeScript);
     let min_distinct_trigrams =
@@ -88,10 +96,16 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Vec<Diagnostic> {
         return vec![];
     }
 
-    let file_data: Vec<Option<FileTokens>> = files
-        .par_iter()
-        .map_init(Parser::new, |parser, file| tokenize_file(parser, file))
-        .collect();
+    let file_data: Vec<Option<FileTokens>> =
+        crate::cross_file_cache::extract_per_file(&files, cache_dir, RULE_ID, (), tokenize_file)
+            .into_iter()
+            .map(|(source, tokens)| {
+                tokens.map(|tokens| FileTokens {
+                    source: source.into_bytes(),
+                    tokens,
+                })
+            })
+            .collect();
 
     let mut raw = find_raw_clones(&file_data, min_tokens);
     merge_and_emit(
@@ -1259,21 +1273,20 @@ fn is_lockfile(file: &SourceFile) -> bool {
         .is_some_and(|n| LOCKFILE_NAMES.contains(&n))
 }
 
-fn tokenize_file(parser: &mut Parser, file: &SourceFile) -> Option<FileTokens> {
+fn tokenize_file(parser: &mut Parser, file: &SourceFile, source_str: &str) -> Option<Vec<Token>> {
     if is_lockfile(file) {
         return None;
     }
     let grammar_tag = grammar_family(file.language)?;
-    let source_str = std::fs::read_to_string(&file.path).ok()?;
     // Header markers (`@generated`, blanket `eslint-disable`, …) flag a file as
     // machine-emitted even when its name and directory carry no codegen signal.
     // The path-based filter in `lint_files` cannot see these, so drop them here
     // — clone detection bypasses the engine gate that already honors this.
-    if crate::rules::file_ctx::is_generated_content(&source_str) {
+    if crate::rules::file_ctx::is_generated_content(source_str) {
         return None;
     }
-    let source = source_str.into_bytes();
-    let tree = parsing::parse_with_grammar(parser, file.language, &source)?;
+    let source = source_str.as_bytes();
+    let tree = parsing::parse_with_grammar(parser, file.language, source)?;
     let mut tokens = Vec::new();
     let mut cursor = tree.walk();
 
@@ -1311,7 +1324,7 @@ fn tokenize_file(parser: &mut Parser, file: &SourceFile) -> Option<FileTokens> {
         }
     }
 
-    Some(FileTokens { source, tokens })
+    Some(tokens)
 }
 
 fn advance_to_next_sibling(cursor: &mut tree_sitter::TreeCursor) -> bool {
@@ -1381,7 +1394,7 @@ mod tests {
     const MIN_TOKENS: usize = 100;
 
     fn lint_files(files: &[&SourceFile]) -> Vec<Diagnostic> {
-        super::lint_files(files, &Config::default())
+        super::lint_files(files, &Config::default(), None)
     }
 
     /// Lints `files` under a `comply.toml` in `dir` lowering both thresholds.
@@ -1391,7 +1404,7 @@ mod tests {
             "[rules.no-clones]\nmin_tokens = 20\nmin_distinct_trigrams = 15\n",
         )
         .unwrap();
-        super::lint_files(files, &Config::load_from(dir.path()).unwrap())
+        super::lint_files(files, &Config::load_from(dir.path()).unwrap(), None)
     }
 
     #[test]
@@ -1820,11 +1833,11 @@ mod tests {
             language: Language::TypeScript,
         };
         let mut parser = Parser::new();
-        let ft = tokenize_file(&mut parser, &fa).unwrap();
+        let tokens = tokenize_file(&mut parser, &fa, &broken).unwrap();
         assert!(
-            ft.tokens.len() < MIN_TOKENS,
+            tokens.len() < MIN_TOKENS,
             "ERROR subtree tokens should be skipped, got {} tokens",
-            ft.tokens.len(),
+            tokens.len(),
         );
     }
 
@@ -1950,10 +1963,10 @@ mod tests {
             language: Language::TypeScript,
         };
         let mut parser = Parser::new();
-        let ft = tokenize_file(&mut parser, &f).unwrap();
-        assert!(ft.tokens.len() >= 10);
-        for t in &ft.tokens {
-            let text = std::str::from_utf8(&ft.source[t.start_byte..t.end_byte]).unwrap();
+        let tokens = tokenize_file(&mut parser, &f, content).unwrap();
+        assert!(tokens.len() >= 10);
+        for t in &tokens {
+            let text = &content[t.start_byte..t.end_byte];
             assert!(!text.starts_with("//"));
         }
     }
