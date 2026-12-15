@@ -8443,7 +8443,7 @@ fn ty_admits_void(
             if VOID_ADMITTING_IMPORTED_TYPES
                 .iter()
                 .any(|&(module, export)| {
-                    type_ident_is_named_import_from(id, semantic, export, module)
+                    ident_is_named_import_from(id, semantic, export, module)
                 })
             {
                 return true;
@@ -8458,15 +8458,15 @@ fn ty_admits_void(
     }
 }
 
-/// True when the type-position identifier `id` resolves (via its binding) to a
-/// named import whose *exported* name is `export_name` and whose source module is
-/// `module`. Binds the specific reference to its `ImportSpecifier`
-/// (reference → symbol → declaration), so a same-named local type — or an import
+/// True when the identifier `id` (type or value position) resolves (via its
+/// binding) to a named import whose *exported* name is `export_name` and whose
+/// source module is `module`. Binds the specific reference to its `ImportSpecifier`
+/// (reference → symbol → declaration), so a same-named local binding — or an import
 /// of a different name or module — is never mistaken for it. Keys on the exported
 /// name, so a renamed import (`import { NavigationGuardReturn as NGR }`) is still
 /// recognized.
 #[must_use]
-fn type_ident_is_named_import_from(
+pub fn ident_is_named_import_from(
     id: &oxc_ast::ast::IdentifierReference,
     semantic: &oxc_semantic::Semantic,
     export_name: &str,

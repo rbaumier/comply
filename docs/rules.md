@@ -2,11 +2,11 @@
 
 # comply rule catalog
 
-2106 rules across 153 categories.
+2107 rules across 153 categories.
 
 ## Categories
 
-- [accessibility](#accessibility) (49 rules)
+- [accessibility](#accessibility) (50 rules)
 - [accessibility > performance](#accessibility-performance) (2 rules)
 - [accessibility > ui](#accessibility-ui) (2 rules)
 - [api](#api) (8 rules)
@@ -191,6 +191,7 @@
 | `a11y-no-autofocus` | Avoid using `autoFocus` — it is disorienting for screen reader users. | Remove `autoFocus` and let the user navigate to the element naturally. |
 | `a11y-no-distracting-elements` | Flag `<marquee>` and `<blink>` elements which are distracting and deprecated. | Remove `<marquee>` and `<blink>` elements. Use CSS animations if motion is needed, with `prefers-reduced-motion` support. |
 | `a11y-no-interactive-element-to-noninteractive-role` | Interactive elements must not be assigned non-interactive ARIA roles. | Remove the non-interactive `role` or use a non-interactive element instead of `<button>`, `<a>`, `<input>`, `<select>`, or `<textarea>`. |
+| `a11y-no-navigation-button` | A `<button>` whose `onClick` only navigates should be a link. | Render the router's `Link` (or an `<a href>`) styled as a button: a link opens in a new tab, shows its URL and is reachable by link navigation. |
 | `a11y-no-noninteractive-element-interactions` | Flag non-interactive elements with event handlers but no `role` attribute. | Add a `role` attribute to indicate the element's interactive purpose, or use a native interactive element like `<button>`. |
 | `a11y-no-noninteractive-element-to-interactive-role` | Non-interactive elements must not be assigned interactive ARIA roles. | Use a native interactive element (`<button>`, `<a>`) instead of adding an interactive `role` to a `<div>`, `<span>`, etc. |
 | `a11y-no-noninteractive-tabindex` | Flag non-interactive elements with `tabIndex` (other than -1). | Remove `tabIndex` from non-interactive elements or use a native interactive element. `tabIndex={-1}` is acceptable for programmatic focus. |
