@@ -103,10 +103,10 @@ const EXCLUSIVE_SECTIONS: &[ExclusivePair] = &[
 /// One dependency entry located in the source: its name, the version range it
 /// maps to (empty for array-section elements, which have no version), and the
 /// byte offset of the name's opening quote.
-struct Entry {
-    name: String,
-    version: String,
-    byte_offset: usize,
+pub(crate) struct Entry {
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) byte_offset: usize,
 }
 
 /// Whether a version range uses the pnpm/yarn `workspace:` protocol.
@@ -226,7 +226,7 @@ fn diagnostic(ctx: &CheckCtx, entry: &Entry, message: String) -> Diagnostic {
 /// The scan tracks brace/bracket nesting so that only direct members of a
 /// recognised section count — a name nested inside an entry's value, or a key
 /// named like a section but sitting deeper in the tree, is ignored.
-fn collect_sections(source: &str) -> FxHashMap<&str, Vec<Entry>> {
+pub(crate) fn collect_sections(source: &str) -> FxHashMap<&str, Vec<Entry>> {
     let bytes = source.as_bytes();
     let mut sections: FxHashMap<&str, Vec<Entry>> = FxHashMap::default();
 

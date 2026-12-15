@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2095 rules across 153 categories.
+2096 rules across 153 categories.
 
 ## Categories
 
@@ -28,7 +28,7 @@
 - [comments](#comments) (7 rules)
 - [comments > suppressions](#comments-suppressions) (1 rules)
 - [complexity](#complexity) (4 rules)
-- [correctness](#correctness) (12 rules)
+- [correctness](#correctness) (13 rules)
 - [correctness > package-json](#correctness-package-json) (1 rules)
 - [css](#css) (40 rules)
 - [css > accessibility](#css-accessibility) (1 rules)
@@ -723,6 +723,7 @@
 | `no-top-level-literals` | JSON top-level value is a bare literal. | Wrap the value in an array or object — some JSON parsers only accept an object or array as the root element. |
 | `no-useless-escape-in-string` | Disallow unnecessary escapes in string literals. | Remove the backslash: escaping a character that has no special meaning in this string context has no effect and may confuse a reader. Only the enclosing quote and special characters need to be escaped. |
 | `require-explicit-time-zone` | Date formatting without a `timeZone` option follows the host's time zone. | Pass `{ timeZone: "…" }` in the options argument. |
+| `unpinned-git-dependency` | A `Cargo.toml` or `package.json` dependency is fetched from git without a fixed revision, so every fresh resolve can pull different code. | Pin the revision: add `rev = "<sha>"` or `tag = "<tag>"` to the Cargo dependency, or end the npm git spec with `#<commit-sha>` or `#semver:<range>`. |
 
 ## correctness > package-json
 
