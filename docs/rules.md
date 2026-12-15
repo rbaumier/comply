@@ -21,7 +21,7 @@
 - [better-auth > security](#better-auth-security) (7 rules)
 - [better-result](#better-result) (20 rules)
 - [bundle-size](#bundle-size) (3 rules)
-- [ci-cd](#ci-cd) (9 rules)
+- [ci-cd](#ci-cd) (10 rules)
 - [code-quality](#code-quality) (266 rules)
 - [code-quality > imports](#code-quality-imports) (4 rules)
 - [code-quality > regex](#code-quality-regex) (17 rules)
@@ -373,6 +373,7 @@
 | `ci-docker-gha-cache` | `docker/build-push-action` without `cache-from`/`cache-to: type=gha` rebuilds every layer from scratch on each run, burning CI minutes. | Add `cache-from: type=gha` and `cache-to: type=gha,mode=max` to the step's `with:` block. |
 | `ci-no-hardcoded-db-password` | POSTGRES_PASSWORD hard-coded in a workflow leaks into logs, forks, and git history. Even a throwaway CI password is a credential. | Reference a repository secret instead: `POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}`. |
 | `ci-no-plaintext-secrets` | Workflow `env:`/`with:` values whose key mentions password, token, secret, or api_key must not be literal strings — they leak into logs, forks and git history. | Reference the value via `${{ secrets.<NAME> }}` from repository or environment secrets. |
+| `ci-no-pr-target-head-checkout` | A `pull_request_target` workflow must not check out the pull request's head: the fork's code then runs with a write token and the repository secrets. | Split the workflow: a `pull_request` workflow builds and tests the fork's code without privileges and uploads artifacts, and a `workflow_run` workflow consumes those artifacts with the privileges. |
 | `ci-playwright-report-upload` | A workflow that runs Playwright but never uploads `playwright-report/` gives no way to debug failed E2E runs — traces, screenshots and videos are lost with the runner. | Add a step using `actions/upload-artifact@v4` that uploads `playwright-report/` with `if: failure()` (or `if: always()`). |
 | `ci-postgres-healthcheck` | A postgres service container with no `--health-cmd pg_isready` option lets downstream steps race the database startup and fail flakily. | Add `options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5` (or equivalent) to the service. |
 | `ci-setup-node-cache-enabled` | actions/setup-node without `cache:` re-downloads the npm registry on every run, wasting minutes and bandwidth. | Add `cache: 'npm'` (or 'pnpm'/'yarn') inside the step's `with:` block. |
