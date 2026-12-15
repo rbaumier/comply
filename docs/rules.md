@@ -2,11 +2,11 @@
 
 # comply rule catalog
 
-2104 rules across 153 categories.
+2106 rules across 153 categories.
 
 ## Categories
 
-- [accessibility](#accessibility) (48 rules)
+- [accessibility](#accessibility) (49 rules)
 - [accessibility > performance](#accessibility-performance) (2 rules)
 - [accessibility > ui](#accessibility-ui) (2 rules)
 - [api](#api) (8 rules)
@@ -183,6 +183,7 @@
 | `a11y-img-redundant-alt` | `alt` text should not contain redundant words like "image", "picture", or "photo". | Describe the image content instead of stating that it is an image. Remove words like "image", "picture", or "photo" from the `alt` attribute. |
 | `a11y-interactive-supports-focus` | Elements with interactive handlers and an interactive role must be focusable. | Add `tabIndex={0}` to elements that have `onClick`/`onKeyDown` and an interactive `role`. |
 | `a11y-label-has-associated-control` | `<label>` must have an associated control via `htmlFor` or by wrapping an input. | Add `htmlFor="input-id"` to the `<label>` or wrap an `<input>`, `<select>`, or `<textarea>` inside it. |
+| `a11y-live-region-always-rendered` | A live region (`aria-live`, `role="status"`/`"log"`) mounted conditionally or hidden is not announced by screen readers. | Keep the live region mounted (visually hidden with `sr-only` if needed) and change only its content. |
 | `a11y-media-has-caption` | Flag `<video>` and `<audio>` elements without `<track kind="captions">` children. | Add a `<track kind="captions" src="..." />` element inside `<video>` or `<audio>` to provide captions. |
 | `a11y-mouse-events-have-key-events` | Flag `onMouseOver` without `onFocus` and `onMouseOut` without `onBlur`. | Add `onFocus` alongside `onMouseOver` and `onBlur` alongside `onMouseOut` to ensure keyboard accessibility. |
 | `a11y-no-access-key` | Avoid using `accessKey` — it conflicts with screen reader keyboard shortcuts. | Remove the `accessKey` attribute. Provide alternative navigation methods instead. |
