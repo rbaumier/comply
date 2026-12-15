@@ -2,11 +2,11 @@
 
 use crate::diagnostic::Diagnostic;
 use crate::oxc_helpers::{
-    byte_offset_to_line_col, const_init, file_uses_fake_timers, is_use_fake_timers,
+    byte_offset_to_line_col, const_init, file_uses_fake_timers, runs_under_fake_timers,
 };
 use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
-use oxc_ast::ast::{Argument, BinaryOperator, CallExpression, Expression, Statement};
-use oxc_semantic::{AstNode, NodeId, Semantic};
+use oxc_ast::ast::{Argument, BinaryOperator, CallExpression, Expression};
+use oxc_semantic::{AstNode, Semantic};
 use std::sync::Arc;
 
 pub struct Check;
@@ -132,60 +132,6 @@ fn is_clock_read(expr: &Expression, semantic: &Semantic) -> bool {
     member.property.name == "now"
         && matches!(clock.name.as_str(), "Date" | "performance")
         && semantic.is_reference_to_global_variable(clock)
-}
-
-/// An enclosing scope's statement or hook enables fake timers.
-fn runs_under_fake_timers(node_id: NodeId, semantic: &Semantic) -> bool {
-    semantic
-        .nodes()
-        .ancestor_kinds(node_id)
-        .any(|kind| match kind {
-            AstKind::FunctionBody(body) => scope_enables_fake_timers(&body.statements),
-            AstKind::Program(program) => scope_enables_fake_timers(&program.body),
-            _ => false,
-        })
-}
-
-fn scope_enables_fake_timers(statements: &[Statement]) -> bool {
-    statements
-        .iter()
-        .filter_map(statement_call)
-        .any(|call| is_use_fake_timers(call) || is_fake_timer_hook(call))
-}
-
-/// `beforeEach(() => vi.useFakeTimers())`, likewise `beforeAll`.
-fn is_fake_timer_hook(call: &CallExpression) -> bool {
-    let Expression::Identifier(hook) = &call.callee else {
-        return false;
-    };
-    matches!(hook.name.as_str(), "beforeEach" | "beforeAll")
-        && call.arguments.iter().any(|argument| {
-            let statements = match argument
-                .as_expression()
-                .map(Expression::without_parentheses)
-            {
-                Some(Expression::ArrowFunctionExpression(arrow)) => &arrow.body.statements,
-                Some(Expression::FunctionExpression(function)) => match &function.body {
-                    Some(body) => &body.statements,
-                    None => return false,
-                },
-                _ => return false,
-            };
-            statements
-                .iter()
-                .filter_map(statement_call)
-                .any(is_use_fake_timers)
-        })
-}
-
-fn statement_call<'a>(statement: &'a Statement<'a>) -> Option<&'a CallExpression<'a>> {
-    let Statement::ExpressionStatement(statement) = statement else {
-        return None;
-    };
-    let Expression::CallExpression(call) = statement.expression.without_parentheses() else {
-        return None;
-    };
-    Some(call)
 }
 
 #[cfg(test)]
