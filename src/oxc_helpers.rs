@@ -4811,6 +4811,32 @@ pub fn resolves_to_import_from(
     import_source_of(id, semantic).is_some_and(|source| modules.contains(&source))
 }
 
+/// True when the tag is `<x.tag>` with `x` imported from a Motion module.
+#[must_use]
+pub fn is_motion_component(
+    opening: &oxc_ast::ast::JSXOpeningElement,
+    semantic: &oxc_semantic::Semantic,
+) -> bool {
+    use oxc_ast::ast::{JSXElementName, JSXMemberExpressionObject};
+
+    let JSXElementName::MemberExpression(tag) = &opening.name else {
+        return false;
+    };
+    let JSXMemberExpressionObject::IdentifierReference(factory) = &tag.object else {
+        return false;
+    };
+    resolves_to_import_from(
+        factory,
+        semantic,
+        &[
+            "framer-motion",
+            "motion/react",
+            "motion/react-client",
+            "motion/react-m",
+        ],
+    )
+}
+
 /// True when `expr` is a `Symbol(…)` or `Symbol.for(…)` call — the two
 /// expressions that mint a JS symbol.
 fn is_symbol_constructor_call(expr: &oxc_ast::ast::Expression) -> bool {

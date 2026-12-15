@@ -1,19 +1,10 @@
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::oxc_helpers::{byte_offset_to_line_col, resolves_to_import_from, span_contains};
+use crate::oxc_helpers::{byte_offset_to_line_col, is_motion_component, span_contains};
 use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
 use oxc_ast::ast::{
-    Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
-    JSXExpression, JSXMemberExpressionObject,
+    Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXExpression,
 };
 use std::sync::Arc;
-
-/// Modules exporting the `motion` / `m` component factories.
-const MOTION_MODULES: &[&str] = &[
-    "framer-motion",
-    "motion/react",
-    "motion/react-client",
-    "motion/react-m",
-];
 
 pub struct Check;
 
@@ -36,13 +27,7 @@ impl OxcCheck for Check {
         let AstKind::JSXOpeningElement(opening) = node.kind() else {
             return;
         };
-        let JSXElementName::MemberExpression(tag) = &opening.name else {
-            return;
-        };
-        let JSXMemberExpressionObject::IdentifierReference(factory) = &tag.object else {
-            return;
-        };
-        if !resolves_to_import_from(factory, semantic, MOTION_MODULES) {
+        if !is_motion_component(opening, semantic) {
             return;
         }
         let Some(value) = opening.attributes.iter().find_map(|item| match item {
