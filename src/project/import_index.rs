@@ -5628,8 +5628,8 @@ impl OxcPathResolver {
         // Fall through to oxc_resolver for node_modules / other resolution.
         let oxc = entry.map(|e| &e.oxc).or(self.fallback.as_ref())?;
         let importer_dir = importer.parent()?;
-        let resolved = oxc.resolve(importer_dir, specifier).ok()?;
-        let canonical = std::fs::canonicalize(resolved.path()).ok()?;
+        // oxc's default `symlinks: true` already returns the real path.
+        let canonical = oxc.resolve(importer_dir, specifier).ok()?.into_path_buf();
         known.contains(&canonical).then_some(canonical)
     }
 
@@ -9248,6 +9248,41 @@ mod tests {
         assert!(
             index.cycle_for(&paths[0]).is_some(),
             "a genuine value-import cycle must still be flagged"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_specifier_through_node_modules_symlink_resolves_to_indexed_source_issue_8723() {
+        let dir = TempDir::new().unwrap();
+        let pkg = dir.path().join("packages/real");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name": "linked", "main": "src/index.ts"}"#,
+        )
+        .unwrap();
+        fs::write(pkg.join("src/index.ts"), "export const x = 1;").unwrap();
+        fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(&pkg, dir.path().join("node_modules/linked")).unwrap();
+        fs::create_dir_all(dir.path().join("app")).unwrap();
+        fs::write(dir.path().join("app/a.ts"), "import { x } from 'linked';").unwrap();
+
+        let importer = SourceFile {
+            path: dir.path().join("app/a.ts"),
+            language: Language::Tsx,
+        };
+        let target = SourceFile {
+            path: pkg.join("src/index.ts"),
+            language: Language::Tsx,
+        };
+        let index = ImportIndex::build(&[&importer, &target]);
+
+        let imports = index.get_imports(&index.canonical(&importer.path));
+        let resolved = imports.iter().find(|i| i.local_name == "x").unwrap();
+        assert_eq!(
+            resolved.source_path.as_ref(),
+            Some(&std::fs::canonicalize(&target.path).unwrap()),
         );
     }
 }
