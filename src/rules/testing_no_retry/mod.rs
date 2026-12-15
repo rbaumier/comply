@@ -1,5 +1,7 @@
 mod oxc_typescript;
 
+pub(crate) use oxc_typescript::is_config_file;
+
 use crate::diagnostic::Severity;
 use crate::files::Language;
 use crate::rules::RuleDef;

@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2102 rules across 153 categories.
+2103 rules across 153 categories.
 
 ## Categories
 
@@ -143,7 +143,7 @@
 - [testing > jest](#testing-jest) (2 rules)
 - [testing > playwright](#testing-playwright) (2 rules)
 - [testing > testing-library](#testing-testing-library) (3 rules)
-- [testing > vitest](#testing-vitest) (7 rules)
+- [testing > vitest](#testing-vitest) (8 rules)
 - [type-safety](#type-safety) (1 rules)
 - [typescript](#typescript) (195 rules)
 - [typescript > async](#typescript-async) (5 rules)
@@ -2509,6 +2509,7 @@
 
 | Rule | Description | Remediation |
 |------|-------------|-------------|
+| `testing-no-workers-in-vitest-project` | No `maxWorkers` / `minWorkers` inside an inline Vitest project entry, where Vitest before 4 ignores them. | Vitest before 4 reads worker limits from the root config only, so the project runs with the root value. Move the limit to the root config, or run the project as a separate Vitest invocation. |
 | `vitest-no-commented-out-tests` | Commented-out `test(...)` / `it(...)` / `describe(...)` is dead code with mock value. | Delete the commented test, or move it back behind `.skip` if it's a known-failing case worth tracking. |
 | `vitest-no-disabled-tests` | Disabled tests (`xtest`, `xit`, `xdescribe`, `.skip`) silently erode coverage. | Re-enable the test, fix the underlying issue, or delete it if it's no longer relevant. |
 | `vitest-no-done-callback` | Vitest does not support the legacy Jest `done` callback — the test will silently never finish. | Return a Promise or mark the callback `async` and `await` the assertions. Drop the `done` parameter. |
