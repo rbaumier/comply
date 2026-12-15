@@ -59,9 +59,15 @@ impl GeneratedShapeIndex {
     /// types. `root` anchors the `origin` display paths; `None` leaves them
     /// absolute.
     pub fn build(candidates: &[PathBuf], globs: &[String], root: Option<&Path>) -> Self {
+        // A malformed pattern matches nothing, as in `matches_any_glob`.
+        let matchers: Vec<globset::GlobMatcher> = globs
+            .iter()
+            .filter_map(|pattern| globset::Glob::new(pattern).ok())
+            .map(|glob| glob.compile_matcher())
+            .collect();
         let mut generated: Vec<&PathBuf> = candidates
             .iter()
-            .filter(|path| is_generated_output(path, globs))
+            .filter(|path| is_generated_output(path, &matchers))
             .collect();
         // Two candidate sources (the linted set and the declaration-file walk)
         // can name the same file, and their order is the walk's, not the disk's.
@@ -118,12 +124,11 @@ impl GeneratedShapeIndex {
 /// `openapi-ts.config.ts` sits under a `**/openapi*.ts` glob — and reading a
 /// config's option types as a contract would put every project's `Options` type
 /// up for redeclaration.
-fn is_generated_output(path: &Path, globs: &[String]) -> bool {
+fn is_generated_output(path: &Path, globs: &[globset::GlobMatcher]) -> bool {
     if crate::rules::path_utils::is_config_file(path) {
         return false;
     }
-    crate::rules::path_utils::matches_any_glob(path, globs)
-        || crate::rules::file_ctx::is_generated_path(path)
+    globs.iter().any(|glob| glob.is_match(path)) || crate::rules::file_ctx::is_generated_path(path)
 }
 
 /// `path` relative to `root`, or the path itself when it does not sit under it.
@@ -383,6 +388,21 @@ mod tests {
         let path = dir.path().join("api.generated.ts");
         std::fs::write(&path, "export interface User { id: string; email: string }").unwrap();
         let index = GeneratedShapeIndex::build(&[path], &[], Some(dir.path()));
+        assert!(index.covering(&field_set(&["id", "email"])).is_some());
+    }
+
+    /// A malformed glob drops only itself; the valid one beside it still
+    /// selects the file.
+    #[test]
+    fn indexes_with_a_malformed_glob_beside_a_valid_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("schema.ts");
+        std::fs::write(&path, "export interface User { id: string; email: string }").unwrap();
+        let index = GeneratedShapeIndex::build(
+            &[path],
+            &["[".to_string(), "**/schema.ts".to_string()],
+            Some(dir.path()),
+        );
         assert!(index.covering(&field_set(&["id", "email"])).is_some());
     }
 }
