@@ -209,10 +209,86 @@ pub fn file_uses_fake_timers(source: &str) -> bool {
 
 /// True when `call` is `vi.useFakeTimers()` or `jest.useFakeTimers()`.
 pub fn is_use_fake_timers(call: &oxc_ast::ast::CallExpression) -> bool {
+    timer_api_method(call) == Some("useFakeTimers")
+}
+
+/// `method` of a `vi.<method>(..)` or `jest.<method>(..)` call.
+fn timer_api_method<'a>(call: &'a oxc_ast::ast::CallExpression) -> Option<&'a str> {
     use oxc_ast::ast::Expression;
-    let Expression::StaticMemberExpression(member) = &call.callee else { return false };
-    let Expression::Identifier(obj) = &member.object else { return false };
-    matches!(obj.name.as_str(), "vi" | "jest") && member.property.name.as_str() == "useFakeTimers"
+    let Expression::StaticMemberExpression(member) = &call.callee else {
+        return None;
+    };
+    let Expression::Identifier(obj) = &member.object else {
+        return None;
+    };
+    matches!(obj.name.as_str(), "vi" | "jest").then_some(member.property.name.as_str())
+}
+
+/// True when an enclosing scope of `node_id`, or a `beforeEach`/`beforeAll`
+/// of that scope, calls `useFakeTimers()` or `setSystemTime()` directly.
+pub fn runs_under_fake_timers(node_id: oxc_semantic::NodeId, semantic: &Semantic) -> bool {
+    use oxc_ast::AstKind;
+    semantic
+        .nodes()
+        .ancestor_kinds(node_id)
+        .any(|kind| match kind {
+            AstKind::FunctionBody(body) => scope_enables_fake_timers(&body.statements),
+            AstKind::Program(program) => scope_enables_fake_timers(&program.body),
+            _ => false,
+        })
+}
+
+fn scope_enables_fake_timers(statements: &[oxc_ast::ast::Statement]) -> bool {
+    statements
+        .iter()
+        .filter_map(statement_call)
+        .any(|call| fakes_the_clock(call) || is_fake_timer_hook(call))
+}
+
+fn fakes_the_clock(call: &oxc_ast::ast::CallExpression) -> bool {
+    matches!(
+        timer_api_method(call),
+        Some("useFakeTimers" | "setSystemTime")
+    )
+}
+
+/// `beforeEach(() => vi.useFakeTimers())`, likewise `beforeAll`.
+fn is_fake_timer_hook(call: &oxc_ast::ast::CallExpression) -> bool {
+    use oxc_ast::ast::Expression;
+    let Expression::Identifier(hook) = &call.callee else {
+        return false;
+    };
+    matches!(hook.name.as_str(), "beforeEach" | "beforeAll")
+        && call.arguments.iter().any(|argument| {
+            let statements = match argument
+                .as_expression()
+                .map(Expression::without_parentheses)
+            {
+                Some(Expression::ArrowFunctionExpression(arrow)) => &arrow.body.statements,
+                Some(Expression::FunctionExpression(function)) => match &function.body {
+                    Some(body) => &body.statements,
+                    None => return false,
+                },
+                _ => return false,
+            };
+            statements
+                .iter()
+                .filter_map(statement_call)
+                .any(fakes_the_clock)
+        })
+}
+
+fn statement_call<'a>(
+    statement: &'a oxc_ast::ast::Statement<'a>,
+) -> Option<&'a oxc_ast::ast::CallExpression<'a>> {
+    use oxc_ast::ast::{Expression, Statement};
+    let Statement::ExpressionStatement(statement) = statement else {
+        return None;
+    };
+    let Expression::CallExpression(call) = statement.expression.without_parentheses() else {
+        return None;
+    };
+    Some(call)
 }
 
 /// Collect every property key destructured from a `<expr>.groups` object

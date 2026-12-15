@@ -2,7 +2,7 @@
 //!
 //! The delta may come through a same-file `const`.
 //! Exempt: lower bounds, benchmarks, non-test files.
-//! Exempt: scopes or hooks calling `useFakeTimers()` directly.
+//! Exempt: scopes or hooks calling `useFakeTimers()` or `setSystemTime()` directly.
 
 mod oxc_typescript;
 
