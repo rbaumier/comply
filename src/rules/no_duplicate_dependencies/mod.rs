@@ -1,5 +1,5 @@
 mod semver_range;
-mod text;
+pub(crate) mod text;
 use crate::diagnostic::Severity;
 use crate::files::Language;
 use crate::rules::RuleDef;
