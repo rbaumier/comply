@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2107 rules across 153 categories.
+2108 rules across 153 categories.
 
 ## Categories
 
@@ -151,7 +151,7 @@
 - [typescript > jsdoc](#typescript-jsdoc) (2 rules)
 - [typescript > security](#typescript-security) (1 rules)
 - [typescript > type-aware](#typescript-type-aware) (79 rules)
-- [ui](#ui) (28 rules)
+- [ui](#ui) (29 rules)
 - [vue](#vue) (67 rules)
 - [vue > security](#vue-security) (4 rules)
 - [xstate](#xstate) (14 rules)
@@ -2866,6 +2866,7 @@
 | `ui-no-scale-from-zero` | Inline `transform: scale(0)` causes subpixel rendering blur and makes elements appear from nowhere. | Use `scale(0.95)` with `opacity: 0` for a smoother, more natural entrance. |
 | `ui-no-scroll-trigger-markers-prod` | `markers: true` in a ScrollTrigger config ships debug overlays to production. | Gate it: `markers: process.env.NODE_ENV !== "production"`. |
 | `ui-no-side-tab-border` | `borderLeft` / `borderRight` alongside a `borderBottom` indicator on a tab — the side borders compete with the active-tab affordance. | Drop the side borders and keep only the `borderBottom` (or use a dedicated active-state indicator). |
+| `ui-no-submit-disabled-until-valid` | A submit button disabled by the form library's `isValid` flag gives users a dead button and never shows which field blocks them. | Keep the submit button enabled, validate on submit, and focus or announce the first error. |
 | `ui-no-tiny-text` | Inline `fontSize` below 12px — too small for comfortable reading. | Use a fontSize of at least 12px, or rely on a typography scale defined in your design system. |
 | `ui-no-transition-all` | Using `transition: all` animates every changed property, causing jank and unintended motion. | List properties explicitly: `transition: transform 200ms, opacity 200ms;`. |
 | `ui-no-wide-letter-spacing` | Inline `letterSpacing` above 0.05em — hurts readability. | Keep `letterSpacing` at or below 0.05em for body text. Reserve wider tracking for short uppercase headings only. |
