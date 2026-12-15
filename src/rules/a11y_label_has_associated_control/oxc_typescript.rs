@@ -4,31 +4,24 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::oxc_helpers::byte_offset_to_line_col;
 use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
 use oxc_ast::ast::{
-    JSXAttributeItem, JSXAttributeName, JSXChild, JSXElement, JSXElementName,
+    JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement, JSXElementName,
+    JSXOpeningElement,
 };
+use oxc_span::{GetSpan, Span};
 use std::sync::Arc;
 
 pub struct Check;
 
-/// True if `tag` is a JSX tag that resolves to a form control or to a
-/// component likely wrapping one.
+/// True for a native control or a possible wrapper.
 fn tag_is_form_control_candidate(tag: &str) -> bool {
-    // Native form controls.
     if matches!(tag, "input" | "select" | "textarea" | "button") {
         return true;
     }
-    // Capitalised identifier — a component. We cannot see inside it, so
-    // we trust the author: a `<label>` that wraps a component is a
-    // deliberate implicit-association pattern (Base UI Radio, Checkbox,
-    // Switch, custom Input wrappers, …).
+    // A wrapped component is deliberate implicit association (Base UI Radio).
     tag.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
-/// Walks the children of a `<label>` element, looking for a descendant
-/// that is (or is likely to wrap) a form control. Implicit association
-/// — control as descendant of `<label>` — is fully spec-compliant per
-/// the HTML and WAI-ARIA specs and is the canonical pattern for custom
-/// radio / checkbox / switch widgets.
+/// True when a label descendant is a control candidate.
 fn label_wraps_form_control<'a>(element: &'a JSXElement<'a>) -> bool {
     element
         .children
@@ -85,25 +78,30 @@ impl OxcCheck for Check {
             return;
         }
 
-        let has_for = opening.attributes.iter().any(|attr_item| {
+        let html_for = opening.attributes.iter().find_map(|attr_item| {
             let JSXAttributeItem::Attribute(attr) = attr_item else {
-                return false;
+                return None;
             };
             let JSXAttributeName::Identifier(name_ident) = &attr.name else {
-                return false;
+                return None;
             };
-            matches!(name_ident.name.as_str(), "htmlFor" | "for")
+            matches!(name_ident.name.as_str(), "htmlFor" | "for").then_some(attr)
         });
 
-        if has_for {
+        if let Some(attr) = html_for {
+            if let Some(JSXAttributeValue::StringLiteral(target)) = &attr.value
+                && dangling_html_for(target.value.as_str(), component_span(node, semantic), semantic)
+            {
+                let message = format!(
+                    "`<label htmlFor=\"{}\">` names no `id` rendered in this component.",
+                    target.value
+                );
+                report(ctx, opening.span.start, message, diagnostics);
+            }
             return;
         }
 
-        // Implicit association via descendant form control is also valid.
-        // Walk up to the enclosing JSXElement so we can see this label's
-        // children — JSXOpeningElement itself has no children handle.
-        // The FIRST JSXElement ancestor of a JSXOpeningElement is always
-        // the element this opening belongs to.
+        // The first `JSXElement` ancestor owns this label's children.
         for ancestor in semantic.nodes().ancestors(node.id()) {
             if let AstKind::JSXElement(element) = ancestor.kind() {
                 if label_wraps_form_control(element) {
@@ -113,19 +111,96 @@ impl OxcCheck for Check {
             }
         }
 
-        let (line, column) =
-            byte_offset_to_line_col(ctx.source, opening.span.start as usize);
-        diagnostics.push(Diagnostic {
-            path: Arc::clone(&ctx.path_arc),
-            line,
-            column,
-            rule_id: super::META.id.into(),
-            message: "`<label>` is missing `htmlFor` — associate it with a form control."
-                .into(),
-            severity: Severity::Error,
-            span: None,
-        });
+        report(
+            ctx,
+            opening.span.start,
+            "`<label>` is missing `htmlFor` — associate it with a form control.".into(),
+            diagnostics,
+        );
     }
+}
+
+fn report(ctx: &CheckCtx, offset: u32, message: String, diagnostics: &mut Vec<Diagnostic>) {
+    let (line, column) = byte_offset_to_line_col(ctx.source, offset as usize);
+    diagnostics.push(Diagnostic {
+        path: Arc::clone(&ctx.path_arc),
+        line,
+        column,
+        rule_id: super::META.id.into(),
+        message,
+        severity: Severity::Error,
+        span: None,
+    });
+}
+
+/// The outermost enclosing function's span, else the whole file.
+fn component_span(node: &oxc_semantic::AstNode<'_>, semantic: &oxc_semantic::Semantic<'_>) -> Span {
+    semantic
+        .nodes()
+        .ancestors(node.id())
+        .filter_map(|ancestor| match ancestor.kind() {
+            AstKind::Function(function) => Some(function.span),
+            AstKind::ArrowFunctionExpression(arrow) => Some(arrow.span),
+            _ => None,
+        })
+        .last()
+        .unwrap_or(Span::new(0, u32::MAX))
+}
+
+/// Whether a literal `id` equals `value`. `None` when unknowable.
+fn literal_id_equals(opening: &JSXOpeningElement<'_>, value: &str) -> Option<bool> {
+    opening.attributes.iter().try_fold(false, |is_equal, attribute_item| {
+        let JSXAttributeItem::Attribute(attr) = attribute_item else {
+            return None;
+        };
+        if !matches!(&attr.name, JSXAttributeName::Identifier(name) if name.name == "id") {
+            return Some(is_equal);
+        }
+        let Some(JSXAttributeValue::StringLiteral(id)) = &attr.value else {
+            return None;
+        };
+        Some(is_equal || id.value == value)
+    })
+}
+
+fn has_expression_child(children: &[JSXChild<'_>]) -> bool {
+    children
+        .iter()
+        .any(|child| matches!(child, JSXChild::ExpressionContainer(_)))
+}
+
+/// True when `scope` has a control but no `id == value`.
+/// Components, spreads, dynamic ids and expression children answer false.
+fn dangling_html_for(value: &str, scope: Span, semantic: &oxc_semantic::Semantic<'_>) -> bool {
+    let mut has_control = false;
+    let mut has_matching_id = false;
+    let in_scope = semantic
+        .nodes()
+        .iter()
+        .filter(|node| scope.contains_inclusive(node.kind().span()));
+    for node in in_scope {
+        match node.kind() {
+            AstKind::JSXElement(element) if has_expression_child(&element.children) => return false,
+            AstKind::JSXFragment(fragment) if has_expression_child(&fragment.children) => {
+                return false;
+            }
+            AstKind::JSXOpeningElement(opening) => {
+                let JSXElementName::Identifier(tag) = &opening.name else {
+                    return false;
+                };
+                has_control |= matches!(
+                    tag.name.as_str(),
+                    "input" | "select" | "textarea" | "button" | "meter" | "output" | "progress"
+                );
+                let Some(is_equal) = literal_id_equals(opening, value) else {
+                    return false;
+                };
+                has_matching_id |= is_equal;
+            }
+            _ => {}
+        }
+    }
+    has_control && !has_matching_id
 }
 
 #[cfg(test)]
