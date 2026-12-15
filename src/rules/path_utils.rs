@@ -541,10 +541,9 @@ pub fn is_benchmark_path(path: &Path) -> bool {
     stem == "bench" || stem == "benchmark" || stem.ends_with("_bench") || stem.ends_with("-bench")
 }
 
-/// Top-level directory names that hold CLI tools, build/automation scripts, and
-/// benchmark harnesses run directly (by Node, a build runner, or a shell),
-/// never `import`-ed as library modules. Matched only at the project root, so a
-/// nested `src/scripts/` library helper does not qualify.
+/// Top-level dirs of scripts run directly, never imported.
+/// Matched only at the project root, unlike `src/scripts/`.
+/// `.github/` and `.circleci/` hold scripts and actions CI runs.
 const TOP_LEVEL_SCRIPT_DIRS: &[&str] = &[
     "scripts",
     "bin",
@@ -553,6 +552,8 @@ const TOP_LEVEL_SCRIPT_DIRS: &[&str] = &[
     "example-apps",
     "benchmark",
     "benchmarks",
+    ".github",
+    ".circleci",
 ];
 
 /// True when `path` lives under a top-level CLI/automation entry directory of
