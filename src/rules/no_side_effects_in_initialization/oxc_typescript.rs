@@ -195,11 +195,10 @@
 //!   scripts never invoke is still flagged;
 //! - files under a top-level CLI/automation entry directory reported by
 //!   `is_top_level_script_dir_path` (`scripts/`, `bin/`, `tools/`, `examples/`,
-//!   `example-apps/`, `benchmark/`, `benchmarks/` at the project root). These
-//!   are build tools and automation scripts run directly by Node or a build
-//!   runner, never `import`-ed as library modules, so their top-level inline
-//!   execution is the entry point's purpose. A nested `src/scripts/` library
-//!   module is still flagged;
+//!   `example-apps/`, `benchmark/`, `benchmarks/`, `.github/`, `.circleci/`
+//!   at the project root). Node or CI runs them, never `import`.
+//!   Top-level execution is their purpose.
+//!   A nested `src/scripts/` module is still flagged.
 //! - framework entry points reported by `is_framework_entry_point`;
 //! - TanStack Start entry files (`app/{client,router,server}.{ts,tsx}` or
 //!   `src/app/…`) when the `tanstack-router` framework is detected;
