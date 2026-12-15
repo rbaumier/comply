@@ -3,6 +3,8 @@
 mod oxc_typescript;
 #[cfg(test)]
 mod react;
+#[cfg(test)]
+mod tests;
 mod vue;
 
 use crate::diagnostic::Severity;
@@ -13,8 +15,8 @@ use crate::rules::meta::RuleMeta;
 
 pub const META: RuleMeta = RuleMeta {
     id: "a11y-label-has-associated-control",
-    description: "`<label>` must have an associated control via `htmlFor` or by wrapping an input.",
-    remediation: "Add `htmlFor=\"input-id\"` to the `<label>` or wrap an `<input>`, `<select>`, or `<textarea>` inside it.",
+    description: "`<label>` must have an associated control via `htmlFor` or by wrapping an input; a literal `htmlFor` must match an `id` rendered in the same component.",
+    remediation: "Add `htmlFor=\"input-id\"` matching the control's `id`, or wrap an `<input>`, `<select>`, or `<textarea>` inside the `<label>`.",
     severity: Severity::Error,
     doc_url: None,
     categories: &["accessibility"],
