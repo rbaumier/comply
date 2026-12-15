@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2099 rules across 153 categories.
+2100 rules across 153 categories.
 
 ## Categories
 
@@ -139,7 +139,7 @@
 - [tanstack-query](#tanstack-query) (17 rules)
 - [tanstack-start](#tanstack-start) (11 rules)
 - [tanstack-start > security](#tanstack-start-security) (3 rules)
-- [testing](#testing) (93 rules)
+- [testing](#testing) (94 rules)
 - [testing > jest](#testing-jest) (2 rules)
 - [testing > playwright](#testing-playwright) (2 rules)
 - [testing > testing-library](#testing-testing-library) (3 rules)
@@ -2457,6 +2457,7 @@
 | `require-hook` | Side effects at the top level of a test file run once at import time instead of inside a hook — tests cannot reset that state. | Move side effects into beforeEach/beforeAll hooks |
 | `require-to-throw-message` | Require an expected error message argument on `.toThrow()` / `.toThrowError()`. | Provide expected error message to toThrow() |
 | `test-check-exception` | `.toThrow()` without specifying what to check. | Specify the expected error: `.toThrow(TypeError)`, `.toThrow('message')`, or `.toThrow(/regex/)`. Bare `.toThrow()` passes for any error, hiding bugs. |
+| `testing-no-cold-start-in-test` | No browser, Miniflare, wrangler dev server or killed child process started inside an `it` / `test` body. | Each test pays the runtime's multi-second startup, so the suite slows down and times out under load. Start the runtime once in `beforeAll` or global setup and share it across the tests. |
 | `testing-no-concurrent-without-context-expect` | test.concurrent must destructure { expect } from the test context — the module-level expect is not scoped per concurrent test. | Destructure expect from the test context: test.concurrent('...', ({ expect }) => { ... }) |
 | `testing-no-conditional-assertion` | Assertions gated by if, &&, \|\|, ??, a statement ternary or a catch clause silently skip when that branch does not run — the test passes but checks nothing. | Make the assertion unconditional. If the branch depends on input, split into separate tests or use expect.soft / describe.each. |
 | `testing-no-elapsed-time-bound` | No upper bound on measured wall-clock time inside JS/TS tests. | A wall-clock budget fails on a loaded CI machine. Assert the order of events or count the steps taken, drive time with fake timers, or keep a margin wide enough to catch only a pathological slowdown. |
