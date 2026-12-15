@@ -558,7 +558,7 @@ mod tests {
     fn no_clones_panics_naming_missing_key() {
         let raw: ComplyToml = toml::from_str("[rules.no-clones]\nmin_tokens = 100\n").unwrap();
         let cfg = Config::from_raw(raw).unwrap();
-        let _ = crate::clone_detection::lint_files(&[], &cfg);
+        let _ = crate::clone_detection::lint_files(&[], &cfg, None);
     }
 
     #[test]
