@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2109 rules across 153 categories.
+2110 rules across 153 categories.
 
 ## Categories
 
@@ -151,7 +151,7 @@
 - [typescript > jsdoc](#typescript-jsdoc) (2 rules)
 - [typescript > security](#typescript-security) (1 rules)
 - [typescript > type-aware](#typescript-type-aware) (79 rules)
-- [ui](#ui) (30 rules)
+- [ui](#ui) (31 rules)
 - [vue](#vue) (67 rules)
 - [vue > security](#vue-security) (4 rules)
 - [xstate](#xstate) (14 rules)
@@ -2852,6 +2852,7 @@
 | `ui-concentric-border-radius` | A child with `border-radius` inside a rounded + padded parent should use `calc(parent-radius - parent-padding)`. | Express the child radius via `calc(var(--radius) - var(--padding))` to stay concentric. |
 | `ui-exit-duration-shorter-enter` | The `exit` transition of a `motion.*` component should be at most as long as the enter transition. | Lower the exit `duration` (or raise the enter `duration`) so the element dismisses as fast as or faster than it appears. |
 | `ui-hover-gated-media-query` | `:hover` rules that move/transform should be gated by `@media (hover: hover) and (pointer: fine)`. | Wrap the `:hover { transform/scale … }` declaration in `@media (hover: hover) and (pointer: fine) { ... }`. |
+| `ui-no-constant-layout-id-in-map` | A Motion element rendered for every item of a `.map()` has a constant `layoutId`, so all items share one layout identity. | Derive the `layoutId` from the item (`` `card-${item.id}` ``), or render the element conditionally so one instance is alive at a time. |
 | `ui-no-dark-mode-glow` | Colored box-shadow glow on a dark background — prefer subtle neutral shadows. | Use a neutral shadow (e.g. `rgba(0,0,0,0.3)`) or a very subtle tinted shadow instead of a bright glow effect. |
 | `ui-no-display-none-exit` | `display: none` can't be animated; a class/state that toggles it blocks the exit transition. | Pair `display: none` with `opacity: 0` and `transform: translate...` (or use `visibility`) so the exit can be animated. |
 | `ui-no-gradient-text` | Gradient text (`background-clip: text` + gradient) is hard to read and often inaccessible. | Use a solid text color for readability. If the gradient is essential for branding, ensure WCAG contrast ratio is met. |
