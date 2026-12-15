@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2108 rules across 153 categories.
+2109 rules across 153 categories.
 
 ## Categories
 
@@ -151,7 +151,7 @@
 - [typescript > jsdoc](#typescript-jsdoc) (2 rules)
 - [typescript > security](#typescript-security) (1 rules)
 - [typescript > type-aware](#typescript-type-aware) (79 rules)
-- [ui](#ui) (29 rules)
+- [ui](#ui) (30 rules)
 - [vue](#vue) (67 rules)
 - [vue > security](#vue-security) (4 rules)
 - [xstate](#xstate) (14 rules)
@@ -2846,6 +2846,7 @@
 | Rule | Description | Remediation |
 |------|-------------|-------------|
 | `ui-animate-presence-requires-exit` | `<motion.*>` rendered inside `<AnimatePresence>` must define an `exit` prop to animate on unmount. | Add `exit={{ ... }}` that mirrors the `initial` prop so the component animates out. |
+| `ui-animate-presence-requires-key` | Direct children of `<AnimatePresence>` with siblings or swapped branches must carry a `key`. | Give each such child a distinct `key` (e.g. `key="step-1"`) so AnimatePresence sees the change and plays the `exit` animation. |
 | `ui-animate-transform-opacity-only` | Animations should only target `transform` and `opacity`; other properties trigger layout/paint. | Animate `transform` instead. Use `translate()` in place of top/left/right/bottom and of margin/padding offsets. Use `scale()` with a matching `transform-origin` in place of width/height. A collapse that must reflow its siblings has no `transform`/`opacity` form. Animate `grid-template-rows` from `0fr` to `1fr`, or `height` under `interpolate-size: allow-keywords`. |
 | `ui-antialiased-on-root` | The root element should set `-webkit-font-smoothing: antialiased` for crisp text on macOS/iOS. | Add `-webkit-font-smoothing: antialiased;` to `html`, `body`, or `:root`. |
 | `ui-concentric-border-radius` | A child with `border-radius` inside a rounded + padded parent should use `calc(parent-radius - parent-padding)`. | Express the child radius via `calc(var(--radius) - var(--padding))` to stay concentric. |
