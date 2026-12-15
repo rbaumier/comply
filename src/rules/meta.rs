@@ -61,13 +61,14 @@ impl RuleMeta {
         config.is_rule_enabled(self.id, path) && self.applies_to_file(file_ctx)
     }
 
-    /// Directory-skip check only (no `is_rule_enabled`).
+    /// Path check only (no `is_rule_enabled`).
     ///
     /// Use this only when `is_rule_enabled` has already been checked (e.g. the
     /// oxc fast path that pre-computes config-enabled flags once per run).
     pub fn applies_to_file(&self, file_ctx: &FileCtx) -> bool {
         (!self.skip_in_test_dir || !file_ctx.path_segments.in_test_dir)
             && (!self.skip_in_relaxed_dir || !file_ctx.path_segments.is_relaxed_dir)
+            && (!self.categories.contains(&"ci-cd") || file_ctx.path_segments.is_ci_config)
     }
 }
 

@@ -100,6 +100,9 @@ pub struct PathSegments {
     /// rule exempts them. Segment match. See
     /// [`crate::rules::path_utils::is_migration_dir_path`].
     pub in_migration_dir: bool,
+    /// A CI pipeline config, the only files `ci-cd` rules read.
+    /// See [`crate::rules::path_utils::is_ci_config_path`].
+    pub is_ci_config: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -764,6 +767,7 @@ pub(crate) fn scan_path(path: &Path) -> PathSegments {
         is_linter_spec_fixture: crate::rules::path_utils::is_linter_spec_fixture(path),
         is_type_test_file: crate::rules::path_utils::is_type_test_file(path),
         in_migration_dir: crate::rules::path_utils::is_migration_dir_path(path),
+        is_ci_config: crate::rules::path_utils::is_ci_config_path(path),
     }
 }
 

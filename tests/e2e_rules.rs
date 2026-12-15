@@ -294,3 +294,193 @@ fn distinct_else_if_conditions_report_no_duplicate() {
         "declare const a: boolean;\ndeclare const b: boolean;\nif (a) {\n} else if (b) {\n}\n";
     assert!(duplicate_condition_findings(source).is_empty());
 }
+
+/// The issue #8254 workflow, its `ci-cd` findings spread over seven lines.
+const R149_WORKFLOW: &str = "\
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ghp_abcdef1234567890
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: hunter2
+    steps:
+      - uses: actions/checkout@main
+      - uses: actions/setup-node@v4
+      - run: npm install
+";
+
+/// Writes `content` at `rel` under `root`, creating its parent dirs.
+fn write_at(root: &std::path::Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+/// The `--json` findings of comply run on `target` from `cwd`.
+fn comply_json(cwd: &std::path::Path, target: &std::path::Path) -> Vec<serde_json::Value> {
+    let output = common::comply()
+        .current_dir(cwd)
+        .arg(target)
+        .arg("--json")
+        .output()
+        .unwrap();
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// `(ruleId, line, column)` of each finding on `file`.
+/// Keeps only rule ids starting with `rule_prefix`.
+fn findings_on(
+    report: &[serde_json::Value],
+    file: &str,
+    rule_prefix: &str,
+) -> std::collections::BTreeSet<(String, u64, u64)> {
+    report
+        .iter()
+        .filter(|f| std::path::Path::new(f["path"].as_str().unwrap()).ends_with(file))
+        .filter_map(|f| {
+            let rule = f["ruleId"].as_str().unwrap();
+            rule.starts_with(rule_prefix).then(|| {
+                (
+                    rule.to_owned(),
+                    f["line"].as_u64().unwrap(),
+                    f["column"].as_u64().unwrap(),
+                )
+            })
+        })
+        .collect()
+}
+
+/// The rule ids of `findings`.
+fn rule_ids(findings: &std::collections::BTreeSet<(String, u64, u64)>) -> Vec<&str> {
+    let mut ids: Vec<&str> = findings.iter().map(|(rule, _, _)| rule.as_str()).collect();
+    ids.dedup();
+    ids
+}
+
+#[test]
+fn ci_rules_fire_on_discovered_ci_configs() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let workflow = format!(
+        "{R149_WORKFLOW}      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-cache
+      - uses: docker/build-push-action@v5
+        with:
+          push: true
+          tags: app:latest
+      - run: npx playwright test
+"
+    );
+    write_at(dir.path(), ".github/workflows/ci.yml", &workflow);
+    write_at(dir.path(), ".gitlab-ci.yml", R149_WORKFLOW);
+    write_at(dir.path(), ".circleci/config.yml", R149_WORKFLOW);
+
+    let report = comply_json(dir.path(), dir.path());
+
+    assert_eq!(
+        rule_ids(&findings_on(&report, ".github/workflows/ci.yml", "ci-")),
+        [
+            "ci-cache-key-includes-lockfile",
+            "ci-checkout-action-pinned",
+            "ci-docker-gha-cache",
+            "ci-no-hardcoded-db-password",
+            "ci-no-plaintext-secrets",
+            "ci-playwright-report-upload",
+            "ci-postgres-healthcheck",
+            "ci-setup-node-cache-enabled",
+            "ci-use-npm-ci",
+        ]
+    );
+    let on_gitlab = findings_on(&report, ".gitlab-ci.yml", "ci-");
+    assert_eq!(
+        rule_ids(&on_gitlab),
+        [
+            "ci-checkout-action-pinned",
+            "ci-no-hardcoded-db-password",
+            "ci-no-plaintext-secrets",
+            "ci-postgres-healthcheck",
+            "ci-setup-node-cache-enabled",
+            "ci-use-npm-ci",
+        ]
+    );
+    assert_eq!(
+        on_gitlab,
+        findings_on(&report, ".circleci/config.yml", "ci-")
+    );
+}
+
+#[test]
+fn ci_findings_match_between_root_workflow_dir_and_cwd_scans() {
+    let dir = tempfile::TempDir::new().unwrap();
+    write_at(dir.path(), ".github/workflows/ci.yml", R149_WORKFLOW);
+    let workflows = dir.path().join(".github/workflows");
+
+    let from_root = findings_on(&comply_json(dir.path(), dir.path()), "ci.yml", "ci-");
+    let from_dir = findings_on(&comply_json(dir.path(), &workflows), "ci.yml", "ci-");
+    let from_cwd = findings_on(
+        &comply_json(&workflows, std::path::Path::new(".")),
+        "ci.yml",
+        "ci-",
+    );
+
+    assert!(
+        !from_root.is_empty(),
+        "no ci-cd finding on the discovered workflow"
+    );
+    assert_eq!(from_root, from_dir);
+    assert_eq!(from_root, from_cwd);
+}
+
+#[test]
+fn ci_rules_stay_silent_outside_ci_config_files() {
+    let dir = tempfile::TempDir::new().unwrap();
+    write_at(
+        dir.path(),
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\npackages:\n  js-tokens@4.0.0:\n    resolution: {integrity: sha512-x}\n",
+    );
+    write_at(
+        dir.path(),
+        "docker-compose.yml",
+        "services:\n  db:\n    image: postgres:16\n    environment:\n      POSTGRES_PASSWORD: hunter2\n",
+    );
+    for rel in [
+        "visible-ci.yml",
+        ".github/dependabot.yml",
+        ".github/actions/setup/action.yml",
+    ] {
+        write_at(dir.path(), rel, R149_WORKFLOW);
+    }
+
+    let report = comply_json(dir.path(), dir.path());
+
+    assert!(
+        report
+            .iter()
+            .all(|f| !f["ruleId"].as_str().unwrap().starts_with("ci-")),
+        "ci-cd finding outside a CI config: {report:?}"
+    );
+}
+
+#[test]
+fn github_scripts_get_the_diagnostics_of_a_visible_dir() {
+    let dir = tempfile::TempDir::new().unwrap();
+    for rel in [".github/scripts/a.mjs", "tools/scripts/a.mjs"] {
+        write_at(dir.path(), rel, "console.log(process.env.X);\n");
+    }
+
+    let report = comply_json(dir.path(), dir.path());
+
+    let hidden = findings_on(&report, ".github/scripts/a.mjs", "");
+    assert!(
+        !hidden.is_empty(),
+        "no finding on the .github script: {report:?}"
+    );
+    assert_eq!(hidden, findings_on(&report, "tools/scripts/a.mjs", ""));
+}
