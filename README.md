@@ -192,6 +192,7 @@ comply --last-commit          # files changed in the last commit
 comply --commit <sha>         # files changed in a specific commit
 comply --range <from> <to>    # files changed between two commits
 comply --working-tree --diff-only   # restrict findings to changed lines only
+comply --range <from> <to> <dir>    # scan modes run git in <dir> (default: cwd)
 ```
 
 ### Common flags

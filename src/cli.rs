@@ -73,7 +73,8 @@ pub struct Cli {
     #[arg(long, conflicts_with_all = ["should_emit_json", "fix"])]
     pub tui: bool,
 
-    /// Path to lint (default: current directory).
+    /// Path to lint (default: current directory). With a git scan mode, the
+    /// directory whose repository git diffs.
     pub path: Option<PathBuf>,
 }
 

@@ -379,6 +379,41 @@ fn diff_only_survives_a_non_utf8_file_in_the_diff_issue_8502() {
 }
 
 #[test]
+fn range_scan_diffs_the_repository_at_the_given_path() {
+    // `comply --range A B <dir>` from another repository's checkout used to
+    // diff the cwd's repository: an empty diff there printed `[]`, a clean
+    // verdict for a commit that violates rules.
+    let target = TempDir::new().unwrap();
+    let root = target.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(root.join("a.ts"), "export const one = 1;\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    fs::write(
+        root.join("a.ts"),
+        "export const one = 1;\nexport const two = a ? b ? 1 : 2 : 3;\n",
+    )
+    .unwrap();
+    git(root, &["commit", "-qam", "nested ternary"]);
+
+    let elsewhere = TempDir::new().unwrap();
+    git(elsewhere.path(), &["init", "-q"]);
+    git(elsewhere.path(), &["config", "user.email", "t@example.com"]);
+    git(elsewhere.path(), &["config", "user.name", "t"]);
+    git(elsewhere.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
+    git(elsewhere.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+
+    common::comply()
+        .current_dir(elsewhere.path())
+        .args(["--range", "HEAD~1", "HEAD"])
+        .arg(root)
+        .assert()
+        .stdout(predicate::str::contains("no-nested-ternary"));
+}
+
+#[test]
 fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
     // A TypeScript project with a tsconfig.json but no typescript-go API package
     // in its node_modules is every repo you clone. comply diagnoses that gap

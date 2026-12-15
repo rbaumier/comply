@@ -736,6 +736,12 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     let mut timings = Timings::default();
     let t_total = Instant::now();
 
+    // Git scan modes run git, the project walk and every cache key from the
+    // cwd, so `PATH` must become the cwd or the diff is the wrong repository's.
+    if let Some(dir) = cli.path.as_ref().filter(|_| cli.is_partial_scan()) {
+        std::env::set_current_dir(dir)
+            .with_context(|| format!("cannot scan git changes in {}", dir.display()))?;
+    }
     let mode = cli.scan_mode();
     let t_discovery = Instant::now();
     let discovered = files::discover(&mode)?;
