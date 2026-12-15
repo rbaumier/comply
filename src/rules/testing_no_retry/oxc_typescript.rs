@@ -19,7 +19,7 @@ const CONFIG_STEMS: &[&str] = &[
 
 const TEST_CALLEE_ROOTS: &[&str] = &["it", "test", "describe", "suite", "bench"];
 
-fn is_config_file(ctx: &CheckCtx) -> bool {
+pub(crate) fn is_config_file(ctx: &CheckCtx) -> bool {
     ctx.path
         .file_stem()
         .and_then(|stem| stem.to_str())
