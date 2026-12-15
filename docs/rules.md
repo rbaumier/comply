@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2110 rules across 153 categories.
+2111 rules across 153 categories.
 
 ## Categories
 
@@ -151,7 +151,7 @@
 - [typescript > jsdoc](#typescript-jsdoc) (2 rules)
 - [typescript > security](#typescript-security) (1 rules)
 - [typescript > type-aware](#typescript-type-aware) (79 rules)
-- [ui](#ui) (31 rules)
+- [ui](#ui) (32 rules)
 - [vue](#vue) (67 rules)
 - [vue > security](#vue-security) (4 rules)
 - [xstate](#xstate) (14 rules)
@@ -2876,6 +2876,7 @@
 | `ui-stagger-children-cap` | `staggerChildren` should stay ≤ 0.05s (50ms); larger values make lists feel sluggish. | Reduce `staggerChildren` to 0.05 or less, or drop it entirely. |
 | `ui-tabular-nums-on-data` | Elements rendering numeric data (counters, prices, metrics) should use `tabular-nums` so digits don't shift width between ticks. | Add `font-variant-numeric: tabular-nums` (or Tailwind `tabular-nums`) to the element's className. |
 | `ui-text-balance-headings` | Heading selectors (h1-h6) should declare `text-wrap: balance` to avoid orphan words. | Add `text-wrap: balance;` to the heading rule. |
+| `ui-while-drag-requires-drag` | A Motion element with `whileDrag` but no enabled `drag` prop can never be dragged, so its drag state never applies. | Add `drag` (or `drag="x"` / `drag="y"`) to the element, or remove `whileDrag`. |
 
 ## vue
 
