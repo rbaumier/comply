@@ -2,11 +2,11 @@
 
 # comply rule catalog
 
-2102 rules across 153 categories.
+2103 rules across 153 categories.
 
 ## Categories
 
-- [accessibility](#accessibility) (46 rules)
+- [accessibility](#accessibility) (47 rules)
 - [accessibility > performance](#accessibility-performance) (2 rules)
 - [accessibility > ui](#accessibility-ui) (2 rules)
 - [api](#api) (8 rules)
@@ -193,6 +193,7 @@
 | `a11y-no-noninteractive-element-interactions` | Flag non-interactive elements with event handlers but no `role` attribute. | Add a `role` attribute to indicate the element's interactive purpose, or use a native interactive element like `<button>`. |
 | `a11y-no-noninteractive-element-to-interactive-role` | Non-interactive elements must not be assigned interactive ARIA roles. | Use a native interactive element (`<button>`, `<a>`) instead of adding an interactive `role` to a `<div>`, `<span>`, etc. |
 | `a11y-no-noninteractive-tabindex` | Flag non-interactive elements with `tabIndex` (other than -1). | Remove `tabIndex` from non-interactive elements or use a native interactive element. `tabIndex={-1}` is acceptable for programmatic focus. |
+| `a11y-no-number-input-for-digit-codes` | No `<input type="number">` for digit strings (OTP, card, postal code, phone). | A number input drops leading zeros, shows a spinner and accepts `e`, `+`, `-`. Use `type="text" inputMode="numeric"` with a `pattern` (e.g. `[0-9]*`) and the matching `autocomplete` token. |
 | `a11y-no-redundant-roles` | Flag elements with explicit roles matching their implicit ARIA role. | Remove the redundant `role` attribute. The element already has this role implicitly. |
 | `a11y-no-static-element-interactions` | Flag `<div>` and `<span>` with `onClick` but no `role` attribute. | Add a `role` attribute or use a native interactive element like `<button>` instead. |
 | `a11y-prefer-tag-over-role` | Prefer semantic HTML elements over `role` attributes on generic elements. | Use the native semantic element instead of adding a `role` to a `<div>` or `<span>`. |
