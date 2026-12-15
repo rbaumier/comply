@@ -145,7 +145,7 @@
 - [testing > testing-library](#testing-testing-library) (3 rules)
 - [testing > vitest](#testing-vitest) (7 rules)
 - [type-safety](#type-safety) (1 rules)
-- [typescript](#typescript) (194 rules)
+- [typescript](#typescript) (195 rules)
 - [typescript > async](#typescript-async) (5 rules)
 - [typescript > code-quality](#typescript-code-quality) (1 rules)
 - [typescript > jsdoc](#typescript-jsdoc) (2 rules)
@@ -2541,6 +2541,7 @@
 | `no-debugger` | `debugger` statements must not be committed. | Remove the `debugger` statement. It halts execution wherever devtools are open and never belongs in shipped code. |
 | `no-div-regex` | A regex starting with `/=` reads like a division. | Escape the leading equals sign as `/\=.../`. A bare `/=` at the start of a regex literal is easy to misread as the `/=` operator. |
 | `no-double-cast` | Double casts `as X as Y` hide misaligned types. | Remove the double cast and fix the real misalignment. Either align the producer's type with the consumer's, or validate the value at the boundary using a type guard or Zod schema that actually checks the runtime shape. |
+| `no-dupe-else-if` | An `else if` condition already covered by an earlier branch never runs. | Change or remove the `else if` condition. An earlier branch of the chain already matches every case it covers, so its body is dead code. |
 | `no-dupe-keys` | Duplicate object keys silently overwrite each other. | Remove or rename the duplicate key. Later keys win, so the earlier value is silently discarded. |
 | `no-duplicate-case` | Duplicate `case` labels make later branches dead. | Remove or correct the duplicate `case` value. The second identical label can never be reached. |
 | `no-duplicate-in-composite` | Duplicate types in a union or intersection are redundant. | Remove the duplicate type from the composite. `A \| A` simplifies to `A`. |
