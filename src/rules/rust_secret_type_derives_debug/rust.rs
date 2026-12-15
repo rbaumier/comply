@@ -154,7 +154,7 @@ const FFI_REPR_KINDS: &[&str] = &["C", "packed"];
 /// replace it with a redacted rendering.
 const SERDE_PROTECTIONS: &[&str] = &["skip", "skip_serializing", "serialize_with"];
 
-crate::ast_check! { on ["struct_item"] prefilter = ["struct"] => |node, source, ctx, diagnostics|
+crate::ast_check! { on ["struct_item"] prefilter = ["derive"] => |node, source, ctx, diagnostics|
     if ctx.file.path_segments.in_test_dir { return; }
     if is_test_code(node, source, ctx) { return; }
 

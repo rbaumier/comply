@@ -75,42 +75,24 @@ mod prefilter_is_file_scoped_tests {
     use crate::files::Language;
     use std::path::Path;
 
-    /// Issue #8507: the prefilter answers "does this FILE mention the literal",
-    /// never "does this node". `ci-cache-key-includes-lockfile` anchors on the
-    /// `uses:` pair of an `actions/cache` step and reads `hashFiles(` from the
-    /// step's sibling `with: key:` pair, so the literal is never inside the
-    /// visited node. Judged per node, the rule could not fire at all — while
-    /// its own unit tests, which call the check directly, all passed.
+    /// Issue #8507: a prefilter reads the file, not the node.
+    /// `rust-secret-type-derives-debug` visits `struct_item`, prefiltered on `derive`.
+    /// Tree-sitter puts `derive` in the sibling `attribute_item`.
     #[test]
     fn rule_fires_when_its_literal_lives_in_a_sibling_node() {
-        // Two cache steps: the first spells `hashFiles`, so the file clears
-        // the prefilter; the second is the unkeyed cache to report.
-        let workflow = "\
-on: push
-jobs:
-  build:
-    steps:
-      - uses: actions/cache@v4
-        with:
-          path: ~/.npm
-          key: npm-${{ hashFiles('**/package-lock.json') }}
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cargo
-          key: cargo-static
-";
+        let source = "#[derive(Debug)]\npub struct ApiKey(String);\n";
         let diagnostics = lint_in_memory(
-            Path::new(".github/workflows/ci.yml"),
-            Language::Yaml,
-            workflow,
+            Path::new("src/auth.rs"),
+            Language::Rust,
+            source,
             default_static_config(),
             None,
         );
         assert!(
             diagnostics
                 .iter()
-                .any(|d| d.rule_id.as_ref() == "ci-cache-key-includes-lockfile"),
-            "expected the second cache step to be flagged, got: {diagnostics:?}",
+                .any(|d| d.rule_id.as_ref() == "rust-secret-type-derives-debug"),
+            "expected the derived `Debug` to be flagged, got: {diagnostics:?}",
         );
     }
 }

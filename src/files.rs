@@ -327,31 +327,21 @@ const EXCLUDED_DIRS: &[&str] = &[
     "third_party",
 ];
 
-/// Hidden (dot-prefixed) directories that hold real TypeScript/JavaScript with
-/// genuine ES `import` statements: `.storybook/main.ts` imports framework
-/// presets and addons, `.vscode/` holds editor task/extension scripts, and
-/// `.vitepress/` is the VitePress documentation-site config dir whose build-time
-/// modules (`config.ts`, `vite.config.ts`, plugins) import from project source.
-/// The directory walk filters hidden files by default, so these imports never
-/// reach the cross-file import index — making the packages and modules they
-/// import look unused. Walking these well-known config dirs registers their
-/// imports as real usage.
-const SCANNED_CONFIG_DOT_DIRS: &[&str] = &[".storybook", ".vitepress", ".vscode"];
+/// The only hidden directories the walk enters.
+/// `.storybook/`, `.vscode/`, `.vitepress/` hold TypeScript with real imports.
+/// Else their imported packages look unused.
+/// `.github/` and `.circleci/` hold the workflows `ci-cd` rules read.
+const SCANNED_CONFIG_DOT_DIRS: &[&str] = &[
+    ".storybook",
+    ".vitepress",
+    ".vscode",
+    ".github",
+    ".circleci",
+];
 
-/// True if any path segment is a hidden directory that is *not* a known config
-/// dir we deliberately scan. The directory walk disables the `ignore` crate's
-/// hidden filter so config dot-dirs can be reached, so this restores the
-/// "skip hidden" behaviour for every other dot-path.
-fn is_hidden_non_config(path: &Path) -> bool {
-    path.iter().filter_map(|seg| seg.to_str()).any(|seg| {
-        seg.starts_with('.') && seg != "." && seg != ".." && !SCANNED_CONFIG_DOT_DIRS.contains(&seg)
-    })
-}
-
-/// Build the directory walker comply uses to scan a project: standard ignore
-/// files plus the project's own `.complyignore`/ESLint exclusions, with
-/// `EXCLUDED_DIRS` and non-config hidden paths pruned. Shared by every
-/// directory-scan entry point so they observe identical exclusion semantics.
+/// The directory walker shared by every directory-scan entry point.
+/// It honours ignore files, `.complyignore` and ESLint exclusions.
+/// It prunes `EXCLUDED_DIRS` and hidden directories outside the allowlist.
 fn project_walker(path: &Path) -> ignore::Walk {
     // Honor the project's own ESLint config-based exclusions (flat-config
     // `ignores`, `ignorePatterns`, package.json eslintConfig) as a blanket walk
@@ -361,30 +351,25 @@ fn project_walker(path: &Path) -> ignore::Walk {
     // they routinely list non-JS globs (`*.rs`) that must not prune other
     // languages.
     let eslint_ignore = crate::project::eslint_ignore::load(path);
-    // The root itself may be a hidden/absolute path; only entries *below* it are
-    // checked against the hidden filter, so strip the root prefix first.
-    let root = path.to_path_buf();
     WalkBuilder::new(path)
         .standard_filters(true)
         // Disable the crate's blanket hidden filter so config dot-dirs are
-        // reachable; `filter_entry` below re-prunes every other hidden path.
+        // reachable; `filter_entry` below re-prunes every other hidden dir.
+        // Hidden files fall to `classify`, which drops extension-less ones.
         .hidden(false)
         .add_custom_ignore_filename(".complyignore")
         .filter_entry(move |entry| {
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-            if is_dir
-                && let Some(name) = entry.file_name().to_str()
-                && EXCLUDED_DIRS.contains(&name)
-            {
-                return false;
-            }
-            // Re-prune hidden paths the crate's `hidden` filter would have
-            // dropped, except the config dot-dirs we deliberately scan. Only
-            // segments below the scan root count, so a hidden root stays in.
-            if let Ok(rel) = entry.path().strip_prefix(&root)
-                && is_hidden_non_config(rel)
-            {
-                return false;
+            if is_dir && let Some(name) = entry.file_name().to_str() {
+                if EXCLUDED_DIRS.contains(&name) {
+                    return false;
+                }
+                let is_unscanned_dot_dir =
+                    name.starts_with('.') && !SCANNED_CONFIG_DOT_DIRS.contains(&name);
+                // Depth 0 is the scan root, kept even when hidden.
+                if entry.depth() > 0 && is_unscanned_dot_dir {
+                    return false;
+                }
             }
             // Prune directories matching a config-derived ignore so their
             // subtree is never walked; also drops individual matching files.
@@ -906,33 +891,49 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
         std::fs::write(root.join("kept.ts"), "x").unwrap();
-        std::fs::create_dir(root.join(".cache")).unwrap();
-        std::fs::write(root.join(".cache/gen.ts"), "x").unwrap();
+        for dir in [
+            ".cache",
+            ".git",
+            ".turbo",
+            ".next",
+            "node_modules",
+            ".github/.cache",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("gen.ts"), "x").unwrap();
+        }
 
         let names = walked_names(root);
 
-        assert!(names.contains(&"kept.ts".to_string()));
-        assert!(
-            !names.contains(&"gen.ts".to_string()),
-            "unlisted hidden dirs must stay skipped, got: {names:?}"
+        assert_eq!(
+            names,
+            vec!["kept.ts".to_string()],
+            "unlisted hidden dirs must stay skipped"
         );
     }
 
     #[test]
-    fn walk_directory_skips_hidden_files_at_root() {
-        // A hidden dotfile (`.eslintrc.json`) is not in a config dot-dir and
-        // must remain unscanned even with the hidden filter disabled.
+    fn walk_directory_scans_hidden_files_with_a_handled_extension() {
+        // Issue #8254: `.gitlab-ci.yml` is authored config.
+        // Extension-less dotfiles have no language to dispatch to.
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
-        std::fs::write(root.join("kept.ts"), "x").unwrap();
-        std::fs::write(root.join(".hidden.ts"), "x").unwrap();
+        for name in [
+            ".gitlab-ci.yml",
+            ".eslintrc.yml",
+            ".prettierrc.yml",
+            ".DS_Store",
+            ".env",
+        ] {
+            std::fs::write(root.join(name), "a: 1\n").unwrap();
+        }
 
-        let names = walked_names(root);
+        let mut names = walked_names(root);
+        names.sort();
 
-        assert!(names.contains(&"kept.ts".to_string()));
-        assert!(
-            !names.contains(&".hidden.ts".to_string()),
-            "hidden files outside config dirs must stay skipped, got: {names:?}"
+        assert_eq!(
+            names,
+            vec![".eslintrc.yml", ".gitlab-ci.yml", ".prettierrc.yml"]
         );
     }
 

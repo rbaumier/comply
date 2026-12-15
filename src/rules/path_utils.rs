@@ -117,6 +117,27 @@ pub fn is_npm_lockfile(path: &Path) -> bool {
         .is_some_and(|name| NPM_LOCKFILE_NAMES.contains(&name))
 }
 
+/// True when `path` is a CI pipeline config.
+/// That is `.github/workflows/*.{yml,yaml}`, `.circleci/config.yml`, `.gitlab-ci.yml`.
+/// A relative path resolves against the cwd.
+/// So `comply .` inside `.github/workflows` still matches.
+pub fn is_ci_config_path(path: &Path) -> bool {
+    if !matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("yml" | "yaml")
+    ) {
+        return false;
+    }
+    let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut segments = resolved.iter().rev().filter_map(|seg| seg.to_str());
+    matches!(
+        (segments.next(), segments.next(), segments.next()),
+        (Some(".gitlab-ci.yml"), _, _)
+            | (Some("config.yml"), Some(".circleci"), _)
+            | (_, Some("workflows"), Some(".github"))
+    )
+}
+
 /// True when `path` lives inside a jscodeshift codemod fixture directory: an
 /// ancestor directory whose name ends in `.test` (e.g.
 /// `menu-item-primary-text.test/actual.js`). These directories hold the
