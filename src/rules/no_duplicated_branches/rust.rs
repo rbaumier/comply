@@ -57,13 +57,6 @@ fn check_if_branches(
         return;
     }
 
-    // Defer to an author's `#[allow(clippy::if_same_then_else)]` on the
-    // if-expression: this rule mirrors that clippy lint, so the explicit
-    // machine-readable suppression of it overrides the duplicate-branch flag.
-    if crate::rules::rust_helpers::has_clippy_allow(node, source, "if_same_then_else") {
-        return;
-    }
-
     let mut branches: Vec<Branch> = Vec::new();
     collect_if_branches(node, source, &mut branches);
 
@@ -91,12 +84,13 @@ fn check_if_branches(
     let is_excluded = |b: &Branch| b.body.is_empty() || b.condition_reads_cfg;
 
     let mut reported: FxHashSet<usize> = FxHashSet::default();
+    let mut chain_diagnostics = Vec::new();
     for j in 1..branches.len() {
         if is_excluded(&branches[j]) || is_excluded(&branches[j - 1]) {
             continue;
         }
         if key(&branches[j]) == key(&branches[j - 1]) && reported.insert(branches[j].line) {
-            diagnostics.push(Diagnostic {
+            chain_diagnostics.push(Diagnostic {
                 path: std::sync::Arc::clone(&ctx.path_arc),
                 line: branches[j].line,
                 column: 1,
@@ -107,6 +101,16 @@ fn check_if_branches(
             });
         }
     }
+    // Defer to an author's `#[allow(clippy::if_same_then_else)]` on the
+    // if-expression: this rule mirrors that clippy lint, so the explicit
+    // machine-readable suppression of it overrides the duplicate-branch flag.
+    // The ancestor walk runs only once a duplicate exists.
+    if chain_diagnostics.is_empty()
+        || crate::rules::rust_helpers::has_clippy_allow(node, source, "if_same_then_else")
+    {
+        return;
+    }
+    diagnostics.extend(chain_diagnostics);
 }
 
 fn chain_has_let_condition(branches: &[Branch]) -> bool {
@@ -483,6 +487,16 @@ mod tests {
     } else {
         result.closest_pair.1
     }
+}"#;
+        assert!(run_on(src).is_empty());
+    }
+
+    #[test]
+    fn allows_if_chain_under_expect_on_its_let_statement() {
+        let src = r#"fn f(a: bool) -> u8 {
+    #[expect(clippy::if_same_then_else)]
+    let x = if a { 1 } else { 1 };
+    x
 }"#;
         assert!(run_on(src).is_empty());
     }
