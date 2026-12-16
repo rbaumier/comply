@@ -51,24 +51,62 @@
 //! nothing to extract; counting both would double-count one logical type.
 
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::rules::backend::{AstCheck, CheckCtx};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-crate::ast_check! { on ["source_file"] => |node, source, ctx, diagnostics|
-    if ctx.file.path_segments.in_test_dir {
-        return;
+#[derive(Debug)]
+pub struct Check;
+
+/// Structs are gathered from the engine's shared walk (in source order) and
+/// compared once the whole file has been visited.
+impl AstCheck for Check {
+    fn interested_kinds(&self) -> Option<&'static [&'static str]> {
+        Some(&["struct_item"])
     }
 
-    let mut struct_fields: Vec<StructFields> = Vec::new();
-    collect_structs(node, source, ctx, &mut struct_fields);
-    dedup_cfg_twins(&mut struct_fields);
+    fn create_state(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(Vec::<StructFields>::new()))
+    }
 
+    fn visit_node(
+        &self,
+        node: tree_sitter::Node,
+        ctx: &CheckCtx,
+        state: Option<&mut dyn std::any::Any>,
+        _diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if ctx.file.path_segments.in_test_dir {
+            return;
+        }
+        let Some(struct_fields) = state.and_then(|s| s.downcast_mut::<Vec<StructFields>>()) else {
+            return;
+        };
+        struct_fields.extend(struct_fields_of(node, ctx));
+    }
+
+    fn finish(
+        &self,
+        ctx: &CheckCtx,
+        state: Option<Box<dyn std::any::Any>>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let Some(mut struct_fields) = state.and_then(|s| s.downcast::<Vec<StructFields>>().ok())
+        else {
+            return;
+        };
+        dedup_cfg_twins(&mut struct_fields);
+        report_clumps(&struct_fields, ctx, diagnostics);
+    }
+}
+
+fn report_clumps(struct_fields: &[StructFields], ctx: &CheckCtx, diagnostics: &mut Vec<Diagnostic>) {
     // For each 3-field subset, record every struct that contains it, noting
     // whether that struct types the subset entirely with its own declared
     // generic parameters (in which case extraction removes no duplication).
     // The subset key carries each field's declared type, so two structs group
     // together only when they agree on what the shared names hold.
     let mut subset_occurrences: FxHashMap<Vec<Field>, Vec<Occurrence>> = FxHashMap::default();
-    for sf in &struct_fields {
+    for sf in struct_fields {
         for combo in combinations(&sf.fields, 3) {
             // Fields under divergent `#[cfg]` gates are never all present in one
             // build, so they are not a field group any build has.
@@ -198,77 +236,60 @@ struct StructFields {
     generic_param_only: FxHashSet<String>,
 }
 
-/// Recursively collect struct field sets from the AST.
-fn collect_structs(
-    node: tree_sitter::Node,
-    source: &[u8],
-    ctx: &crate::rules::backend::CheckCtx,
-    out: &mut Vec<StructFields>,
-) {
-    if node.kind() == "struct_item" {
-        if crate::rules::rust_helpers::is_test_code(node, source, ctx) {
-            return;
-        }
-        let declared = declared_type_param_names(node, source);
-        // Look for field_declaration_list child.
-        let mut fields: Vec<Field> = Vec::new();
-        let mut generic_param_only: FxHashSet<String> = FxHashSet::default();
-        let child_count = node.named_child_count();
-        for i in 0..child_count {
-            if let Some(child) = node.named_child(i)
-                && child.kind() == "field_declaration_list"
-            {
-                let field_count = child.named_child_count();
-                for j in 0..field_count {
-                    if let Some(field) = child.named_child(j)
-                        && field.kind() == "field_declaration"
-                        && let Some(name_node) = field.child_by_field_name("name")
-                        && let Ok(name) = name_node.utf8_text(source)
-                        && let Some(ty) = field.child_by_field_name("type")
-                        && let Some(ty_text) = normalized_type_text(ty, source)
-                    {
-                        fields.push(Field {
-                            name: name.to_string(),
-                            ty: ty_text,
-                            cfg: cfg_predicate(field, source),
-                        });
-                        if type_is_generic_param_only(ty, &declared, source) {
-                            generic_param_only.insert(name.to_string());
-                        }
+/// The field set of one `struct_item`, or `None` for test code and for
+/// structs that cannot form a clump.
+fn struct_fields_of(node: tree_sitter::Node, ctx: &CheckCtx) -> Option<StructFields> {
+    let source = ctx.source.as_bytes();
+    if crate::rules::rust_helpers::is_test_code(node, source, ctx) {
+        return None;
+    }
+    let declared = declared_type_param_names(node, source);
+    // Look for field_declaration_list child.
+    let mut fields: Vec<Field> = Vec::new();
+    let mut generic_param_only: FxHashSet<String> = FxHashSet::default();
+    let child_count = node.named_child_count();
+    for i in 0..child_count {
+        if let Some(child) = node.named_child(i)
+            && child.kind() == "field_declaration_list"
+        {
+            let field_count = child.named_child_count();
+            for j in 0..field_count {
+                if let Some(field) = child.named_child(j)
+                    && field.kind() == "field_declaration"
+                    && let Some(name_node) = field.child_by_field_name("name")
+                    && let Ok(name) = name_node.utf8_text(source)
+                    && let Some(ty) = field.child_by_field_name("type")
+                    && let Some(ty_text) = normalized_type_text(ty, source)
+                {
+                    fields.push(Field {
+                        name: name.to_string(),
+                        ty: ty_text,
+                        cfg: cfg_predicate(field, source),
+                    });
+                    if type_is_generic_param_only(ty, &declared, source) {
+                        generic_param_only.insert(name.to_string());
                     }
                 }
             }
         }
-        fields.sort_by(|a, b| a.name.cmp(&b.name));
-        fields.dedup_by(|a, b| a.name == b.name);
-        if fields.len() >= 3
-            && !is_borrowed_view_struct(node)
-            && !has_layout_repr_attr(node, source)
-        {
-            let name = node
-                .child_by_field_name("name")
-                .and_then(|n| n.utf8_text(source).ok())
-                .unwrap_or("")
-                .to_string();
-            out.push(StructFields {
-                line: node.start_position().row + 1,
-                name,
-                cfg_gated: cfg_predicate(node, source).is_some(),
-                fields,
-                generic_param_only,
-            });
-        }
     }
-
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            collect_structs(cursor.node(), source, ctx, out);
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
+    fields.sort_by(|a, b| a.name.cmp(&b.name));
+    fields.dedup_by(|a, b| a.name == b.name);
+    if fields.len() < 3 || is_borrowed_view_struct(node) || has_layout_repr_attr(node, source) {
+        return None;
     }
+    let name = node
+        .child_by_field_name("name")
+        .and_then(|n| n.utf8_text(source).ok())
+        .unwrap_or("")
+        .to_string();
+    Some(StructFields {
+        line: node.start_position().row + 1,
+        name,
+        cfg_gated: cfg_predicate(node, source).is_some(),
+        fields,
+        generic_param_only,
+    })
 }
 
 /// Collapse conditional-compilation twins: `struct_item`s that share a name and
@@ -610,6 +631,59 @@ mod tests {
 
     fn run_on(source: &str) -> Vec<Diagnostic> {
         crate::rules::test_helpers::run_rule(&Check, source, "t.rs")
+    }
+
+    fn engine_lines(src: &str) -> Vec<usize> {
+        crate::engine::lint_in_memory(
+            std::path::Path::new("src/lib.rs"),
+            crate::files::Language::Rust,
+            src,
+            crate::config::default_static_config(),
+            None,
+        )
+        .iter()
+        .filter(|d| d.rule_id.as_ref() == super::super::META.id)
+        .map(|d| d.line)
+        .collect()
+    }
+
+    #[test]
+    fn engine_flags_both_structs_of_a_clump() {
+        let src = r#"struct CreateUser {
+    name: String,
+    email: String,
+    age: u32,
+}
+struct UpdateUser {
+    name: String,
+    email: String,
+    age: u32,
+}
+"#;
+        assert_eq!(engine_lines(src), vec![1, 6]);
+    }
+
+    #[test]
+    fn engine_collapses_cfg_twins_to_the_first_definition() {
+        let src = r#"#[cfg(feature = "v1")]
+struct Config {
+    host: String,
+    port: u16,
+    user: String,
+}
+#[cfg(feature = "v2")]
+struct Config {
+    host: String,
+    port: u16,
+    user: String,
+}
+struct Remote {
+    host: String,
+    port: u16,
+    user: String,
+}
+"#;
+        assert_eq!(engine_lines(src), vec![2, 13]);
     }
 
     #[test]
