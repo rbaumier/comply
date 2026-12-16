@@ -17,6 +17,17 @@
 //! (a URL userinfo needs `://`, a keyed assignment matches its keyword in any
 //! casing). A gate narrower than the shapes it guards would decide a literal's
 //! fate from unrelated text elsewhere in the file.
+//!
+//! The per-line verdict runs on every line of every scanned file, so its fixed
+//! needles are precompiled `memmem::Finder`s: `str::find` with a `&str` needle
+//! builds a fresh searcher per call, which costs more than the search on a
+//! short line. Shapes that need a fixed anchor (`-----BEGIN `, `"`/`:`/`_`)
+//! check it before their slower matching. These anchors sit inside the
+//! per-line verdict; they are not a file gate.
+
+use std::sync::LazyLock;
+
+use memchr::memmem::Finder;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
@@ -118,7 +129,7 @@ pub(crate) fn scan_line(line: &str) -> Option<Finding> {
         return Some(carrier_format("private key"));
     }
     // Slack webhook URL.
-    if line.contains("hooks.slack.com/services/") {
+    if SLACK_WEBHOOK.find(line.as_bytes()).is_some() {
         return Some(credential("Slack webhook URL"));
     }
     // Twilio API key: SK + 32 hex chars.
@@ -140,6 +151,41 @@ pub(crate) fn scan_line(line: &str) -> Option<Finding> {
     None
 }
 
+/// Precompiled needles, one searcher per fixed string, built once per process.
+fn finders<const N: usize>(needles: [&'static str; N]) -> [Finder<'static>; N] {
+    needles.map(Finder::new)
+}
+
+static GITHUB_PREFIXES: LazyLock<[Finder<'static>; 6]> =
+    LazyLock::new(|| finders(["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_"]));
+static STRIPE_LIVE_PREFIXES: LazyLock<[Finder<'static>; 2]> =
+    LazyLock::new(|| finders(["sk_live_", "rk_live_"]));
+static SLACK_PREFIXES: LazyLock<[Finder<'static>; 4]> =
+    LazyLock::new(|| finders(["xoxb-", "xoxp-", "xoxa-", "xoxo-"]));
+static OPENAI_PREFIX: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new("sk-"));
+static SLACK_WEBHOOK: LazyLock<Finder<'static>> =
+    LazyLock::new(|| Finder::new("hooks.slack.com/services/"));
+static PEM_BEGIN: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new("-----BEGIN "));
+static URL_SCHEME_SEPARATOR: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new("://"));
+
+/// True when the first occurrence of any prefix is followed by at least `len`
+/// bytes that all satisfy `is_token_byte`. Only the leftmost occurrence of each
+/// prefix is inspected, like `str::find`.
+fn has_prefixed_token(
+    line: &str,
+    prefixes: &[Finder<'static>],
+    len: usize,
+    is_token_byte: impl Fn(u8) -> bool,
+) -> bool {
+    let bytes = line.as_bytes();
+    prefixes.iter().any(|prefix| {
+        prefix.find(bytes).is_some_and(|idx| {
+            let rest = &bytes[idx + prefix.needle().len()..];
+            rest.len() >= len && rest[..len].iter().all(|b| is_token_byte(*b))
+        })
+    })
+}
+
 fn contains_aws_access_key(line: &str) -> bool {
     let bytes = line.as_bytes();
     for start in 0..bytes.len().saturating_sub(20) {
@@ -155,19 +201,9 @@ fn contains_aws_access_key(line: &str) -> bool {
 }
 
 fn contains_github_token(line: &str) -> bool {
-    for prefix in ["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_"] {
-        if let Some(idx) = line.find(prefix) {
-            let rest = &line.as_bytes()[idx + prefix.len()..];
-            if rest.len() >= 20
-                && rest[..20]
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            {
-                return true;
-            }
-        }
-    }
-    false
+    has_prefixed_token(line, &*GITHUB_PREFIXES, 20, |b| {
+        b.is_ascii_alphanumeric() || b == b'_'
+    })
 }
 
 /// Stripe encodes the key's environment in the prefix: the `_test_` mode
@@ -176,15 +212,7 @@ fn contains_github_token(line: &str) -> bool {
 /// real data, so only those are flagged — a `sk_test_`/`rk_test_` key is not a
 /// secret leak.
 fn contains_stripe_key(line: &str) -> bool {
-    for prefix in ["sk_live_", "rk_live_"] {
-        if let Some(idx) = line.find(prefix) {
-            let rest = &line.as_bytes()[idx + prefix.len()..];
-            if rest.len() >= 24 && rest[..24].iter().all(|b| b.is_ascii_alphanumeric()) {
-                return true;
-            }
-        }
-    }
-    false
+    has_prefixed_token(line, &*STRIPE_LIVE_PREFIXES, 24, |b| b.is_ascii_alphanumeric())
 }
 
 /// True when the value is a Stripe sandbox credential, identified by the
@@ -198,33 +226,13 @@ fn is_stripe_test_key(value: &str) -> bool {
 }
 
 fn contains_openai_key(line: &str) -> bool {
-    if let Some(idx) = line.find("sk-") {
-        let rest = &line.as_bytes()[idx + 3..];
-        if rest.len() >= 40
-            && rest[..40]
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-        {
-            return true;
-        }
-    }
-    false
+    has_prefixed_token(line, std::slice::from_ref(&*OPENAI_PREFIX), 40, |b| {
+        b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+    })
 }
 
 fn contains_slack_token(line: &str) -> bool {
-    for prefix in ["xoxb-", "xoxp-", "xoxa-", "xoxo-"] {
-        if let Some(idx) = line.find(prefix) {
-            let rest = &line.as_bytes()[idx + prefix.len()..];
-            if rest.len() >= 10
-                && rest[..10]
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-            {
-                return true;
-            }
-        }
-    }
-    false
+    has_prefixed_token(line, &*SLACK_PREFIXES, 10, |b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn contains_private_key_header(line: &str) -> bool {
@@ -236,6 +244,10 @@ fn contains_private_key_header(line: &str) -> bool {
         "-----BEGIN OPENSSH PRIVATE KEY-----",
         "-----BEGIN PGP PRIVATE KEY BLOCK-----",
     ];
+    // Every header starts with `-----BEGIN `, so a line without it has none.
+    if PEM_BEGIN.find(line.as_bytes()).is_none() {
+        return false;
+    }
     HEADERS.iter().any(|h| match line.find(h) {
         Some(idx) => !pem_body_is_interpolated(line, idx + h.len()),
         None => false,
@@ -302,7 +314,7 @@ fn is_placeholder_credential_pair(username: &str, password: &str) -> bool {
 }
 
 fn contains_password_in_url(line: &str) -> bool {
-    let Some(proto_end) = line.find("://") else {
+    let Some(proto_end) = URL_SCHEME_SEPARATOR.find(line.as_bytes()) else {
         return false;
     };
     let after = &line[proto_end + 3..];
@@ -355,6 +367,12 @@ pub(crate) fn is_doc_or_comment_line(line: &str) -> bool {
 }
 
 fn contains_gcp_service_account(line: &str) -> bool {
+    // Whitespace stripping keeps every byte of the needle, so a line lacking
+    // `"`, `:` or `_` cannot match; skip the per-line allocation for it.
+    let bytes = line.as_bytes();
+    if [b'"', b':', b'_'].iter().any(|b| memchr::memchr(*b, bytes).is_none()) {
+        return false;
+    }
     let normalized: String = line.chars().filter(|c| !c.is_whitespace()).collect();
     normalized.contains("\"type\":\"service_account\"")
 }
@@ -1176,5 +1194,41 @@ mod tests {
     #[test]
     fn still_flags_url_credential_outside_test_files() {
         assert_eq!(run(DSN_LINE).len(), 1);
+    }
+
+    #[test]
+    fn flags_every_pem_private_key_header() {
+        for header in [
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----",
+            "-----BEGIN EC PRIVATE KEY-----",
+            "-----BEGIN DSA PRIVATE KEY-----",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        ] {
+            assert_eq!(run(&format!("const k = \"{header}\";")).len(), 1, "{header}");
+        }
+    }
+
+    #[test]
+    fn flags_gcp_service_account_with_spaced_separator() {
+        assert_eq!(run(r#"{"type" : "service_account"}"#).len(), 1);
+    }
+
+    #[test]
+    fn allows_service_account_without_json_key_separator() {
+        assert!(run(r#"const kind = "type service_account";"#).is_empty());
+    }
+
+    /// Only the first occurrence of a token prefix is inspected: a short
+    /// `ghp_x` earlier on the line hides a valid token after it.
+    #[test]
+    fn inspects_only_first_github_prefix_occurrence() {
+        assert!(run(r#"const t = "ghp_x ghp_abcdefghijklmnopqrstuvwxyz";"#).is_empty());
+    }
+
+    #[test]
+    fn inspects_only_first_slack_prefix_occurrence() {
+        assert!(run(r#"const t = "xoxb-! xoxb-abcdefghijklmnop";"#).is_empty());
     }
 }
