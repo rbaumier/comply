@@ -1,5 +1,6 @@
 //! no-hardcoded-ip
 
+mod rust;
 mod text;
 
 use crate::diagnostic::Severity;
@@ -21,16 +22,16 @@ pub const META: RuleMeta = RuleMeta {
 };
 
 pub fn register() -> RuleDef {
-    let backends: Vec<_> = [
+    let mut backends: Vec<_> = [
         Language::TypeScript,
         Language::Tsx,
         Language::JavaScript,
-        Language::Rust,
         Language::Vue,
     ]
     .into_iter()
     .map(|lang| (lang, Backend::Text(Box::new(text::Check))))
     .collect();
+    backends.push((Language::Rust, Backend::TreeSitter(Box::new(rust::Check))));
     RuleDef {
         meta: META,
         backends,

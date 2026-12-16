@@ -1,27 +1,8 @@
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::files::Language;
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::rust_helpers::is_test_code;
 
 #[derive(Debug)]
 pub struct Check;
-
-/// True when the IPv4 literal at byte offset `ip_offset` in the Rust file
-/// `ctx` describes sits in test code (an inline `#[cfg(test)] mod tests`, a `#[test]`
-/// function, a `#![cfg(test)]` file, a Cargo `tests/` integration file, …).
-/// Such IPs are test fixtures, not deployment config, so they must not flag.
-///
-/// Resolves the AST node at the literal's offset and defers to the shared
-/// `is_in_test_context` predicate.
-fn rust_offset_in_test_context(
-    tree: &tree_sitter::Tree,
-    ctx: &CheckCtx,
-    ip_offset: usize,
-) -> bool {
-    tree.root_node()
-        .descendant_for_byte_range(ip_offset, ip_offset)
-        .is_some_and(|node| is_test_code(node, ctx.source.as_bytes(), ctx))
-}
 
 /// Match a dotted-quad IPv4 pattern starting at `start` in `s`.
 /// Returns the full IP string if found.
@@ -232,78 +213,76 @@ fn is_in_comment(line: &str) -> bool {
 
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        let mut diagnostics = Vec::new();
-        // For Rust files, parse once so IPs inside an inline `#[cfg(test)]`
-        // module or a `#[test]` function are recognized as test fixtures and
-        // skipped — the AST counterpart to the `tests/`-directory skip. Other
-        // languages keep the pure text path.
-        let rust_tree = (ctx.lang == Language::Rust).then(|| {
-            let mut parser = tree_sitter::Parser::new();
-            crate::parsing::parse_with_grammar(&mut parser, Language::Rust, ctx.source.as_bytes())
-        });
-        // The diagnostic anchors on the IP literal, whose file offset is its
-        // line's offset plus its offset inside that line. `split_inclusive`
-        // keeps the terminator, so summing segment lengths tracks the line
-        // offset exactly under both LF and CRLF. The cursor advances before the
-        // body's early exits, so no `continue` can skip it.
-        let mut next_line_start = 0usize;
-        for segment in ctx.source.split_inclusive('\n') {
-            let line = segment.trim_end_matches(['\n', '\r']);
-            let line_start = next_line_start;
-            next_line_start += segment.len();
-            if !(line.contains('"') || line.contains('\'') || line.contains('`')) {
-                continue;
-            }
-            if is_svg_path_data(line) {
-                continue;
-            }
-            if is_oid_context(line) {
-                continue;
-            }
-            let mut pos = 0;
-            while let Some((next, ip)) = find_ipv4(line, pos) {
-                pos = next;
-                if ALLOWED.contains(&ip.as_str())
-                    || is_reserved_nonroutable(&ip)
-                    || is_documentation_ip(&ip)
-                {
-                    continue;
-                }
-                if is_version_like(line, next, ip.len()) {
-                    continue;
-                }
-                if is_cidr_notation(line, next) {
-                    continue;
-                }
-                if is_string_introspection_receiver(line, next) {
-                    continue;
-                }
-                if ip_in_multiword_string(line, next, ip.len()) {
-                    continue;
-                }
-                if is_in_comment(line) {
-                    continue;
-                }
-                // `find_ipv4` returns the offset just past the literal, so the
-                // literal itself starts `ip.len()` bytes earlier.
-                let ip_offset = line_start + (next - ip.len());
-                if let Some(Some(tree)) = rust_tree.as_ref()
-                    && rust_offset_in_test_context(tree, ctx, ip_offset)
-                {
-                    continue;
-                }
-                diagnostics.push(Diagnostic::at_offset(
-                    std::sync::Arc::clone(&ctx.path_arc),
-                    ctx.source,
-                    (ip_offset, ip.len()),
-                    "no-hardcoded-ip",
-                    format!("Hardcoded IP address `{ip}` — move to configuration."),
-                    Severity::Error,
-                ));
-            }
-        }
-        diagnostics
+        scan(ctx, |_| false)
     }
+}
+
+/// Line-scans `ctx.source` for hardcoded IPv4 literals. `is_test_offset` tells
+/// whether the literal starting at a byte offset sits in test code; the text
+/// backends have no tree and answer `false`, the Rust backend answers from the
+/// engine's tree-sitter tree.
+pub(super) fn scan(ctx: &CheckCtx, is_test_offset: impl Fn(usize) -> bool) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    // The diagnostic anchors on the IP literal, whose file offset is its
+    // line's offset plus its offset inside that line. `split_inclusive`
+    // keeps the terminator, so summing segment lengths tracks the line
+    // offset exactly under both LF and CRLF. The cursor advances before the
+    // body's early exits, so no `continue` can skip it.
+    let mut next_line_start = 0usize;
+    for segment in ctx.source.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\n', '\r']);
+        let line_start = next_line_start;
+        next_line_start += segment.len();
+        if !(line.contains('"') || line.contains('\'') || line.contains('`')) {
+            continue;
+        }
+        if is_svg_path_data(line) {
+            continue;
+        }
+        if is_oid_context(line) {
+            continue;
+        }
+        let mut pos = 0;
+        while let Some((next, ip)) = find_ipv4(line, pos) {
+            pos = next;
+            if ALLOWED.contains(&ip.as_str())
+                || is_reserved_nonroutable(&ip)
+                || is_documentation_ip(&ip)
+            {
+                continue;
+            }
+            if is_version_like(line, next, ip.len()) {
+                continue;
+            }
+            if is_cidr_notation(line, next) {
+                continue;
+            }
+            if is_string_introspection_receiver(line, next) {
+                continue;
+            }
+            if ip_in_multiword_string(line, next, ip.len()) {
+                continue;
+            }
+            if is_in_comment(line) {
+                continue;
+            }
+            // `find_ipv4` returns the offset just past the literal, so the
+            // literal itself starts `ip.len()` bytes earlier.
+            let ip_offset = line_start + (next - ip.len());
+            if is_test_offset(ip_offset) {
+                continue;
+            }
+            diagnostics.push(Diagnostic::at_offset(
+                std::sync::Arc::clone(&ctx.path_arc),
+                ctx.source,
+                (ip_offset, ip.len()),
+                "no-hardcoded-ip",
+                format!("Hardcoded IP address `{ip}` — move to configuration."),
+                Severity::Error,
+            ));
+        }
+    }
+    diagnostics
 }
 
 #[cfg(test)]
@@ -346,10 +325,6 @@ mod tests {
             })
             .collect();
         assert_eq!(anchored, vec!["192.168.1.1", "192.168.1.2"]);
-    }
-
-    fn run_rust(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("src/value.rs"), source))
     }
 
     #[test]
@@ -528,72 +503,5 @@ mod tests {
         // An IP on a line whose binding merely contains `void`/`avoid` (not the
         // `OID` token) is not exempt.
         assert_eq!(run(r#"let avoid_this = "10.0.0.5";"#).len(), 1);
-    }
-
-    #[test]
-    fn allows_ip_literals_in_test_files_issue_1270() {
-        // Issue #1270: literal IPs in test code are fixtures (testing IP-field
-        // parsing/handling), not deployment config. `skip_in_test_dir` gates the
-        // rule off for test paths — exercise that gate via `run_rule_gated`.
-        use crate::rules::test_helpers::run_rule_gated;
-        let src = r#"let host = IpAddr::from_str("192.168.1.1").unwrap();"#;
-        assert!(run_rule_gated(&Check, src, "src/query/term_query/mod_test.rs").is_empty());
-        assert!(run_rule_gated(&Check, src, "tests/ip_query.rs").is_empty());
-    }
-
-    #[test]
-    fn flags_ip_literals_outside_test_files_issue_1270() {
-        // Negative space: the same literal IP in production source still flags.
-        use crate::rules::test_helpers::run_rule_gated;
-        let src = r#"let host = IpAddr::from_str("192.168.1.1").unwrap();"#;
-        assert_eq!(run_rule_gated(&Check, src, "src/server.rs").len(), 1);
-    }
-
-    #[test]
-    fn allows_ip_in_inline_cfg_test_module_issue_5004() {
-        // Issue #5004 (rust-lang/log src/kv/value.rs): an IP fixture inside an
-        // inline `#[cfg(test)] mod tests` within a `src/` file is test data,
-        // not deployment config, and must not flag.
-        let src = r#"
-pub fn serve() {
-    connect("10.0.0.5");
-    connect("8.8.8.8");
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    #[test]
-    fn test_net_to_value_display() {
-        assert_eq!(
-            std::net::Ipv4Addr::from_str("192.168.10.100").unwrap().to_string(),
-            "192.168.10.100"
-        );
-        let host = "172.16.0.9";
-    }
-}
-"#;
-        let diags = run_rust(src);
-        // Both quoted IPs inside `mod tests` are skipped; both quoted IPs in
-        // `serve()` (production code) still flag.
-        let ips: Vec<&str> = diags
-            .iter()
-            .map(|d| d.message.split('`').nth(1).unwrap())
-            .collect();
-        assert_eq!(ips, ["10.0.0.5", "8.8.8.8"], "production IPs only: {diags:?}");
-    }
-
-    #[test]
-    fn flags_ip_in_cfg_not_test_module_issue_5004() {
-        // Negative space: `#[cfg(not(test))]` is production-only, so an IP
-        // inside it must still flag — the test-context skip must not over-match.
-        let src = r#"
-#[cfg(not(test))]
-mod prod {
-    fn endpoint() -> &'static str {
-        "10.0.0.5"
-    }
-}
-"#;
-        assert_eq!(run_rust(src).len(), 1, "{:?}", run_rust(src));
     }
 }
