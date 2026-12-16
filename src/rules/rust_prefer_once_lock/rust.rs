@@ -36,49 +36,40 @@ use crate::diagnostic::{Diagnostic, Severity};
 /// 1.70 is the floor below which the whole suggestion is unavailable.
 const ONCE_LOCK_STABILIZED: (u32, u32) = (1, 70);
 
-crate::ast_check! { on ["macro_invocation", "generic_type"] => |node, source, ctx, diagnostics|
-    if crate::project::source_declares_no_std(ctx.source) || ctx.project.crate_root_is_no_std(ctx.path) {
+// Every flagged shape spells out `lazy_static` or `once_cell`.
+crate::ast_check! { on ["macro_invocation", "generic_type"] prefilter = ["lazy_static", "once_cell"] => |node, source, ctx, diagnostics|
+    if !is_flagged_shape(node, source) || std_replacement_unavailable(ctx) {
         return;
     }
-    // MSRV gate: a crate whose `rust-version` predates `OnceLock` (1.70) cannot
-    // adopt the suggested std API, so `once_cell` / `lazy_static!` is correct.
-    if ctx
-        .project
-        .nearest_cargo_manifest(ctx.path)
-        .is_some_and(|m| m.rust_version().is_below(ONCE_LOCK_STABILIZED.0, ONCE_LOCK_STABILIZED.1))
-    {
-        return;
-    }
-    let msg = "Use `std::sync::LazyLock` or `OnceLock` (stable since Rust 1.70) instead of `lazy_static!` or `once_cell`.";
+    diagnostics.push(Diagnostic::at_node(
+        ctx.path,
+        &node,
+        super::META.id,
+        "Use `std::sync::LazyLock` or `OnceLock` (stable since Rust 1.70) instead of `lazy_static!` or `once_cell`.".into(),
+        Severity::Error,
+    ));
+}
 
+/// True for `lazy_static!` or a `once_cell` `Lazy`/`OnceCell` type.
+fn is_flagged_shape(node: tree_sitter::Node, source: &[u8]) -> bool {
     if node.kind() == "macro_invocation" {
-        if let Some(name_node) = node.child_by_field_name("macro")
-            && name_node.utf8_text(source).unwrap_or("") == "lazy_static"
-        {
-            diagnostics.push(Diagnostic::at_node(
-                ctx.path,
-                &node,
-                super::META.id,
-                msg.into(),
-                Severity::Error,
-            ));
-        }
-        return;
+        return node
+            .child_by_field_name("macro")
+            .is_some_and(|name| name.utf8_text(source) == Ok("lazy_static"));
     }
+    node.child_by_field_name("type")
+        .is_some_and(|ty| is_once_cell_type(ty.utf8_text(source).unwrap_or(""), node, source))
+}
 
-    if node.kind() == "generic_type" {
-        let Some(type_node) = node.child_by_field_name("type") else { return; };
-        let type_text = type_node.utf8_text(source).unwrap_or("");
-        if is_once_cell_type(type_text, node, source) {
-            diagnostics.push(Diagnostic::at_node(
-                ctx.path,
-                &node,
-                super::META.id,
-                msg.into(),
-                Severity::Error,
-            ));
-        }
-    }
+/// True when the crate cannot use `OnceLock`.
+/// Causes: `#![no_std]` file or crate root, or MSRV below 1.70.
+fn std_replacement_unavailable(ctx: &crate::rules::backend::CheckCtx) -> bool {
+    crate::project::source_declares_no_std(ctx.source)
+        || ctx.project.crate_root_is_no_std(ctx.path)
+        || ctx
+            .project
+            .nearest_cargo_manifest(ctx.path)
+            .is_some_and(|m| m.rust_version().is_below(ONCE_LOCK_STABILIZED.0, ONCE_LOCK_STABILIZED.1))
 }
 
 /// True when `type_text` (the `type` child of a `generic_type`) denotes the
@@ -507,5 +498,34 @@ mod tests {
             crate::rules::test_helpers::run_rule(&Check, ONCE_CELL_SRC, &foo_path).is_empty(),
             "workspace-inherited MSRV below 1.70 must exempt"
         );
+    }
+
+    // Tests bypass the engine prefilter. Pin its soundness here.
+    #[test]
+    fn prefilter_covers_flagged_shapes() {
+        use crate::rules::backend::AstCheck;
+        let tokens = Check.prefilter().expect("rule defines a prefilter");
+        let flagged = [
+            "lazy_static! { static ref FOO: String = String::new(); }",
+            "static FOO: once_cell::sync::Lazy<String> = once_cell::sync::Lazy::new(String::new);",
+            "use once_cell::sync::OnceCell;\nfn f() { let c: OnceCell<u32> = OnceCell::new(); }",
+            "use once_cell::sync::{Lazy, OnceCell};\nfn f() { let c: OnceCell<u32> = OnceCell::new(); }",
+            "use once_cell::unsync::OnceCell;\nfn f() { let c: OnceCell<u32> = OnceCell::new(); }",
+        ];
+        for src in flagged {
+            assert!(!run(src).is_empty(), "fixture must be flagged: {src}");
+            assert!(
+                tokens.iter().any(|token| src.contains(token)),
+                "prefilter would skip a flagged file: {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn gates_apply_only_to_flagged_nodes() {
+        let src = "fn f(v: Vec<Option<u8>>) -> Option<Vec<u8>> { None }\n\
+                   lazy_static! { static ref FOO: Vec<u8> = Vec::new(); }\n";
+        assert_eq!(run_in_crate("fn main() {}\n", src).len(), 1, "std crate flags only lazy_static!");
+        assert!(run_in_crate("#![no_std]\n", src).is_empty(), "no_std crate root exempts");
     }
 }
