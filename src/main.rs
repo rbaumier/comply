@@ -39,6 +39,7 @@ mod oxc_helpers;
 mod oxlint;
 mod oxlint_config;
 mod parsing;
+mod partial_scan;
 mod project;
 mod rules;
 mod runner_helpers;
@@ -48,7 +49,6 @@ mod tui;
 mod typeaware;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::hash::{Hash, Hasher};
 use std::io::IsTerminal;
 use std::num::NonZeroUsize;
 use std::process::ExitCode;
@@ -58,6 +58,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use cli::{Cli, Command, ConfigAction, ScanMode};
 use config::Config;
+use cross_file_cache::Detector;
 use diagnostic::Diagnostic;
 use files::{Language, SourceFile};
 
@@ -509,6 +510,7 @@ struct Timings {
     discovery: Duration,
     config: Duration,
     fix: Duration,
+    prepass: Duration,
     project_index: Duration,
     oxlint: Duration,
     engine_ts: Duration,
@@ -534,6 +536,7 @@ fn print_timings(t: &Timings) {
     if t.fix > Duration::ZERO {
         eprintln!("  fix           {}", fmt_ms(t.fix));
     }
+    eprintln!("  prepass       {}", fmt_ms(t.prepass));
     eprintln!("  project index {}", fmt_ms(t.project_index));
     eprintln!("  -- typescript --");
     eprintln!("{}", oxlint_timing_line(t));
@@ -646,23 +649,22 @@ fn run_cross_file_rules(
     let mut out = Vec::new();
     if files.len() >= 2 {
         if wants(clone_detection::RULE_ID) {
-            out.extend(clone_detection::lint_files(files, config, None));
+            out.extend(cross_file_cache::lint_files::<clone_detection::Pass>(
+                files,
+                &[],
+                config,
+                None,
+            ));
         }
         if wants(comment_duplicate_detection::RULE_ID) {
-            out.extend(comment_duplicate_detection::lint_files(
-                files,
-                &[],
-                config,
-                None,
-            ));
+            out.extend(cross_file_cache::lint_files::<
+                comment_duplicate_detection::Pass,
+            >(files, &[], config, None));
         }
         if wants(function_duplicate_detection::RULE_ID) {
-            out.extend(function_duplicate_detection::lint_files(
-                files,
-                &[],
-                config,
-                None,
-            ));
+            out.extend(cross_file_cache::lint_files::<
+                function_duplicate_detection::Pass,
+            >(files, &[], config, None));
         }
     }
     out
@@ -702,7 +704,7 @@ fn lint_with_rules(
     let (diagnostics, clean_files) = if filter.iter().any(|id| rule_requires_subprocess(id)) {
         let type_aware = filter.iter().any(|id| rule_requires_type_aware(id));
         let mut timings = Timings::default();
-        collect_all_diagnostics(&discovered, &config, &mut timings, type_aware, false)?
+        collect_all_diagnostics(&discovered, &config, &mut timings, type_aware, None)?
     } else {
         let all_refs: Vec<&SourceFile> = discovered.iter().collect();
         let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&all_refs, &config));
@@ -790,7 +792,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
         &config,
         &mut timings,
         type_aware_rules_active(&discovered, &config),
-        cli.is_partial_scan(),
+        partial_scan::PartialScan::new(&mode).as_ref(),
     )?;
 
     let t_post = Instant::now();
@@ -888,7 +890,7 @@ fn collect_all_diagnostics(
     config: &Config,
     timings: &mut Timings,
     type_aware: bool,
-    is_partial: bool,
+    partial: Option<&partial_scan::PartialScan>,
 ) -> Result<(Vec<Diagnostic>, FxHashSet<std::path::PathBuf>)> {
     let by_lang = partition_by_language(discovered);
     let mut diagnostics = Vec::with_capacity(discovered.len());
@@ -897,34 +899,32 @@ fn collect_all_diagnostics(
     // Cross-file rules (unused-dependency, dead-export, unused-file) need
     // a complete import index, so walk the full project tree for the
     // ProjectCtx when running a partial scan.
-    let full_project_files: Vec<SourceFile>;
+    let project_root =
+        partial.map(|scan| scan.project_root(discovered.first().map(|f| f.path.as_path())));
+    let full_project_files: Vec<SourceFile> = match &project_root {
+        Some(root) => files::discover(&cli::ScanMode::All(root.clone()))?,
+        None => Vec::new(),
+    };
+    let is_partial = partial.is_some();
+    let discovered_refs: Vec<&SourceFile> = discovered.iter().collect();
     let index_refs: Vec<&SourceFile> = if is_partial {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let start = discovered
-            .first()
-            .map(|f| {
-                let p = f.path.parent().unwrap_or(std::path::Path::new("."));
-                if p.as_os_str().is_empty() { &cwd } else { p }
-            })
-            .unwrap_or(&cwd);
-        let root = crate::project::walk_up_finding(start, "package.json")
-            .or_else(|| crate::project::walk_up_finding(start, ".git"))
-            .unwrap_or_else(|| start.to_path_buf());
-        let root = if root.as_os_str().is_empty() {
-            std::path::PathBuf::from(".")
-        } else {
-            root
-        };
-        full_project_files = files::discover(&cli::ScanMode::All(root))?;
         full_project_files.iter().collect()
     } else {
-        full_project_files = Vec::new();
-        discovered.iter().collect()
+        discovered_refs.clone()
+    };
+    let t_prepass = Instant::now();
+    // One canonicalize per spelled path, shared by the linted/reference split,
+    // the import index and the cache keys.
+    let canonical = if is_partial {
+        let union: Vec<&SourceFile> = index_refs.iter().chain(&discovered_refs).copied().collect();
+        cross_file_cache::canonicalize_all(&union)
+    } else {
+        cross_file_cache::canonicalize_all(&index_refs)
     };
     let linted: Vec<std::path::PathBuf> = if is_partial {
         discovered
             .iter()
-            .filter_map(|f| std::fs::canonicalize(&f.path).ok())
+            .filter_map(|f| canonical.get(&f.path).cloned())
             .collect()
     } else {
         Vec::new()
@@ -934,23 +934,16 @@ fn collect_all_diagnostics(
     let reference: Vec<&SourceFile> = full_project_files
         .iter()
         .filter(|f| {
-            std::fs::canonicalize(&f.path).map_or(true, |p| !linted_set.contains(p.as_path()))
+            canonical
+                .get(&f.path)
+                .is_none_or(|p| !linted_set.contains(p.as_path()))
         })
         .collect();
 
     // Only partial scans re-read the same unchanged files.
-    let cache_dir = is_partial
-        .then(|| {
-            let cwd = std::fs::canonicalize(std::env::current_dir().ok()?).ok()?;
-            let mut hasher = rustc_hash::FxHasher::default();
-            cwd.hash(&mut hasher);
-            let dir = clippy::config_writer::user_cache_dir()
-                .join("comply/cross-file")
-                .join(format!("{:016x}", hasher.finish()));
-            std::fs::create_dir_all(&dir).ok()?;
-            Some(dir)
-        })
-        .flatten();
+    let cache_dir = project_root
+        .as_deref()
+        .and_then(cross_file_cache::CacheDir::for_project);
     let clones_enabled =
         index_refs.len() >= 2 && !config.is_rule_globally_disabled(clone_detection::RULE_ID);
     let dup_comments_enabled = index_refs.len() >= 2
@@ -958,18 +951,52 @@ fn collect_all_diagnostics(
     let func_dups_enabled = index_refs.len() >= 2
         && !config.is_rule_globally_disabled(function_duplicate_detection::RULE_ID);
 
-    // Clone detection only needs the file list, not the import index, so its
-    // `rayon::join` arm runs concurrently with the other arm's full chain:
-    // `ProjectCtx::load` (index build) followed by the language engines.
-    // Building the index is no longer a serial prelude — it overlaps the
-    // clones' tree-sitter tokenize pass, and the engine overlaps the clones'
-    // sequential tail as before. The engine arm owns the project and returns
-    // it so it escapes for the post-filtering passes below.
+    // Every project-wide pass reads and parses a file once, in one prepass.
+    let index_pass = crate::project::import_index::IndexPass::new(&index_refs);
+    let clones = clones_enabled.then(|| {
+        clone_detection::Pass::new(&discovered_refs, &reference, config, cache_dir.as_ref())
+    });
+    let dup_comments = dup_comments_enabled.then(|| {
+        comment_duplicate_detection::Pass::new(
+            &discovered_refs,
+            &reference,
+            config,
+            cache_dir.as_ref(),
+        )
+    });
+    let func_dups = func_dups_enabled.then(|| {
+        function_duplicate_detection::Pass::new(
+            &discovered_refs,
+            &reference,
+            config,
+            cache_dir.as_ref(),
+        )
+    });
+    let mut consumers: Vec<&dyn cross_file_cache::Consumer> = vec![&index_pass];
+    if let Some(pass) = &clones {
+        consumers.push(pass);
+    }
+    if let Some(pass) = &dup_comments {
+        consumers.push(pass);
+    }
+    if let Some(pass) = &func_dups {
+        consumers.push(pass);
+    }
+    cross_file_cache::prepass(&consumers, &canonical);
+    timings.prepass = t_prepass.elapsed();
+
+    // The duplicate passes need no import index: their tails run beside the
+    // index build and the language engines. The engine arm owns the project
+    // and returns it so it escapes for the post-filtering passes below.
     let engine_work =
         || -> Result<(std::sync::Arc<crate::project::ProjectCtx>, Vec<Diagnostic>)> {
             let t_index = Instant::now();
-            let project =
-                std::sync::Arc::new(crate::project::ProjectCtx::load(&index_refs, config));
+            let index = index_pass.finish(&canonical);
+            let project = std::sync::Arc::new(crate::project::ProjectCtx::load_with_index(
+                &index_refs,
+                config,
+                index,
+            ));
             timings.project_index = t_index.elapsed();
 
             if is_partial {
@@ -1031,33 +1058,21 @@ fn collect_all_diagnostics(
             Ok((project, diags))
         };
     let clones_work = || -> (Vec<Diagnostic>, std::time::Duration) {
-        if !clones_enabled {
-            return (Vec::new(), std::time::Duration::ZERO);
-        }
         let t = Instant::now();
-        // The first file seen is canonical, so references go first.
-        let all_refs: Vec<&SourceFile> = reference.iter().copied().chain(discovered).collect();
-        let d = clone_detection::lint_files(&all_refs, config, cache_dir.as_deref());
-        (d, t.elapsed())
+        let diags = clones
+            .map(clone_detection::Pass::finish)
+            .unwrap_or_default();
+        (diags, t.elapsed())
     };
     let dup_comments_work = || -> Vec<Diagnostic> {
-        if !dup_comments_enabled {
-            return Vec::new();
-        }
-        let all_refs: Vec<&SourceFile> = discovered.iter().collect();
-        comment_duplicate_detection::lint_files(&all_refs, &reference, config, cache_dir.as_deref())
+        dup_comments
+            .map(comment_duplicate_detection::Pass::finish)
+            .unwrap_or_default()
     };
     let func_dups_work = || -> Vec<Diagnostic> {
-        if !func_dups_enabled {
-            return Vec::new();
-        }
-        let all_refs: Vec<&SourceFile> = discovered.iter().collect();
-        function_duplicate_detection::lint_files(
-            &all_refs,
-            &reference,
-            config,
-            cache_dir.as_deref(),
-        )
+        func_dups
+            .map(function_duplicate_detection::Pass::finish)
+            .unwrap_or_default()
     };
 
     let (engine_res, ((clone_diags, clones_elapsed), (dup_diags, func_dup_diags))) =

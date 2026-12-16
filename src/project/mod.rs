@@ -3451,6 +3451,11 @@ impl ProjectCtx {
     /// every TS/JS/TSX input to build `import_index` — cross-file rules are
     /// noisy/wrong without it, so we don't make that lookup lazy.
     pub fn load(files: &[&SourceFile], config: &Config) -> Self {
+        Self::load_with_index(files, config, ImportIndex::build(files))
+    }
+
+    /// `load` with an import index already built from `files`.
+    pub fn load_with_index(files: &[&SourceFile], config: &Config, index: ImportIndex) -> Self {
         let root = detect_project_root(files);
         let pkg = root
             .as_ref()
@@ -3497,7 +3502,6 @@ impl ProjectCtx {
         // access) means the cost is paid once in the main thread before rule
         // dispatch fans out across rayon workers — rules see an already-built
         // `ImportIndex` and never contend on `OnceLock::get_or_init`.
-        let index = ImportIndex::build(files);
         let _ = ctx.import_index.set(index);
 
         // Cross-file Kubernetes index. Same eager-build rationale as
@@ -7506,6 +7510,30 @@ pub(crate) fn walk_up_finding(start: &Path, target: &str) -> Option<PathBuf> {
             return Some(dir.to_path_buf());
         }
         cur = dir.parent();
+    }
+    None
+}
+
+/// `walk_up_finding` that never climbs above `ceiling`: `start`'s nearest
+/// ancestor holding `target`, checking `ceiling` last, spelled like `start`.
+/// `None` when `start` is not under `ceiling` (compared canonically, so a
+/// symlinked spelling of either still matches) or no checked dir holds `target`.
+pub(crate) fn walk_up_finding_within(
+    start: &Path,
+    target: &str,
+    ceiling: &Path,
+) -> Option<PathBuf> {
+    let ceiling = std::fs::canonicalize(ceiling).ok()?;
+    if !std::fs::canonicalize(start).ok()?.starts_with(&ceiling) {
+        return None;
+    }
+    for dir in start.ancestors() {
+        if dir.join(target).exists() {
+            return Some(dir.to_path_buf());
+        }
+        if std::fs::canonicalize(dir).is_ok_and(|dir| dir == ceiling) {
+            return None;
+        }
     }
     None
 }

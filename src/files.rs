@@ -234,14 +234,18 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
         ScanMode::Range(from, to) => git_diff_files(&[from.as_str(), to.as_str()])?,
     };
     let top = git_toplevel(Path::new("."))?;
-    // `git show` lists paths from the repository root, `git diff --relative`
-    // from the working directory.
-    let base = if matches!(mode, ScanMode::Commit(_)) {
+    let base = if lists_repo_relative_paths(mode) {
         top.clone()
     } else {
         working_directory()?
     };
     Ok(drop_complyignored(files, &base, &top))
+}
+
+/// `git show` lists paths from the repository root, `git diff --relative`
+/// from the working directory.
+pub(crate) fn lists_repo_relative_paths(mode: &ScanMode) -> bool {
+    matches!(mode, ScanMode::Commit(_))
 }
 
 fn working_directory() -> Result<PathBuf> {
@@ -289,7 +293,7 @@ fn complyignore_in(dir: &Path) -> Option<Gitignore> {
 }
 
 /// The absolute root of the repository that holds `dir`.
-fn git_toplevel(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn git_toplevel(dir: &Path) -> Result<PathBuf> {
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)

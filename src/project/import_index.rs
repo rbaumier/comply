@@ -49,14 +49,16 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use oxc_resolver::{
     ResolveOptions, Resolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
 use rayon::prelude::*;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use crate::files::{Language, SourceFile};
+use crate::parsing::SharedParse;
 use crate::rules::no_implicit_deps::is_bare_specifier;
 use crate::rules::walker::walk_tree;
 
@@ -424,21 +426,17 @@ impl ImportIndex {
     /// the cross-file references they declare.
     #[must_use]
     pub fn build(files: &[&SourceFile]) -> Self {
-        // Per-file parse + extract runs in parallel; each worker gets its own
-        // `Parser` because `tree_sitter::Parser` is !Sync. `map_init` is the
-        // same pattern the engine already uses for rule dispatch.
-        let per_file_raw: Vec<(PathBuf, PathBuf, FileExtract)> = files
-            .par_iter()
-            .filter(|f| is_indexable(f.language))
-            .map_init(Parser::new, |parser, file| {
-                extract_for(parser, file)
-                    .map(|(canon, extract)| (file.path.clone(), canon, extract))
-            })
-            .flatten()
-            .collect();
+        let pass = IndexPass::new(files);
+        let canonical = crate::cross_file_cache::canonicalize_all(&pass.files);
+        crate::cross_file_cache::prepass(&[&pass], &canonical);
+        pass.finish(&canonical)
+    }
 
-        // Raw → canonical map, reusing the canonicalization extract_for already
-        // did. Lets cross-file rules canonicalize `ctx.path` with a map hit.
+    /// `per_file_raw` holds each extracted file's spelled path, canonical
+    /// path and extract.
+    fn build_from_extracts(per_file_raw: Vec<(PathBuf, PathBuf, FileExtract)>) -> Self {
+        // Raw → canonical map. Lets cross-file rules canonicalize `ctx.path`
+        // with a map hit.
         let mut canonical: FxHashMap<PathBuf, PathBuf> =
             FxHashMap::with_capacity_and_hasher(per_file_raw.len(), Default::default());
         let mut rust_enums: FxHashMap<PathBuf, FxHashMap<String, crate::project::EnumDecl>> =
@@ -1735,46 +1733,96 @@ fn compute_client_reachable(
     reachable
 }
 
-fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<(PathBuf, FileExtract)> {
-    let source = std::fs::read_to_string(&file.path).ok()?;
+/// The index pass: every indexable file's extract, fed by
+/// `cross_file_cache::prepass`.
+pub struct IndexPass<'f> {
+    files: Vec<&'f SourceFile>,
+    extracts: Vec<OnceLock<Option<FileExtract>>>,
+}
+
+impl<'f> IndexPass<'f> {
+    #[must_use]
+    pub fn new(files: &[&'f SourceFile]) -> Self {
+        let files: Vec<&SourceFile> = files
+            .iter()
+            .copied()
+            .filter(|f| is_indexable(f.language))
+            .collect();
+        let extracts = std::iter::repeat_with(OnceLock::new)
+            .take(files.len())
+            .collect();
+        Self { files, extracts }
+    }
+
+    /// Build the index. A file missing from `canonical` keys on its spelled
+    /// path; an unreadable or unparsable file is left out.
+    #[must_use]
+    pub fn finish(self, canonical: &crate::cross_file_cache::CanonicalPaths) -> ImportIndex {
+        let per_file_raw: Vec<(PathBuf, PathBuf, FileExtract)> = self
+            .files
+            .iter()
+            .zip(self.extracts)
+            .filter_map(|(file, extract)| {
+                let extract = extract.into_inner().flatten()?;
+                let canon = canonical
+                    .get(&file.path)
+                    .cloned()
+                    .unwrap_or_else(|| file.path.clone());
+                Some((file.path.clone(), canon, extract))
+            })
+            .collect();
+        ImportIndex::build_from_extracts(per_file_raw)
+    }
+}
+
+impl crate::cross_file_cache::Consumer for IndexPass<'_> {
+    fn files(&self) -> &[&SourceFile] {
+        &self.files
+    }
+
+    fn visit(&self, pos: usize, file: &mut crate::cross_file_cache::FileVisit<'_>) {
+        let extract = extract_for(self.files[pos], &mut file.shared);
+        assert!(
+            self.extracts[pos].set(extract).is_ok(),
+            "prepass visits each position once"
+        );
+    }
+}
+
+fn extract_for(file: &SourceFile, shared: &mut SharedParse<'_>) -> Option<FileExtract> {
+    let source = shared.source();
     if matches!(file.language, Language::Rust) {
-        let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
-        parser.set_language(&lang).ok()?;
-        let tree = parser.parse(source.as_bytes(), None)?;
+        let tree = shared.tree()?;
         let (exports, imports, mod_decls, declares_opaque_mods) =
-            extract_rust(&tree, source.as_bytes());
-        let canon = std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
-        let rust_enums = if crate::project::source_declares_enum(&source) {
+            extract_rust(tree, source.as_bytes());
+        let rust_enums = if crate::project::source_declares_enum(source) {
             crate::project::collect_enum_decls(tree.root_node(), source.as_bytes())
         } else {
             FxHashMap::default()
         };
         // Cross-file call-site tracking is TS-only for now.
-        return Some((
-            canon,
-            FileExtract {
-                exports,
-                imports,
-                calls: Vec::new(),
-                dynamic_dirs: Vec::new(),
-                glob_imports: Vec::new(),
-                mod_decls,
-                declares_opaque_mods,
-                module_augmentations: Vec::new(),
-                dom_tree_methods: DomTreeMethods::default(),
-                has_use_client: false,
-                rust_enums,
-            },
-        ));
+        return Some(FileExtract {
+            exports,
+            imports,
+            calls: Vec::new(),
+            dynamic_dirs: Vec::new(),
+            glob_imports: Vec::new(),
+            mod_decls,
+            declares_opaque_mods,
+            module_augmentations: Vec::new(),
+            dom_tree_methods: DomTreeMethods::default(),
+            has_use_client: false,
+            rust_enums,
+        });
     }
     if matches!(file.language, Language::Vue) {
-        return extract_vue(parser, &source, &file.path);
+        return extract_vue(shared);
     }
     if matches!(file.language, Language::Markdown) {
-        return extract_markdown(&source, &file.path);
+        return extract_markdown(source);
     }
     if matches!(file.language, Language::Html) {
-        return extract_html(&source, &file.path);
+        return extract_html(source);
     }
     if !matches!(
         file.language,
@@ -1789,7 +1837,7 @@ fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<(PathBuf, FileE
     // pathological input; a failed parse drops the file from the index, the
     // same outcome a tree-sitter parse failure produced.
     let mut extract = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        extract_ts_oxc(&source, &file.path)
+        extract_ts_oxc(source, &file.path)
     }))
     .ok()
     .flatten()?;
@@ -1798,20 +1846,14 @@ fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<(PathBuf, FileE
     // no extra read, no extra parse. Marks this file as a Next.js client-graph
     // seed so `ImportIndex::build` can propagate the `"use client"` boundary to
     // the modules it imports.
-    extract.has_use_client = crate::rules::file_ctx::scan_directives(&source).use_client;
-
-    // Absolute-path canonicalization: rules compare paths by value, so two
-    // different spellings of the same file (relative vs absolute) would miss
-    // each other. Fall back to the given path if canonicalize fails.
-    let canon = std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
-    Some((canon, extract))
+    extract.has_use_client = crate::rules::file_ctx::scan_directives(source).use_client;
+    Some(extract)
 }
 
-fn extract_vue(parser: &mut Parser, source: &str, path: &Path) -> Option<(PathBuf, FileExtract)> {
-    let vue_lang = tree_sitter_vue_updated::language();
-    parser.set_language(&vue_lang).ok()?;
-    let vue_tree = parser.parse(source.as_bytes(), None)?;
-    let blocks = crate::rules::vue_sfc::extract_scripts(&vue_tree, source);
+fn extract_vue(shared: &mut SharedParse<'_>) -> Option<FileExtract> {
+    let source = shared.source();
+    let blocks = crate::rules::vue_sfc::extract_scripts(shared.tree()?, source);
+    let parser = shared.parser();
 
     let ts_grammar: tree_sitter::Language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
     let tsx_grammar: tree_sitter::Language = tree_sitter_typescript::LANGUAGE_TSX.into();
@@ -1899,23 +1941,19 @@ fn extract_vue(parser: &mut Parser, source: &str, path: &Path) -> Option<(PathBu
         });
     }
 
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    Some((
-        canon,
-        FileExtract {
-            exports,
-            imports,
-            calls,
-            dynamic_dirs,
-            glob_imports,
-            mod_decls: Vec::new(),
-            declares_opaque_mods: false,
-            module_augmentations: Vec::new(),
-            dom_tree_methods: DomTreeMethods::default(),
-            has_use_client: false,
-            rust_enums: FxHashMap::default(),
-        },
-    ))
+    Some(FileExtract {
+        exports,
+        imports,
+        calls,
+        dynamic_dirs,
+        glob_imports,
+        mod_decls: Vec::new(),
+        declares_opaque_mods: false,
+        module_augmentations: Vec::new(),
+        dom_tree_methods: DomTreeMethods::default(),
+        has_use_client: false,
+        rust_enums: FxHashMap::default(),
+    })
 }
 
 /// Extract the cross-file references a Markdown / MDX file makes.
@@ -1936,7 +1974,7 @@ fn extract_vue(parser: &mut Parser, source: &str, path: &Path) -> Option<(PathBu
 ///   every export of the referenced file is treated as live.
 ///
 /// Only import edges are produced; a Markdown file declares no exports.
-fn extract_markdown(source: &str, path: &Path) -> Option<(PathBuf, FileExtract)> {
+fn extract_markdown(source: &str) -> Option<FileExtract> {
     let mut imports = Vec::new();
 
     let import_only = blank_non_import_lines(source);
@@ -1951,14 +1989,10 @@ fn extract_markdown(source: &str, path: &Path) -> Option<(PathBuf, FileExtract)>
 
     imports.extend(extract_doc_includes(source));
 
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    Some((
-        canon,
-        FileExtract {
-            imports,
-            ..FileExtract::default()
-        },
-    ))
+    Some(FileExtract {
+        imports,
+        ..FileExtract::default()
+    })
 }
 
 /// Collect doc-framework source includes from a Markdown / MDX file as
@@ -2142,7 +2176,7 @@ fn vitepress_snippet_specifier(line: &str) -> Option<String> {
 /// (`./styles.css`) resolve to no indexed module and drop out during resolution.
 ///
 /// Only import edges are produced; an HTML file declares no exports.
-fn extract_html(source: &str, path: &Path) -> Option<(PathBuf, FileExtract)> {
+fn extract_html(source: &str) -> Option<FileExtract> {
     let imports: Vec<ImportedSymbol> = html_script_specifiers(source)
         .into_iter()
         .enumerate()
@@ -2159,14 +2193,10 @@ fn extract_html(source: &str, path: &Path) -> Option<(PathBuf, FileExtract)> {
         })
         .collect();
 
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    Some((
-        canon,
-        FileExtract {
-            imports,
-            ..FileExtract::default()
-        },
-    ))
+    Some(FileExtract {
+        imports,
+        ..FileExtract::default()
+    })
 }
 
 /// Collect the local `src` of every `<script src="…">` tag in an HTML document,
@@ -8736,7 +8766,7 @@ mod tests {
             }
             other => panic!("unexpected language {other:?}"),
         };
-        let mut parser = Parser::new();
+        let mut parser = tree_sitter::Parser::new();
         parser.set_language(&grammar).unwrap();
         let tree = parser.parse(source.as_bytes(), None).unwrap();
         let bytes = source.as_bytes();

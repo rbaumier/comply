@@ -6,15 +6,14 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use std::path::Path;
-
 use serde::{Deserialize, Serialize};
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use crate::config::Config;
+use crate::cross_file_cache::{CacheDir, Consumer, Detector, FileVisit, PerFile};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::{Language, SourceFile};
-use crate::parsing::parse_with_grammar;
+use crate::parsing::SharedParse;
 use crate::project::import_index::collect_pattern_names;
 
 pub const RULE_ID: &str = "no-duplicate-function";
@@ -203,31 +202,73 @@ pub fn register() -> crate::rules::RuleDef {
     }
 }
 
-/// A copy shared with `reference` reports on the `files` side.
-#[must_use]
-pub fn lint_files(
-    files: &[&SourceFile],
-    reference: &[&SourceFile],
-    config: &Config,
-    cache_dir: Option<&Path>,
-) -> Vec<Diagnostic> {
-    // Sample/example/docs/fixture/fuzz-harness dirs hold intentionally
-    // self-contained, duplicated code; generated files are machine-emitted. Drop
-    // both so a relaxed file is neither reported nor used as a canonical match.
-    let is_checked = |f: &&SourceFile| {
-        is_target_language(f.language)
-            && !crate::rules::file_ctx::scan_path(&f.path).is_relaxed_dir
-            && !crate::rules::file_ctx::is_generated_path(&f.path)
-    };
-    let mut checked: Vec<&SourceFile> = reference.iter().copied().filter(is_checked).collect();
-    let reference_count = checked.len();
-    checked.extend(files.iter().copied().filter(is_checked));
-    let files = checked;
+/// The duplicate-function pass, fed by `cross_file_cache::prepass`.
+pub struct Pass<'f> {
+    per_file: PerFile<'f, FileExtraction>,
+    reference_count: usize,
+    min_body_tokens: usize,
+}
 
-    if files.len() < 2 {
-        return vec![];
+impl<'f> Detector<'f> for Pass<'f> {
+    fn new(
+        files: &[&'f SourceFile],
+        reference: &[&'f SourceFile],
+        config: &Config,
+        cache_dir: Option<&CacheDir>,
+    ) -> Self {
+        // Sample/example/docs/fixture/fuzz-harness dirs hold intentionally
+        // self-contained, duplicated code; generated files are machine-emitted. Drop
+        // both so a relaxed file is neither reported nor used as a canonical match.
+        let is_checked = |f: &&SourceFile| {
+            is_target_language(f.language)
+                && !crate::rules::file_ctx::scan_path(&f.path).is_relaxed_dir
+                && !crate::rules::file_ctx::is_generated_path(&f.path)
+        };
+        let mut checked: Vec<&SourceFile> = reference.iter().copied().filter(is_checked).collect();
+        let reference_count = checked.len();
+        checked.extend(files.iter().copied().filter(is_checked));
+        // Below two files there is nothing to compare: extract nothing.
+        if checked.len() < 2 {
+            checked.clear();
+        }
+
+        // Cross-language rule: its single knob lives in a non-per-language
+        // `[rules.<id>]` block, so the `Language` passed to the lookup is immaterial.
+        let min_body_tokens = config.threshold(RULE_ID, "min_body_tokens", Language::TypeScript);
+        Self {
+            per_file: PerFile::new(checked, cache_dir, RULE_ID, min_body_tokens),
+            reference_count,
+            min_body_tokens,
+        }
     }
 
+    fn finish(self) -> Vec<Diagnostic> {
+        let reference_count = self.reference_count;
+        let files: Vec<&SourceFile> = self.per_file.files().to_vec();
+        if files.len() < 2 {
+            return vec![];
+        }
+        report(&files, reference_count, self.per_file.finish())
+    }
+}
+
+impl Consumer for Pass<'_> {
+    fn files(&self) -> &[&SourceFile] {
+        self.per_file.files()
+    }
+
+    fn visit(&self, pos: usize, file: &mut FileVisit<'_>) {
+        self.per_file.visit(pos, file, |file, shared| {
+            extract_functions(file, shared, self.min_body_tokens)
+        });
+    }
+}
+
+fn report(
+    files: &[&SourceFile],
+    reference_count: usize,
+    per_file: Vec<(std::sync::Arc<str>, FileExtraction)>,
+) -> Vec<Diagnostic> {
     // Nearest crate or package manifest, one walk-up per file.
     // This runs beside `ProjectCtx::load`: no cached accessor.
     let package_dirs: Vec<Option<std::path::PathBuf>> = files
@@ -244,22 +285,11 @@ pub fn lint_files(
         })
         .collect();
 
-    // Cross-language rule: its single knob lives in a non-per-language
-    // `[rules.<id>]` block, so the `Language` passed to the lookup is immaterial.
-    let min_body_tokens = config.threshold(RULE_ID, "min_body_tokens", Language::TypeScript);
-
     // Each file yields its functions, its import map (local-name →
     // module-specifier), and its module-local declarations (top-level
     // non-exported name → signature fingerprint). `collect` preserves file
     // order, so `import_maps[idx]` and `module_local_decls[idx]` belong to the
     // file whose functions carry `file_idx == idx`.
-    let per_file = crate::cross_file_cache::extract_per_file(
-        &files,
-        cache_dir,
-        RULE_ID,
-        min_body_tokens,
-        |parser, file, source| extract_functions(parser, file, source, min_body_tokens),
-    );
     let mut entries: Vec<FnEntry> = Vec::new();
     let mut import_maps: Vec<FxHashMap<String, String>> = Vec::with_capacity(per_file.len());
     let mut module_local_decls: Vec<FxHashMap<String, Vec<u8>>> =
@@ -441,11 +471,11 @@ type FileExtraction = (
 );
 
 fn extract_functions(
-    parser: &mut Parser,
     file: &SourceFile,
-    source: &str,
+    shared: &mut SharedParse<'_>,
     min_body_tokens: usize,
 ) -> FileExtraction {
+    let source = shared.source();
     // Minified/bundled files (e.g. `*-min.js`, `*.min.js`, webpack bundles, or a
     // multi-KB single payload line) are machine-emitted build artifacts whose
     // inlined/copy-pasted helpers flood this pass. Skip them via the same
@@ -457,7 +487,7 @@ fn extract_functions(
     {
         return (Vec::new(), FxHashMap::default(), FxHashMap::default());
     }
-    let Some(tree) = parse_with_grammar(parser, file.language, source.as_bytes()) else {
+    let Some(tree) = shared.tree() else {
         return (Vec::new(), FxHashMap::default(), FxHashMap::default());
     };
     let bytes = source.as_bytes();
@@ -952,7 +982,7 @@ mod tests {
     }
 
     fn run(files: &[&SourceFile]) -> Vec<Diagnostic> {
-        lint_files(files, &[], &Config::default(), None)
+        crate::cross_file_cache::lint_files::<Pass>(files, &[], &Config::default(), None)
     }
 
     /// Drop a `package.json` (so a file under it resolves to that package root)
