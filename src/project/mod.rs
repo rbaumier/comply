@@ -3770,7 +3770,7 @@ impl ProjectCtx {
     ) -> Option<&EnumDecl> {
         let Some(crate_name) = crate_name else {
             // Canonical, like the index builder's `indexed_paths()`.
-            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let canon = self.import_index().canonical(path);
             let manifest = self.nearest_cargo_manifest(&canon)?;
             return self
                 .rust_workspace_enums()
@@ -3789,40 +3789,18 @@ impl ProjectCtx {
             .get_or_init(|| self.build_rust_workspace_enums())
     }
 
+    /// Groups the import index's per-file enums by crate (manifest dir).
     fn build_rust_workspace_enums(&self) -> FxHashMap<PathBuf, FxHashMap<String, EnumDecl>> {
         let mut map: FxHashMap<PathBuf, FxHashMap<String, EnumDecl>> = FxHashMap::default();
-        let mut parser = tree_sitter::Parser::new();
-        if parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
-            .is_err()
-        {
-            return map;
-        }
-        for path in self.import_index().indexed_paths() {
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let Ok(source) = std::fs::read_to_string(path) else {
-                continue;
-            };
-            let declares_enum = source.lines().any(|line| {
-                let line = line.trim_start();
-                line.starts_with("enum ") || (line.starts_with("pub") && line.contains(" enum "))
-            });
-            if !declares_enum {
-                continue;
-            }
+        for (path, enums) in self.import_index().rust_enum_decls() {
             let Some(manifest) = self.nearest_cargo_manifest(path) else {
-                continue;
-            };
-            let Some(tree) = parser.parse(&source, None) else {
                 continue;
             };
             let crate_enums = map
                 .entry(manifest.manifest_dir().to_path_buf())
                 .or_default();
-            for (name, decl) in collect_enum_decls(tree.root_node(), source.as_bytes()) {
-                crate_enums.entry(name).or_default().merge(decl);
+            for (name, decl) in enums {
+                crate_enums.entry(name.clone()).or_default().merge(*decl);
             }
         }
         map
@@ -7429,7 +7407,7 @@ fn collect_non_debug_trait_names(root: tree_sitter::Node, source: &[u8]) -> FxHa
 }
 
 /// A workspace enum's flags; same-name enums of one crate merge.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EnumDecl {
     /// `#[non_exhaustive]`: another crate must keep a `_` arm.
     pub non_exhaustive: bool,
@@ -7438,10 +7416,31 @@ pub struct EnumDecl {
 }
 
 impl EnumDecl {
-    fn merge(&mut self, other: Self) {
+    /// The flags of one `enum_item`.
+    pub(crate) fn of_item(enum_item: tree_sitter::Node, source: &[u8]) -> Self {
+        Self {
+            non_exhaustive: crate::rules::rust_helpers::has_outer_attribute(
+                enum_item,
+                source,
+                "non_exhaustive",
+            ),
+            cfg_gated: crate::rules::rust_helpers::enum_has_cfg_gated_variant(enum_item, source),
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
         self.non_exhaustive |= other.non_exhaustive;
         self.cfg_gated |= other.cfg_gated;
     }
+}
+
+/// Cheap line prefilter for [`collect_enum_decls`]: some line opens with `enum `,
+/// or opens with `pub` and contains ` enum `.
+pub(crate) fn source_declares_enum(source: &str) -> bool {
+    source.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("enum ") || (line.starts_with("pub") && line.contains(" enum "))
+    })
 }
 
 /// Every `enum_item` under `root`, nested `mod`s included, by name.
@@ -7457,14 +7456,10 @@ pub(crate) fn collect_enum_decls(
             && let Some(name_node) = node.child_by_field_name("name")
             && let Ok(name) = name_node.utf8_text(source)
         {
-            decls.entry(name.to_owned()).or_default().merge(EnumDecl {
-                non_exhaustive: crate::rules::rust_helpers::has_outer_attribute(
-                    node,
-                    source,
-                    "non_exhaustive",
-                ),
-                cfg_gated: crate::rules::rust_helpers::enum_has_cfg_gated_variant(node, source),
-            });
+            decls
+                .entry(name.to_owned())
+                .or_default()
+                .merge(EnumDecl::of_item(node, source));
         }
         stack.extend(node.children(&mut cursor));
     }
