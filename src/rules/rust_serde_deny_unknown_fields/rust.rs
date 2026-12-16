@@ -367,7 +367,7 @@ fn is_opaque_round_trip_struct(
     attrs: &[String],
 ) -> bool {
     let source = ctx.source.as_bytes();
-    if !is_effectively_pub(struct_node, source, ctx.path)
+    if !is_effectively_pub(struct_node, source, ctx.project, ctx.path)
         || !crate_has_external_consumers(ctx.project, ctx.path)
         || !attrs.iter().any(|a| derives_serialize(a))
     {

@@ -128,7 +128,7 @@ crate::ast_check! { on ["struct_item"] prefilter = ["struct"] => |node, source, 
     let Ok(name) = name_node.utf8_text(source) else { return; };
     // A hand-written `impl Clone` / `impl PartialEq` is the author's explicit
     // opt-out from the derive — the wrapped value needs custom semantics.
-    if file_impls_trait_for_type(node, source, &["Clone", "PartialEq"], name) { return; }
+    if file_impls_trait_for_type(node, ctx, &["Clone", "PartialEq"], name) { return; }
     // `#[cfg_attr(feature = "x", derive(Clone))]` derives under a build
     // configuration this check cannot resolve, so its trait list is unknown.
     if has_conditional_derive(node, source) { return; }

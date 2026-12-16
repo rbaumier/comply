@@ -172,7 +172,7 @@ crate::ast_check! { on ["struct_item"] prefilter = ["derive"] => |node, source, 
     if no_field_leaks_a_secret(node, source) { return; }
     // A hand-written `Debug`/`Display` is the author's own rendering decision;
     // the struct is not relying on a derive to print itself.
-    if file_impls_trait_for_type(node, source, &["Debug", "Display"], name) { return; }
+    if file_impls_trait_for_type(node, ctx, &["Debug", "Display"], name) { return; }
 
     // Anchor on the `#[derive(…)]` rather than the struct: that attribute is
     // the line the reader has to change.

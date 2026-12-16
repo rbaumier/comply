@@ -249,21 +249,29 @@ fn operand_is_float_zero(node: tree_sitter::Node, source: &[u8]) -> bool {
 }
 
 /// Walk upward from `node`, scanning preceding siblings at each level for a
-/// `let_declaration`, and return the first `extract(decl)` that is `Some`.
+/// `let_declaration`, and return the `extract(decl)` that is `Some` nearest
+/// before the climbed node. Each level is read with one forward cursor pass:
+/// `prev_named_sibling` re-scans the parent's children on every step.
 fn find_let_decl<T>(
     node: tree_sitter::Node,
     extract: impl Fn(tree_sitter::Node) -> Option<T>,
 ) -> Option<T> {
     let mut cur = node;
     while let Some(parent) = cur.parent() {
-        let mut sibling = cur.prev_named_sibling();
-        while let Some(s) = sibling {
-            if s.kind() == "let_declaration"
-                && let Some(found) = extract(s)
-            {
-                return Some(found);
+        let mut nearest = None;
+        let mut cursor = parent.walk();
+        for sibling in parent.named_children(&mut cursor) {
+            if sibling.id() == cur.id() {
+                break;
             }
-            sibling = s.prev_named_sibling();
+            if sibling.kind() == "let_declaration"
+                && let Some(found) = extract(sibling)
+            {
+                nearest = Some(found);
+            }
+        }
+        if nearest.is_some() {
+            return nearest;
         }
         cur = parent;
     }
@@ -650,5 +658,20 @@ mod tests {
         ] {
             assert_eq!(run_on(src).len(), 1, "should still flag: {src}");
         }
+    }
+
+    #[test]
+    fn reads_the_nearest_preceding_binding_of_a_shadowed_name() {
+        // The binding nearest before the comparison decides the type.
+        let int_last = "fn f(y: i32) -> bool { let x: f64 = 1.0; let x: i32 = 1; x == y }";
+        assert!(run_on(int_last).is_empty());
+        let float_last = "fn f(y: f64) -> bool { let x: i32 = 1; let x: f64 = 1.0; x == y }";
+        assert_eq!(flagged_sources(float_last), ["x == y"]);
+    }
+
+    #[test]
+    fn reads_a_binding_from_an_outer_block() {
+        let src = "fn f(y: f64) -> bool { let x: f64 = 1.0; { let z = 2; x == y } }";
+        assert_eq!(flagged_sources(src), ["x == y"]);
     }
 }

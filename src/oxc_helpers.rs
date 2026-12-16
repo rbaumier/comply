@@ -174,6 +174,11 @@ pub fn reset_file_caches() {
 /// for a given source, so we scan once per distinct needle. The cache
 /// auto-invalidates when `source`'s `(ptr, len)` identity changes.
 pub fn source_contains(source: &str, needle: &str) -> bool {
+    source_bytes_contain(source.as_bytes(), needle)
+}
+
+/// [`source_contains`] for a source held as bytes, sharing its per-file memo.
+pub fn source_bytes_contain(source: &[u8], needle: &str) -> bool {
     let ptr = source.as_ptr() as usize;
     let len = source.len();
     SOURCE_CONTAINS.with(|c| {
@@ -186,7 +191,7 @@ pub fn source_contains(source: &str, needle: &str) -> bool {
         if let Some(&hit) = c.hits.get(needle) {
             return hit;
         }
-        let hit = memchr::memmem::find(source.as_bytes(), needle.as_bytes()).is_some();
+        let hit = memchr::memmem::find(source, needle.as_bytes()).is_some();
         c.hits.insert(needle.to_string(), hit);
         hit
     })

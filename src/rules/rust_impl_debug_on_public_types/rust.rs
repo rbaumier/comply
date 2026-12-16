@@ -169,7 +169,7 @@ impl AstCheck for Check {
         // form where the file is pulled in by a non-`pub` `mod foo;` in its
         // parent. It reads those parent files from disk, so it runs after the
         // cheap guards above.
-        if !is_effectively_pub(node, source_bytes, ctx.path) {
+        if !is_effectively_pub(node, source_bytes, ctx.project, ctx.path) {
             return;
         }
         if has_doc_hidden(node, source_bytes) {
@@ -211,7 +211,7 @@ impl AstCheck for Check {
         // implement it, and the bound usually lives on an `impl` block, not the
         // struct itself — so this scans both. Same "can't derive" class as a
         // raw-pointer field.
-        if holds_closure_typed_field(node, name, source_bytes) {
+        if holds_closure_typed_field(node, name, source_bytes, ctx) {
             return;
         }
         // A field whose type is a trait object (`dyn Trait`, in any wrapper:
@@ -226,7 +226,7 @@ impl AstCheck for Check {
             return;
         }
         // A hand-written `Debug` impl for this type anywhere in the file.
-        if has_manual_debug_impl(node, name, source_bytes) {
+        if has_manual_debug_impl(node, name, ctx) {
             return;
         }
         // A `Debug` impl generated for this type by a `macro_rules!` invocation
@@ -358,7 +358,7 @@ fn derive_lists_opaque_entry(attribute_item: tree_sitter::Node, source: &[u8]) -
 
 /// True when the file contains a hand-written `Debug` impl for `name`.
 ///
-/// Walks every `impl_item` in the file from the `source_file` root. An
+/// Reads every `impl_item` of the file from `ctx.rust_impl_items`. An
 /// `impl_item` is a *trait* impl only when it has a `trait` field (inherent
 /// impls have none and are skipped). The trait matches `Debug` when its final
 /// `::` segment is `Debug`, covering `Debug`, `fmt::Debug`, `std::fmt::Debug`,
@@ -367,28 +367,16 @@ fn derive_lists_opaque_entry(attribute_item: tree_sitter::Node, source: &[u8]) -
 /// leading path — equals `name` exactly. The `impl<...>` generic-parameter
 /// clause is a separate node that does not affect the `trait`/`type` fields, so
 /// generic impls (`impl<T: Debug> Debug for Wrapper<'_, T>`) match naturally.
-fn has_manual_debug_impl(node: tree_sitter::Node, name: &str, source: &[u8]) -> bool {
-    let mut root = node;
-    while let Some(parent) = root.parent() {
-        root = parent;
-    }
-    let mut cursor = root.walk();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        if n.kind() == "impl_item"
-            && let Some(trait_node) = n.child_by_field_name("trait")
-            && let Ok(trait_text) = trait_node.utf8_text(source)
-            && trait_text.rsplit("::").next() == Some("Debug")
-            && let Some(target_node) = n.child_by_field_name("type")
-            && base_type_name(target_node, source) == Some(name)
-        {
-            return true;
-        }
-        for child in n.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    false
+fn has_manual_debug_impl(node: tree_sitter::Node, name: &str, ctx: &CheckCtx) -> bool {
+    let source = ctx.source.as_bytes();
+    ctx.rust_impl_items(node).iter().any(|item| {
+        item.trait_text(source)
+            .is_some_and(|trait_text| trait_text.rsplit("::").next() == Some("Debug"))
+            && item
+                .node(node)
+                .and_then(|n| n.child_by_field_name("type"))
+                .is_some_and(|target| base_type_name(target, source) == Some(name))
+    })
 }
 
 /// The base type identifier of an `impl` target, ignoring generic arguments,
@@ -430,6 +418,10 @@ fn base_type_name<'a>(target: tree_sitter::Node, source: &'a [u8]) -> Option<&'a
 /// whose metavariable gets no `Debug` impl stays flagged. The check can only
 /// remove a diagnostic, never add one.
 fn has_macro_generated_debug_impl(node: tree_sitter::Node, name: &str, source: &[u8]) -> bool {
+    // Only a `macro_rules!` definition in this file can generate the impl.
+    if !crate::oxc_helpers::source_bytes_contain(source, "macro_rules") {
+        return false;
+    }
     let mut root = node;
     while let Some(parent) = root.parent() {
         root = parent;
@@ -795,7 +787,12 @@ fn dyn_primary_trait_name<'a>(dynamic_type: tree_sitter::Node, source: &'a [u8])
 /// (bare `type_identifier` or the final segment of a `scoped_type_identifier`
 /// like `std::ops::Fn`). The same `function_type` shape appears in inline
 /// type-parameter bounds (`F: Fn() -> i32`).
-fn holds_closure_typed_field(struct_node: tree_sitter::Node, name: &str, source: &[u8]) -> bool {
+fn holds_closure_typed_field(
+    struct_node: tree_sitter::Node,
+    name: &str,
+    source: &[u8],
+    ctx: &CheckCtx,
+) -> bool {
     let field_param_names = field_typed_generic_params(struct_node, source);
     if field_param_names.is_empty() {
         return false;
@@ -814,33 +811,25 @@ fn holds_closure_typed_field(struct_node: tree_sitter::Node, name: &str, source:
     }
 
     // (b) Every `impl ... for <name>` block in the file.
-    let mut root = struct_node;
-    while let Some(parent) = root.parent() {
-        root = parent;
-    }
-    let mut cursor = root.walk();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        if n.kind() == "impl_item"
-            && let Some(target) = n.child_by_field_name("type")
-            && base_type_name(target, source) == Some(name)
-        {
-            if let Some(type_params) = n.child_by_field_name("type_parameters")
-                && type_parameters_bind_closure(type_params, &field_param_names, source)
-            {
-                return true;
-            }
-            if let Some(where_clause) = child_of_kind(n, "where_clause")
-                && where_clause_binds_closure(where_clause, &field_param_names, source)
-            {
-                return true;
-            }
+    ctx.rust_impl_items(struct_node).iter().any(|item| {
+        // The target text holds its base name, so this cheap test keeps every
+        // impl the node-based check below can accept.
+        if !item.target_text(source).contains(name) {
+            return false;
         }
-        for child in n.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    false
+        let Some(n) = item.node(struct_node) else {
+            return false;
+        };
+        let targets_name = n
+            .child_by_field_name("type")
+            .is_some_and(|target| base_type_name(target, source) == Some(name));
+        targets_name
+            && (n
+                .child_by_field_name("type_parameters")
+                .is_some_and(|tp| type_parameters_bind_closure(tp, &field_param_names, source))
+                || child_of_kind(n, "where_clause")
+                    .is_some_and(|wc| where_clause_binds_closure(wc, &field_param_names, source)))
+    })
 }
 
 /// The struct's declared generic type parameters that are used directly as the
@@ -2040,5 +2029,14 @@ name = "anyhow_like"
             1,
             "a serde type (transparent derive + inert helper attr) with no Debug must still flag"
         );
+    }
+
+    /// A macro invocation passing the type cannot generate its `Debug` impl
+    /// unless the file defines that macro with `macro_rules!`.
+    #[test]
+    fn still_flags_macro_arg_when_the_file_defines_no_macro() {
+        let source = "pub struct Widget(u32);\n\
+                      impl_debug!(Widget);";
+        assert_eq!(run_on(source).len(), 1);
     }
 }

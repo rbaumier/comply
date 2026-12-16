@@ -33,6 +33,7 @@ use serde_json::Value;
 use crate::config::Config;
 use crate::files::SourceFile;
 use crate::frameworks::FrameworkDef;
+use crate::rules::rust_helpers::RustModuleFile;
 
 pub mod eslint_ignore;
 pub mod generated_shape_index;
@@ -3390,6 +3391,11 @@ pub struct ProjectCtx {
     // answer is memoized. See `rust_file_is_cfg_test_gated`.
     rust_cfg_test_gated_cache: Mutex<FxHashMap<PathBuf, bool>>,
 
+    // Parent module file → its top-level `mod` / `pub use` facts. Every `pub`
+    // item `is_effectively_pub` asks about walks the same parent module files,
+    // so each is read and parsed once per run; `None` caches an unreadable one.
+    rust_module_files: Mutex<FxHashMap<PathBuf, Option<Arc<RustModuleFile>>>>,
+
     // "Does this package register a global rate-limit middleware?" — i.e. an
     // `app.use(<rateLimiter>)` / `router.use(<rateLimiter>)` whose argument is a
     // recognized rate-limit middleware, in an indexed TS/JS source belonging to
@@ -6034,6 +6040,25 @@ impl ProjectCtx {
             .unwrap()
             .insert(path.to_path_buf(), is_gated);
         is_gated
+    }
+
+    /// The top-level `mod` / `pub use` facts of the Rust module file at `path`,
+    /// read and parsed once per run. `None` when it cannot be read or parsed.
+    ///
+    /// The lock is released while the file is read: two workers racing on the
+    /// same file both parse it and the first insert wins, which beats
+    /// serializing every worker behind one parse.
+    pub fn rust_module_file(&self, path: &Path) -> Option<Arc<RustModuleFile>> {
+        if let Some(cached) = self.rust_module_files.lock().unwrap().get(path) {
+            return cached.clone();
+        }
+        let module_file = RustModuleFile::read(path).map(Arc::new);
+        self.rust_module_files
+            .lock()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_insert_with(|| module_file.clone())
+            .clone()
     }
 
     /// True if a non-relative `spec` resolves to a local source file via the

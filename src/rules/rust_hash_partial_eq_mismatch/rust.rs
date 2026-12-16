@@ -43,7 +43,7 @@ impl AstCheck for Check {
             return;
         };
         let derives = collect_top_level_derives(node, source_bytes);
-        let manual = manual_impls(node, source_bytes, type_name);
+        let manual = manual_impls(node, ctx, type_name);
         let derived_hash = derives.iter().any(|d| d == "Hash");
         let derived_eq = derives.iter().any(|d| d == "PartialEq");
 
@@ -88,46 +88,34 @@ struct ManualImpls {
     suppressed: bool,
 }
 
-/// Walks the file root for `impl_item` blocks targeting `type_name`.
-fn manual_impls(node: tree_sitter::Node, source: &[u8], type_name: &str) -> ManualImpls {
-    let mut root = node;
-    while let Some(p) = root.parent() {
-        root = p;
-    }
-    let mut cursor = root.walk();
-    let mut stack = vec![root];
+/// Reads the file's `impl_item` blocks targeting `type_name`.
+fn manual_impls(node: tree_sitter::Node, ctx: &CheckCtx, type_name: &str) -> ManualImpls {
+    let source = ctx.source.as_bytes();
     let mut out = ManualImpls {
         hash: false,
         eq: false,
         suppressed: false,
     };
-    while let Some(n) = stack.pop() {
-        if n.kind() == "impl_item" {
-            let trait_node = n.child_by_field_name("trait");
-            let target_node = n.child_by_field_name("type");
-            if let (Some(tr), Some(tg)) = (trait_node, target_node) {
-                let trait_text = tr.utf8_text(source).unwrap_or("");
-                let target_text = tg.utf8_text(source).unwrap_or("");
-                if target_text == type_name {
-                    let bare = trait_text.rsplit("::").next().unwrap_or(trait_text);
-                    if bare == "Hash" {
-                        out.hash = true;
-                    } else if bare == "PartialEq" {
-                        out.eq = true;
-                    }
-                    // Pass `tr` (a descendant), not the `impl_item` itself:
-                    // the helper scans an item's preceding-sibling attributes
-                    // only when it reaches that item as a *parent* of the node.
-                    if (bare == "Hash" || bare == "PartialEq")
-                        && is_suppressed_by_clippy_allow(tr, CLIPPY_LINTS, source)
-                    {
-                        out.suppressed = true;
-                    }
-                }
-            }
+    let targeting_type = ctx
+        .rust_impl_items(node)
+        .iter()
+        .filter(|item| item.target_text(source) == type_name);
+    for item in targeting_type {
+        let Some(trait_text) = item.trait_text(source) else {
+            continue;
+        };
+        match trait_text.rsplit("::").next().unwrap_or(trait_text) {
+            "Hash" => out.hash = true,
+            "PartialEq" => out.eq = true,
+            _ => continue,
         }
-        for child in n.children(&mut cursor) {
-            stack.push(child);
+        // Pass the trait node (a descendant), not the `impl_item` itself:
+        // the helper scans an item's preceding-sibling attributes only when it
+        // reaches that item as a *parent* of the node.
+        if let Some(tr) = item.node(node).and_then(|n| n.child_by_field_name("trait"))
+            && is_suppressed_by_clippy_allow(tr, CLIPPY_LINTS, source)
+        {
+            out.suppressed = true;
         }
     }
     out
@@ -264,5 +252,19 @@ mod tests {
                       impl PartialOrd for Version { fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(o)) } }\n\
                       impl Ord for Version { fn cmp(&self, _o: &Self) -> std::cmp::Ordering { std::cmp::Ordering::Equal } }";
         assert!(run_on(source).is_empty());
+    }
+
+    #[test]
+    fn flags_manual_impl_nested_in_a_mod_block() {
+        let source = "#[derive(Hash)]\nstruct A;\n\
+                      mod imp { use super::A; impl PartialEq for A { fn eq(&self, _: &Self) -> bool { true } } }";
+        assert_eq!(run_on(source).len(), 1);
+    }
+
+    #[test]
+    fn flags_manual_impl_written_before_the_type() {
+        let source = "impl PartialEq for A { fn eq(&self, _: &Self) -> bool { true } }\n\
+                      #[derive(Hash)]\nstruct A;";
+        assert_eq!(run_on(source).len(), 1);
     }
 }
