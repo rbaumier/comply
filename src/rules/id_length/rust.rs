@@ -19,7 +19,11 @@ pub struct Check;
 
 impl AstCheck for Check {
     fn interested_kinds(&self) -> Option<&'static [&'static str]> {
-        Some(&["identifier", "type_identifier", "field_identifier"])
+        Some(&[
+            "let_declaration", "parameter", "for_expression", "function_item", "const_item",
+            "static_item", "struct_item", "enum_item", "trait_item", "type_item", "union_item",
+            "enum_variant", "field_declaration",
+        ])
     }
 
     fn create_state(&self) -> Option<Box<dyn std::any::Any>> {
@@ -35,24 +39,29 @@ impl AstCheck for Check {
         state: Option<&mut dyn std::any::Any>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let min = ctx.config.threshold("id-length", "min", ctx.lang);
-        let exceptions = ctx.config.string_list("id-length", "exceptions", ctx.lang);
-        let patterns = compile_patterns(&ctx.config.string_list("id-length", "exception_patterns", ctx.lang));
-
         let source_bytes = ctx.source.as_bytes();
-        if !is_rust_binding_name(node) {
+        let Some(node) = binding_name_node(node) else {
             return;
-        }
+        };
         let Ok(name) = node.utf8_text(source_bytes) else {
             return;
         };
+        let min = ctx.config.threshold("id-length", "min", ctx.lang);
         if name.chars().count() >= min {
             return;
         }
-        if exceptions.iter().any(|e| e == name) {
+        if ctx
+            .config
+            .string_list("id-length", "exceptions", ctx.lang)
+            .iter()
+            .any(|e| e == name)
+        {
             return;
         }
-        if patterns.iter().any(|p| p.is_match(name)) {
+        if compile_patterns(&ctx.config.string_list("id-length", "exception_patterns", ctx.lang))
+            .iter()
+            .any(|p| p.is_match(name))
+        {
             return;
         }
         if is_sort_pair_param(node, source_bytes) {
@@ -92,36 +101,29 @@ impl AstCheck for Check {
     }
 }
 
+/// The name a binding declaration introduces, when it is a plain identifier.
+///
 /// Binding positions in tree-sitter-rust:
 ///   - `let_declaration.pattern` → `identifier` (`let x = …`)
-///   - `parameter.pattern` → `identifier` (`fn f(x: T)`)
+///   - `parameter.pattern` → `identifier` (`fn f(x: T)`, `|x: T| …`)
+///   - `for_expression.pattern` → `identifier` (`for x in …`)
 ///   - `function_item.name` → `identifier` (`fn f()`)
-///   - `struct_item.name` / `enum_item.name` / `trait_item.name` / `type_item.name` → `type_identifier`
+///   - `struct_item.name` / `enum_item.name` / `trait_item.name` / `type_item.name` /
+///     `union_item.name` → `type_identifier`
+///   - `enum_variant.name` → `identifier`
 ///   - `field_declaration.name` → `field_identifier` (`struct S { x: u8 }`)
 ///   - `const_item.name` / `static_item.name` → `identifier`
-fn is_rust_binding_name(node: tree_sitter::Node) -> bool {
-    let kind = node.kind();
-    if kind != "identifier" && kind != "type_identifier" && kind != "field_identifier" {
-        return false;
-    }
-    let Some(parent) = node.parent() else {
-        return false;
+///
+/// Destructuring patterns (`let (x, y)`) yield `None`. `closure_parameters` is
+/// not a subscribed kind: untyped closure params are always exempt, and typed
+/// ones arrive through `parameter`.
+fn binding_name_node(decl: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let field = match decl.kind() {
+        "let_declaration" | "parameter" | "for_expression" => "pattern",
+        _ => "name",
     };
-    let parent_kind = parent.kind();
-
-    match parent_kind {
-        "let_declaration" => field_matches(parent, "pattern", node),
-        "parameter" => field_matches(parent, "pattern", node),
-        "closure_parameters" => true,
-        "for_expression" => field_matches(parent, "pattern", node),
-        "if_let_expression" | "match_arm" => false,
-        "function_item" | "const_item" | "static_item" | "struct_item" | "enum_item"
-        | "trait_item" | "type_item" | "union_item" | "enum_variant" => {
-            field_matches(parent, "name", node)
-        }
-        "field_declaration" => field_matches(parent, "name", node),
-        _ => false,
-    }
+    decl.child_by_field_name(field)
+        .filter(|name| matches!(name.kind(), "identifier" | "type_identifier" | "field_identifier"))
 }
 
 /// Allow `a` and `b` only when they are in a function/closure with exactly
@@ -161,9 +163,6 @@ fn is_closure_param(node: tree_sitter::Node) -> bool {
     let Some(parent) = node.parent() else {
         return false;
     };
-    if parent.kind() == "closure_parameters" {
-        return true;
-    }
     if parent.kind() == "parameter"
         && let Some(gp) = parent.parent() {
             return gp.kind() == "closure_parameters";
@@ -631,5 +630,51 @@ mod tests {
         let diags = run_on(src);
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("`c`"));
+    }
+
+    fn flagged_names(source: &str) -> Vec<String> {
+        run_on(source).into_iter().map(|diag| diag.message).collect()
+    }
+
+    #[test]
+    fn flags_short_static_name() {
+        let messages = flagged_names("static u: u32 = 2;");
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("`u`"));
+    }
+
+    #[test]
+    fn flags_short_enum_variant_and_union_field() {
+        let flagged: Vec<(String, usize)> = run_on("enum Enum { A, q } union Wrapper { q: u32 }")
+            .into_iter()
+            .map(|diag| (diag.message, diag.column))
+            .collect();
+        let message = "Identifier `q` is too short (< 2).".to_owned();
+        assert_eq!(flagged, vec![(message.clone(), 16), (message, 36)]);
+    }
+
+    #[test]
+    fn flags_short_for_loop_pattern() {
+        let messages = flagged_names("fn main() { for q in 0..3 {} }");
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("`q`"));
+    }
+
+    #[test]
+    fn flags_short_mut_let_binding() {
+        let messages = flagged_names("fn main() { let mut u = 2; }");
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("`u`"));
+    }
+
+    #[test]
+    fn does_not_flag_tuple_pattern_members() {
+        assert!(run_on("fn main() { let (q, u) = (1, 2); }").is_empty());
+    }
+
+    #[test]
+    fn does_not_flag_if_let_or_match_arm_bindings() {
+        assert!(run_on("fn main() { if let Some(q) = Some(1) {} }").is_empty());
+        assert!(run_on("fn main() { match 1 { q => {} } }").is_empty());
     }
 }
