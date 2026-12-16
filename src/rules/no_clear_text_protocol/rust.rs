@@ -12,6 +12,12 @@ impl AstCheck for Check {
         Some(RUST_STRING_KINDS)
     }
 
+    // A flagged literal's text starts with one of the prefixes, so a file
+    // spelling none of them can never produce a diagnostic.
+    fn prefilter(&self) -> Option<&'static [&'static str]> {
+        Some(super::CLEAR_TEXT_PREFIXES)
+    }
+
     fn visit_node(
         &self,
         node: tree_sitter::Node,
@@ -20,18 +26,18 @@ impl AstCheck for Check {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let source_bytes = ctx.source.as_bytes();
-        if ctx.file.path_segments.in_test_dir
-            || crate::rules::rust_helpers::is_test_code(node, source_bytes, ctx)
-            || crate::rules::rust_helpers::is_in_doc_attribute(node, source_bytes)
-        {
-            return;
-        }
         let Ok(text) = node.utf8_text(source_bytes) else {
             return;
         };
         let Some(prefix) = super::is_clear_text_url(text) else {
             return;
         };
+        if ctx.file.path_segments.in_test_dir
+            || crate::rules::rust_helpers::is_test_code(node, source_bytes, ctx)
+            || crate::rules::rust_helpers::is_in_doc_attribute(node, source_bytes)
+        {
+            return;
+        }
         let pos = node.start_position();
         diagnostics.push(Diagnostic {
             path: std::sync::Arc::clone(&ctx.path_arc),

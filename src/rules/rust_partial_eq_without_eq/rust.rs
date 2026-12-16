@@ -66,7 +66,7 @@
 //! and generic types (`Source<'a, T>`) that the current-file-only
 //! resolution can never see.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
@@ -76,11 +76,31 @@ use crate::rules::rust_helpers::{
 
 const KINDS: &[&str] = &["struct_item", "enum_item"];
 
-/// Per-file memo of type names defined in the file that cannot
-/// implement `Eq` — either because a field is (transitively)
-/// float-bearing, or because the type is itself `PartialEq` without
-/// `Eq`. Computed once on the first visit.
-type EqIncapableTypeNames = Option<FxHashSet<String>>;
+/// Which of `PartialEq` / `Eq` the file's `impl <Trait> for <Target>`
+/// blocks provide for one target type text.
+#[derive(Debug, Default, Clone, Copy)]
+struct ImplTraits {
+    partial_eq: bool,
+    eq: bool,
+}
+
+/// Per-file facts the rule reads for every visited type, gathered in one
+/// tree pass on the first visit so each type costs a hash lookup instead
+/// of a whole-tree walk.
+#[derive(Debug, Default)]
+struct FileTypeIndex {
+    /// Names of every `struct_item` / `enum_item` defined in the file.
+    local_type_names: FxHashSet<String>,
+    /// `impl PartialEq for T` / `impl Eq for T` blocks, keyed by the exact
+    /// source text of the impl's target type.
+    impls: FxHashMap<String, ImplTraits>,
+    /// Local type names that cannot implement `Eq` — either because a field
+    /// is (transitively) float-bearing, or because the type is itself
+    /// `PartialEq` without `Eq`.
+    eq_incapable_names: FxHashSet<String>,
+}
+
+type FileTypeIndexState = Option<FileTypeIndex>;
 
 #[derive(Debug)]
 pub struct Check;
@@ -90,9 +110,15 @@ impl AstCheck for Check {
         Some(KINDS)
     }
 
+    // Only a type with a derived or hand-written `PartialEq` is flagged, and
+    // both spell the trait name in the source.
+    fn prefilter(&self) -> Option<&'static [&'static str]> {
+        Some(&["PartialEq"])
+    }
+
     fn create_state(&self) -> Option<Box<dyn std::any::Any>> {
-        let memo: EqIncapableTypeNames = None;
-        Some(Box::new(memo))
+        let index: FileTypeIndexState = None;
+        Some(Box::new(index))
     }
 
     fn visit_node(
@@ -103,6 +129,29 @@ impl AstCheck for Check {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let source_bytes = ctx.source.as_bytes();
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return;
+        };
+        let Ok(type_name) = name_node.utf8_text(source_bytes) else {
+            return;
+        };
+        // Only harnesses without per-file state reach the fallback, which
+        // rebuilds the index on every visit.
+        let mut fallback: FileTypeIndexState = None;
+        let index = state
+            .and_then(|s| s.downcast_mut::<FileTypeIndexState>())
+            .unwrap_or(&mut fallback)
+            .get_or_insert_with(|| FileTypeIndex::build(root_of(node), source_bytes));
+        let derives = collect_derives(node, source_bytes);
+        let traits = index.trait_info(type_name, &derives);
+        // A hand-written `impl PartialEq` is the author's explicit opt-out
+        // from standard reflexive equality; "add `Eq`" is not automatable.
+        if traits.partial_eq_is_manual {
+            return;
+        }
+        if !traits.has_partial_eq || traits.has_eq {
+            return;
+        }
         // A `#[cfg(test)]`-gated type is a throwaway fixture that derives
         // `PartialEq` only for `assert_eq!`; it never ships, so its lack of
         // `Eq` (no `HashSet` / `BTreeSet` use) is not a defect.
@@ -116,28 +165,11 @@ impl AstCheck for Check {
         if has_clippy_allow(node, source_bytes, "derive_partial_eq_without_eq") {
             return;
         }
-        let Some(name_node) = node.child_by_field_name("name") else {
-            return;
-        };
-        let Ok(type_name) = name_node.utf8_text(source_bytes) else {
-            return;
-        };
-        let eq_incapable_names = state.and_then(|s| s.downcast_mut::<EqIncapableTypeNames>());
         // Flag only when every field type is provably `Eq`. A field whose
         // `Eq`-ness the rule cannot prove — a float, an imported/unknown
         // type, or a generic type parameter — leaves the type exempt, so
         // we never suggest a non-compilable `#[derive(Eq)]`.
-        if !all_fields_provably_eq(node, source_bytes, eq_incapable_names) {
-            return;
-        }
-        let derives = collect_derives(node, source_bytes);
-        let traits = search_traits_in_root(node, source_bytes, type_name, &derives);
-        // A hand-written `impl PartialEq` is the author's explicit opt-out
-        // from standard reflexive equality; "add `Eq`" is not automatable.
-        if traits.partial_eq_is_manual {
-            return;
-        }
-        if !traits.has_partial_eq || traits.has_eq {
+        if !type_def_all_fields_provably_eq(node, source_bytes, index) {
             return;
         }
         // A crate no Rust code can depend on — binary-only, `proc-macro`, or an
@@ -170,29 +202,6 @@ impl AstCheck for Check {
     }
 }
 
-/// Returns `true` only when *every* field type of the struct/enum is
-/// provably `Eq`, so adding `Eq` is guaranteed to compile. A field whose
-/// `Eq`-ness cannot be proven — a float, an imported/unknown type name, a
-/// generic type parameter — makes this `false`, exempting the type.
-///
-/// `eq_incapable_names` memoizes the set of locally-defined type names
-/// known to force partial-only equality so it is computed once per file
-/// rather than per visited type.
-fn all_fields_provably_eq(
-    node: tree_sitter::Node,
-    source: &[u8],
-    eq_incapable_names: Option<&mut EqIncapableTypeNames>,
-) -> bool {
-    match eq_incapable_names {
-        Some(memo) => {
-            let names = memo.get_or_insert_with(|| collect_eq_incapable_type_names(node, source));
-            type_def_all_fields_provably_eq(node, source, names)
-        }
-        // No state available (defensive): no local Eq-incapable names known.
-        None => type_def_all_fields_provably_eq(node, source, &FxHashSet::default()),
-    }
-}
-
 /// Whether every field type of the struct/enum is provably `Eq` given the
 /// set of known Eq-incapable local type names. An empty struct/enum (no
 /// fields) is vacuously all-provably-`Eq`, matching `#[derive(Eq)]` on a
@@ -200,11 +209,11 @@ fn all_fields_provably_eq(
 fn type_def_all_fields_provably_eq(
     node: tree_sitter::Node,
     source: &[u8],
-    eq_incapable_names: &FxHashSet<String>,
+    index: &FileTypeIndex,
 ) -> bool {
     field_type_nodes(node)
         .iter()
-        .all(|ty| field_type_is_provably_eq(*ty, source, eq_incapable_names))
+        .all(|ty| field_type_is_provably_eq(*ty, source, index))
 }
 
 /// Leaf type names that are unconditionally `Eq` in std.
@@ -228,7 +237,7 @@ const EQ_STDLIB_CONTAINERS: &[&str] = &[
 fn field_type_is_provably_eq(
     ty: tree_sitter::Node,
     source: &[u8],
-    eq_incapable_names: &FxHashSet<String>,
+    index: &FileTypeIndex,
 ) -> bool {
     match ty.kind() {
         // A non-float primitive is `Eq`; `f32` / `f64` never are.
@@ -245,11 +254,11 @@ fn field_type_is_provably_eq(
             } else {
                 "type"
             })
-            .is_some_and(|inner| field_type_is_provably_eq(inner, source, eq_incapable_names)),
+            .is_some_and(|inner| field_type_is_provably_eq(inner, source, index)),
         // `(A, B)`: `Eq` iff every element type is `Eq`. Elements are the
         // named `_type` children (no field names on a tuple).
         "tuple_type" => named_type_children(ty)
-            .all(|elem| field_type_is_provably_eq(elem, source, eq_incapable_names)),
+            .all(|elem| field_type_is_provably_eq(elem, source, index)),
         // A bare type name: a known-`Eq` stdlib leaf, or a local type not
         // in the Eq-incapable memo. Anything else (imported/unknown,
         // generic param) is not provably `Eq`.
@@ -258,13 +267,14 @@ fn field_type_is_provably_eq(
                 return false;
             };
             EQ_STDLIB_LEAVES.contains(&text)
-                || (!eq_incapable_names.contains(text) && is_local_type_name(ty, source, text))
+                || (!index.eq_incapable_names.contains(text)
+                    && index.local_type_names.contains(text))
         }
         // A possibly-generic type, e.g. `Option<u32>`, `Vec<T>`,
         // `crate::Rewrites`. Only the known-`Eq` stdlib containers are
         // provably `Eq`, and only when every type argument is `Eq`.
         "generic_type" | "scoped_type_identifier" => {
-            generic_container_is_provably_eq(ty, source, eq_incapable_names)
+            generic_container_is_provably_eq(ty, source, index)
         }
         // Unknown/unhandled (`dyn`, `impl`, fn-pointer, raw pointer,
         // lifetime-only, ...): not provably `Eq`.
@@ -291,7 +301,7 @@ fn named_type_children(node: tree_sitter::Node) -> impl Iterator<Item = tree_sit
 fn generic_container_is_provably_eq(
     ty: tree_sitter::Node,
     source: &[u8],
-    eq_incapable_names: &FxHashSet<String>,
+    index: &FileTypeIndex,
 ) -> bool {
     if ty.kind() == "scoped_type_identifier" {
         // Path-qualified bare type, e.g. `std::path::Path`. Only a known
@@ -328,31 +338,7 @@ fn generic_container_is_provably_eq(
     let mut cursor = args.walk();
     args.children(&mut cursor)
         .filter(|c| c.is_named() && c.kind() != "lifetime")
-        .all(|arg| field_type_is_provably_eq(arg, source, eq_incapable_names))
-}
-
-/// Whether `name` is a type defined in the current file (so the rule can
-/// reason about its `Eq`-ability via the memo). An unknown name is
-/// assumed imported / external and thus not provably `Eq`.
-fn is_local_type_name(node: tree_sitter::Node, source: &[u8], name: &str) -> bool {
-    let mut root = node;
-    while let Some(p) = root.parent() {
-        root = p;
-    }
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        if KINDS.contains(&n.kind())
-            && let Some(name_node) = n.child_by_field_name("name")
-            && name_node.utf8_text(source).is_ok_and(|t| t == name)
-        {
-            return true;
-        }
-        let mut cursor = n.walk();
-        for child in n.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    false
+        .all(|arg| field_type_is_provably_eq(arg, source, index))
 }
 
 /// Whether any field type of the struct/enum forces partial-only equality
@@ -443,60 +429,99 @@ fn type_node_forces_partial_eq(
     false
 }
 
-/// Computes, via fixpoint, the set of type names defined in the file
-/// that cannot implement `Eq`, so a field of such a type makes
-/// `#[derive(Eq)]` uncompilable. A type is Eq-incapable when it is
-/// itself `PartialEq` without `Eq` (a manual `impl PartialEq`, or a
-/// derived `PartialEq` with no `Eq`), or when any field is a direct
-/// `f32` / `f64` or names another type already known to be Eq-incapable.
-fn collect_eq_incapable_type_names(node: tree_sitter::Node, source: &[u8]) -> FxHashSet<String> {
+fn root_of(node: tree_sitter::Node) -> tree_sitter::Node {
     let mut root = node;
     while let Some(p) = root.parent() {
         root = p;
     }
+    root
+}
 
-    // Gather every local type definition with its name node.
-    let mut defs: Vec<(String, tree_sitter::Node)> = Vec::new();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        if KINDS.contains(&n.kind())
-            && let Some(name_node) = n.child_by_field_name("name")
-            && let Ok(name) = name_node.utf8_text(source)
-        {
-            defs.push((name.to_string(), n));
+impl FileTypeIndex {
+    /// Builds the index in one walk of the tree under `root`, then computes
+    /// the Eq-incapable names by fixpoint. A type is Eq-incapable when it is
+    /// itself `PartialEq` without `Eq` (a manual `impl PartialEq`, or a
+    /// derived `PartialEq` with no `Eq`), or when any field is a direct
+    /// `f32` / `f64` or names another type already known to be Eq-incapable.
+    fn build(root: tree_sitter::Node, source: &[u8]) -> Self {
+        let mut index = Self::default();
+        let mut defs: Vec<(&str, tree_sitter::Node)> = Vec::new();
+        let mut cursor = root.walk();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            match n.kind() {
+                "struct_item" | "enum_item" => {
+                    if let Some(name) = n
+                        .child_by_field_name("name")
+                        .and_then(|name_node| name_node.utf8_text(source).ok())
+                    {
+                        index.local_type_names.insert(name.to_string());
+                        defs.push((name, n));
+                    }
+                }
+                "impl_item" => index.record_impl(n, source),
+                _ => {}
+            }
+            for child in n.children(&mut cursor) {
+                stack.push(child);
+            }
         }
-        let mut cursor = n.walk();
-        for child in n.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-
-    let mut eq_incapable_names = FxHashSet::default();
-    // Seed: any local type that is `PartialEq` without `Eq` cannot gain
-    // `Eq`, so it taints any type that holds it as a field.
-    for (name, def) in &defs {
-        let derives = collect_derives(*def, source);
-        let traits = search_traits_in_root(*def, source, name, &derives);
-        if traits.has_partial_eq && !traits.has_eq {
-            eq_incapable_names.insert(name.clone());
-        }
-    }
-    loop {
-        let mut changed = false;
+        // Seed: any local type that is `PartialEq` without `Eq` cannot gain
+        // `Eq`, so it taints any type that holds it as a field.
         for (name, def) in &defs {
-            if eq_incapable_names.contains(name) {
-                continue;
-            }
-            if type_def_has_eq_incapable_field(*def, source, &eq_incapable_names) {
-                eq_incapable_names.insert(name.clone());
-                changed = true;
+            let traits = index.trait_info(name, &collect_derives(*def, source));
+            if traits.has_partial_eq && !traits.has_eq {
+                index.eq_incapable_names.insert((*name).to_string());
             }
         }
-        if !changed {
-            break;
+        loop {
+            let mut changed = false;
+            for (name, def) in &defs {
+                if index.eq_incapable_names.contains(*name) {
+                    continue;
+                }
+                if type_def_has_eq_incapable_field(*def, source, &index.eq_incapable_names) {
+                    index.eq_incapable_names.insert((*name).to_string());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        index
+    }
+
+    /// Records an `impl PartialEq for T` / `impl Eq for T` block (the trait
+    /// matched by its last path segment). Inherent impls and other traits
+    /// are ignored.
+    fn record_impl(&mut self, impl_node: tree_sitter::Node, source: &[u8]) {
+        let (Some(tr), Some(tg)) = (
+            impl_node.child_by_field_name("trait"),
+            impl_node.child_by_field_name("type"),
+        ) else {
+            return;
+        };
+        let trait_text = tr.utf8_text(source).unwrap_or("");
+        let bare = trait_text.rsplit("::").next().unwrap_or(trait_text);
+        let target_text = tg.utf8_text(source).unwrap_or("");
+        match bare {
+            "PartialEq" => self.impls.entry(target_text.to_string()).or_default().partial_eq = true,
+            "Eq" => self.impls.entry(target_text.to_string()).or_default().eq = true,
+            _ => {}
         }
     }
-    eq_incapable_names
+
+    /// How `PartialEq` / `Eq` are provided for `type_name`, combining its
+    /// `derives` with the file's `impl` blocks targeting it.
+    fn trait_info(&self, type_name: &str, derives: &[String]) -> TraitInfo {
+        let impls = self.impls.get(type_name).copied().unwrap_or_default();
+        TraitInfo {
+            has_partial_eq: impls.partial_eq || derives.iter().any(|d| d == "PartialEq"),
+            has_eq: impls.eq || derives.iter().any(|d| d == "Eq"),
+            partial_eq_is_manual: impls.partial_eq,
+        }
+    }
 }
 
 fn collect_derives(node: tree_sitter::Node, source: &[u8]) -> Vec<String> {
@@ -571,7 +596,7 @@ fn collect_unconditional_derive_traits(
 }
 
 /// How `PartialEq` / `Eq` are provided for a type, combining derives
-/// with any `impl Trait for TypeName` blocks at the file root.
+/// with any `impl Trait for TypeName` blocks in the file.
 struct TraitInfo {
     has_partial_eq: bool,
     has_eq: bool,
@@ -579,49 +604,6 @@ struct TraitInfo {
     /// `#[derive]`). Such equality may be non-reflexive, so `Eq` is not
     /// safely addable.
     partial_eq_is_manual: bool,
-}
-
-fn search_traits_in_root(
-    node: tree_sitter::Node,
-    source: &[u8],
-    type_name: &str,
-    derives: &[String],
-) -> TraitInfo {
-    let mut info = TraitInfo {
-        has_partial_eq: derives.iter().any(|d| d == "PartialEq"),
-        has_eq: derives.iter().any(|d| d == "Eq"),
-        partial_eq_is_manual: false,
-    };
-    // Walk the entire tree for `impl_item` blocks targeting this type.
-    let mut root = node;
-    while let Some(p) = root.parent() {
-        root = p;
-    }
-    let mut cursor = root.walk();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        if n.kind() == "impl_item" {
-            let trait_node = n.child_by_field_name("trait");
-            let target_node = n.child_by_field_name("type");
-            if let (Some(tr), Some(tg)) = (trait_node, target_node) {
-                let trait_text = tr.utf8_text(source).unwrap_or("");
-                let target_text = tg.utf8_text(source).unwrap_or("");
-                if target_text == type_name {
-                    let bare = trait_text.rsplit("::").next().unwrap_or(trait_text);
-                    if bare == "PartialEq" {
-                        info.has_partial_eq = true;
-                        info.partial_eq_is_manual = true;
-                    } else if bare == "Eq" {
-                        info.has_eq = true;
-                    }
-                }
-            }
-        }
-        for child in n.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    info
 }
 
 #[cfg(test)]
@@ -706,8 +688,8 @@ mod tests {
     #[test]
     fn allows_pub_fixture_in_public_cfg_test_module() {
         // The same shape written `pub` throughout, so neither the visibility of
-        // the module nor that of the fixture decides it. `is_in_test_context`,
-        // the first guard in `visit_node`, is what suppresses both this and
+        // the module nor that of the fixture decides it. The `is_test_code`
+        // guard in `visit_node` is what suppresses both this and
         // `allows_struct_in_cfg_test_module`.
         let source = "\
 #[cfg(test)]
@@ -822,6 +804,69 @@ impl PartialEq for S {
     }
 }";
         assert!(run_on(source).is_empty());
+    }
+
+    #[test]
+    fn allows_type_whose_manual_partial_eq_impl_sits_in_a_nested_module() {
+        // The file's `impl` blocks are indexed wherever they sit, not only at
+        // the root: this hand-written `PartialEq` is the author's opt-out.
+        let source = "\
+pub struct S { x: i32 }
+mod imp {
+    use super::S;
+    impl PartialEq for S {
+        fn eq(&self, other: &S) -> bool { self.x == other.x }
+    }
+}";
+        assert!(run_on(source).is_empty());
+    }
+
+    #[test]
+    fn allows_type_whose_eq_impl_precedes_the_definition() {
+        let source = "\
+impl Eq for S {}
+#[derive(PartialEq)]
+pub struct S { x: i32 }";
+        assert!(run_on(source).is_empty());
+    }
+
+    #[test]
+    fn flags_struct_whose_field_type_is_defined_later_in_a_nested_module() {
+        // `Inner` is local (defined anywhere in the file) and Eq-capable.
+        let source = "\
+#[derive(PartialEq)]
+pub struct Outer { inner: Inner }
+mod m {
+    #[derive(PartialEq, Eq)]
+    pub struct Inner { x: u8 }
+}";
+        assert_eq!(run_on(source).len(), 1);
+    }
+
+    #[test]
+    fn allows_struct_whose_field_type_is_tainted_through_a_later_definition() {
+        // `Mid` holds `Leaf`, whose float makes it Eq-incapable; the fixpoint
+        // over the whole-file index taints `Mid` and so exempts `Top`.
+        let source = "\
+#[derive(PartialEq)]
+pub struct Top { mid: Mid }
+#[derive(PartialEq, Eq)]
+pub struct Mid { leaf: Leaf }
+#[derive(PartialEq)]
+pub struct Leaf { v: f32 }";
+        assert!(run_on(source).is_empty());
+    }
+
+    #[test]
+    fn engine_flags_derived_partial_eq_through_prefilter_and_file_state() {
+        let diagnostics = crate::engine::lint_in_memory(
+            std::path::Path::new("/nonexistent_cargo_project/src/t.rs"),
+            crate::files::Language::Rust,
+            "#[derive(PartialEq)]\npub struct S { x: i32 }\n",
+            crate::config::default_static_config(),
+            None,
+        );
+        assert!(diagnostics.iter().any(|d| d.rule_id.as_ref() == "rust-partial-eq-without-eq"));
     }
 
     #[test]
