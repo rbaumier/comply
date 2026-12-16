@@ -173,6 +173,7 @@ mod tests {
             project: &project,
             file: crate::rules::file_ctx::default_static_file_ctx(),
             lang: Language::TypeScript,
+            memo: Default::default(),
         };
         Check.run_on_semantic(&semantic, &ctx)
     }

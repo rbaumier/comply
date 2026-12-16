@@ -74,6 +74,7 @@ mod tests {
             project: &project,
             file: &file_ctx,
             lang: Language::TypeScript,
+            memo: Default::default(),
         };
         let diags = super::text::Check.check(&ctx);
         (dir, diags)

@@ -446,6 +446,7 @@ fn dispatch_with_lang(
         project,
         file: &file_ctx,
         lang: file.language,
+        memo: Default::default(),
     };
     let mut diagnostics = Vec::new();
 

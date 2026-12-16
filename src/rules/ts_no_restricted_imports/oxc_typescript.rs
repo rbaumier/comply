@@ -279,6 +279,7 @@ mod tests {
             project: &project,
             file: &file,
             lang,
+            memo: Default::default(),
         };
         let allocator = oxc_allocator::Allocator::default();
         let source_type = crate::oxc_helpers::source_type_for_path(&path);
