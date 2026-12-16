@@ -30,10 +30,12 @@ mod vue;
 #[cfg(test)]
 mod shared_tests;
 
-use crate::diagnostic::Severity;
+use rustc_hash::FxHashMap;
+
+use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::Language;
 use crate::rules::RuleDef;
-use crate::rules::backend::Backend;
+use crate::rules::backend::{Backend, CheckCtx};
 use crate::rules::meta::RuleMeta;
 use crate::rules::tailwind_class_strings::CLASS_HELPERS;
 
@@ -73,82 +75,32 @@ pub fn register() -> RuleDef {
     }
 }
 
-/// Walk `tree` for string-literal nodes of the given `kinds`, count
-/// occurrences by canonical content, and emit one diagnostic per
-/// occurrence starting at the `min_occurrences`th. Shared between the
-/// TS and Rust backends so the counting semantics stay in one place.
-pub(super) fn collect_diagnostics(
-    tree: &tree_sitter::Tree,
-    ctx: &crate::rules::backend::CheckCtx,
-    kinds: &[&'static str],
-) -> Vec<crate::diagnostic::Diagnostic> {
-    use crate::diagnostic::{Diagnostic, Severity};
-    use rustc_hash::FxHashMap;
+/// 1-based `(line, column)` positions of each counted literal, keyed by its
+/// canonical content, in source order.
+pub(super) type Occurrences = FxHashMap<String, Vec<(usize, usize)>>;
 
-    if ctx.file.path_segments.in_test_dir {
-        return Vec::new();
-    }
-    let min_length = ctx.config.threshold("no-duplicate-string", "min_length", ctx.lang);
-    let min_occurrences = ctx
-        .config
-        .threshold("no-duplicate-string", "min_occurrences", ctx.lang);
-
-    let source_bytes = ctx.source.as_bytes();
-    let is_rust = kinds.contains(&"string_literal");
-    let mut occurrences: FxHashMap<String, Vec<tree_sitter::Node>> = FxHashMap::default();
-    for node in crate::rules::walker::collect_nodes_of_kinds(tree, kinds) {
-        let Ok(raw) = node.utf8_text(source_bytes) else {
-            continue;
-        };
-        let content = strip_string_delimiters(raw);
-        if content.chars().count() < min_length {
-            continue;
-        }
-        if is_spec_literal(content) {
-            continue;
-        }
-        if should_ignore_string_node(node, source_bytes) {
-            continue;
-        }
-        if is_rust && rust::is_format_template_arg(node, source_bytes, content) {
-            continue;
-        }
-        if is_rust && rust::is_cfg_macro_arg(node, source_bytes) {
-            continue;
-        }
-        if is_rust && rust::is_macro_attribute_arg(node) {
-            continue;
-        }
-        if is_rust && rust::is_in_macro_rules_body(node) {
-            continue;
-        }
-        if is_rust && rust::is_lookup_table_cell(node) {
-            continue;
-        }
-        if is_rust && crate::rules::rust_helpers::is_test_code(node, source_bytes, ctx) {
-            continue;
-        }
-        occurrences
-            .entry(content.to_string())
-            .or_default()
-            .push(node);
-    }
-
+/// Emit one diagnostic per occurrence from the `min_occurrences`th onward,
+/// sorted by position. Every backend reports through here so the counting
+/// semantics stay in one place.
+pub(super) fn emit(
+    ctx: &CheckCtx,
+    occurrences: &Occurrences,
+    min_occurrences: usize,
+) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    for (content, nodes) in &occurrences {
-        if nodes.len() < min_occurrences {
+    for (content, positions) in occurrences {
+        if positions.len() < min_occurrences {
             continue;
         }
-        for node in &nodes[min_occurrences - 1..] {
-            let pos = node.start_position();
+        for &(line, column) in &positions[min_occurrences - 1..] {
             diagnostics.push(Diagnostic {
                 path: std::sync::Arc::clone(&ctx.path_arc),
-                line: pos.row + 1,
-                column: pos.column + 1,
-                rule_id: "no-duplicate-string".into(),
+                line,
+                column,
+                rule_id: META.id.into(),
                 message: format!(
                     "String `\"{content}\"` appears {count} times — extract to a constant.",
-                    count = nodes.len()
+                    count = positions.len()
                 ),
                 severity: Severity::Error,
                 span: None,
