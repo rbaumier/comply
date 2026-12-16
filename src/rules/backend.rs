@@ -27,7 +27,7 @@ use crate::diagnostic::Diagnostic;
 use crate::files::Language;
 use crate::project::ProjectCtx;
 use crate::rules::file_ctx::FileCtx;
-use crate::rules::rust_helpers::RustTestScopes;
+use crate::rules::rust_helpers::{RustImplItems, RustTestScopes};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -92,6 +92,7 @@ pub struct CheckCtx<'a> {
 #[derive(Debug, Default)]
 pub struct FileMemo {
     rust_test_scopes: OnceLock<RustTestScopes>,
+    rust_impl_items: OnceLock<RustImplItems>,
 }
 
 impl<'a> CheckCtx<'a> {
@@ -102,6 +103,16 @@ impl<'a> CheckCtx<'a> {
         self.memo
             .rust_test_scopes
             .get_or_init(|| RustTestScopes::collect(node, self.source.as_bytes()))
+    }
+
+    /// Every `impl_item` of this file's Rust tree.
+    /// The first call collects them from the tree of `node`.
+    /// `node` must come from a parse of `self.source`: the items hold byte
+    /// ranges into it.
+    pub fn rust_impl_items(&self, node: tree_sitter::Node) -> &RustImplItems {
+        self.memo
+            .rust_impl_items
+            .get_or_init(|| RustImplItems::collect(node))
     }
 
     /// Memoized `self.source.contains(needle)` — see

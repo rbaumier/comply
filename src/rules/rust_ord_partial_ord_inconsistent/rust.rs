@@ -12,7 +12,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
-use crate::rules::rust_helpers::collect_top_level_derives;
+use crate::rules::rust_helpers::{RustImplItem, collect_top_level_derives};
 
 const KINDS: &[&str] = &["struct_item", "enum_item"];
 
@@ -39,7 +39,7 @@ impl AstCheck for Check {
             return;
         };
         let derives = collect_top_level_derives(node, source_bytes);
-        let (manual_ord, manual_partial_ord) = manual_impls(node, source_bytes, type_name);
+        let (manual_ord, manual_partial_ord) = manual_impls(node, ctx, type_name);
         let derived_ord = derives.iter().any(|d| d == "Ord");
         let derived_partial_ord = derives.iter().any(|d| d == "PartialOrd");
 
@@ -53,11 +53,11 @@ impl AstCheck for Check {
             // A manual impl defined as a call to its counterpart on `self` cannot
             // desync from the derived side, so it is not a real inconsistency.
             let delegates = if manual_ord && derived_partial_ord {
-                manual_impl_delegates(node, source_bytes, type_name, "Ord", "cmp", "partial_cmp")
+                manual_impl_delegates(node, ctx, type_name, "Ord", "cmp", "partial_cmp")
             } else {
                 manual_impl_delegates(
                     node,
-                    source_bytes,
+                    ctx,
                     type_name,
                     "PartialOrd",
                     "partial_cmp",
@@ -83,46 +83,27 @@ impl AstCheck for Check {
     }
 }
 
-fn manual_impls(node: tree_sitter::Node, source: &[u8], type_name: &str) -> (bool, bool) {
-    let mut cursor = node.walk();
-    let mut stack = vec![root_of(node)];
+fn manual_impls(node: tree_sitter::Node, ctx: &CheckCtx, type_name: &str) -> (bool, bool) {
+    let source = ctx.source.as_bytes();
     let mut ord = false;
     let mut partial_ord = false;
-    while let Some(n) = stack.pop() {
-        if n.kind() == "impl_item" {
-            match impl_trait_on(n, source, type_name) {
-                Some("Ord") => ord = true,
-                Some("PartialOrd") => partial_ord = true,
-                _ => {}
-            }
-        }
-        for child in n.children(&mut cursor) {
-            stack.push(child);
+    for item in ctx.rust_impl_items(node).iter() {
+        match impl_trait_on(item, source, type_name) {
+            Some("Ord") => ord = true,
+            Some("PartialOrd") => partial_ord = true,
+            _ => {}
         }
     }
     (ord, partial_ord)
 }
 
-fn root_of(node: tree_sitter::Node) -> tree_sitter::Node {
-    let mut root = node;
-    while let Some(p) = root.parent() {
-        root = p;
-    }
-    root
-}
-
 /// Bare trait name (last `::` segment) of `impl <Trait> for <type_name>`, or
 /// `None` when the impl is inherent or targets another type.
-fn impl_trait_on<'a>(
-    impl_node: tree_sitter::Node,
-    source: &'a [u8],
-    type_name: &str,
-) -> Option<&'a str> {
-    let target = impl_node.child_by_field_name("type")?;
-    if target.utf8_text(source).ok()? != type_name {
+fn impl_trait_on<'a>(item: &RustImplItem, source: &'a [u8], type_name: &str) -> Option<&'a str> {
+    if item.target_text(source) != type_name {
         return None;
     }
-    let trait_text = impl_node.child_by_field_name("trait")?.utf8_text(source).ok()?;
+    let trait_text = item.trait_text(source)?;
     Some(trait_text.rsplit("::").next().unwrap_or(trait_text))
 }
 
@@ -133,25 +114,21 @@ fn impl_trait_on<'a>(
 /// `.unwrap_or_else(..)` or `.expect(..)`.
 fn manual_impl_delegates(
     node: tree_sitter::Node,
-    source: &[u8],
+    ctx: &CheckCtx,
     type_name: &str,
     manual_trait: &str,
     method_name: &str,
     counterpart: &str,
 ) -> bool {
-    let mut cursor = node.walk();
-    let mut stack = vec![root_of(node)];
-    while let Some(n) = stack.pop() {
-        if n.kind() == "impl_item" && impl_trait_on(n, source, type_name) == Some(manual_trait)
-            && let Some(tail) = method_block(n, source, method_name).and_then(tail_expr)
-                && expr_delegates_to_self(tail, source, counterpart) {
-                    return true;
-                }
-        for child in n.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    false
+    let source = ctx.source.as_bytes();
+    ctx.rust_impl_items(node).iter().any(|item| {
+        impl_trait_on(item, source, type_name) == Some(manual_trait)
+            && item
+                .node(node)
+                .and_then(|n| method_block(n, source, method_name))
+                .and_then(tail_expr)
+                .is_some_and(|tail| expr_delegates_to_self(tail, source, counterpart))
+    })
 }
 
 /// Body block of the method named `method_name` in an impl block.
@@ -361,6 +338,21 @@ mod tests {
         let source = "#[derive(Ord, PartialEq, Eq)]\nstruct A { start: u32 }\n\
                       impl PartialOrd for A { fn partial_cmp(&self, other: &Self) \
                       -> Option<std::cmp::Ordering> { self.start.partial_cmp(&other.start) } }";
+        assert_eq!(run_on(source).len(), 1);
+    }
+
+    #[test]
+    fn flags_manual_impl_nested_in_a_mod_block() {
+        let source = "#[derive(PartialOrd, PartialEq, Eq)]\nstruct A;\n\
+                      mod imp { use super::A; impl Ord for A { fn cmp(&self, _: &Self) -> std::cmp::Ordering { std::cmp::Ordering::Equal } } }";
+        assert_eq!(run_on(source).len(), 1);
+    }
+
+    #[test]
+    fn flags_manual_impl_written_before_the_type() {
+        let source = "impl PartialOrd for A { fn partial_cmp(&self, _: &Self) \
+                      -> Option<std::cmp::Ordering> { Some(std::cmp::Ordering::Equal) } }\n\
+                      #[derive(Ord, PartialEq, Eq)]\nstruct A;";
         assert_eq!(run_on(source).len(), 1);
     }
 }

@@ -56,7 +56,7 @@ crate::ast_check! { on ["enum_item"] prefilter = ["enum"] => |node, source, ctx,
 
     let Some(name_node) = node.child_by_field_name("name") else { return; };
     let Ok(enum_name) = name_node.utf8_text(source) else { return; };
-    if !is_error_enum(node, source, enum_name) { return; }
+    if !is_error_enum(node, source, ctx, enum_name) { return; }
 
     let Some(body) = node.child_by_field_name("body") else { return; };
     let mut cursor = body.walk();
@@ -118,14 +118,19 @@ fn variant_defect(
 /// segment is `Error` (`thiserror::Error`, `derive_more::Error`, a bare
 /// `Error`), its name ends in `Error`, or the file implements
 /// `std::error::Error` for it.
-fn is_error_enum(enum_item: tree_sitter::Node, source: &[u8], enum_name: &str) -> bool {
+fn is_error_enum(
+    enum_item: tree_sitter::Node,
+    source: &[u8],
+    ctx: &crate::rules::backend::CheckCtx,
+    enum_name: &str,
+) -> bool {
     if enum_name.ends_with("Error") {
         return true;
     }
     let derives_error = collect_top_level_derives(enum_item, source)
         .iter()
         .any(|entry| entry.rsplit("::").next().unwrap_or(entry).trim() == "Error");
-    derives_error || file_impls_trait_for_type(enum_item, source, &["Error"], enum_name)
+    derives_error || file_impls_trait_for_type(enum_item, ctx, &["Error"], enum_name)
 }
 
 /// True when the variant's payload keeps the underlying error whole rather than

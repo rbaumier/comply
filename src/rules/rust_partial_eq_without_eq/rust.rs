@@ -184,7 +184,7 @@ impl AstCheck for Check {
         // `Eq` adds it in place and the compiler makes them; the omission is
         // unobservable. The check reads the parent module files from disk, so
         // it runs last, on the few types the guards above leave.
-        if !is_effectively_pub(node, source_bytes, ctx.path) {
+        if !is_effectively_pub(node, source_bytes, ctx.project, ctx.path) {
             return;
         }
         diagnostics.push(Diagnostic::at_node(

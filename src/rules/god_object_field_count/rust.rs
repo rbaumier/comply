@@ -81,8 +81,6 @@ crate::ast_check! { on ["struct_item"] prefilter = ["struct"] => |node, source, 
         .and_then(|n| n.utf8_text(source).ok())
         .unwrap_or("?");
 
-    if !has_inherent_methods(node, source, name) { return; }
-
     let mut count = 0usize;
     let mut cursor = body.walk();
     for child in body.children(&mut cursor) {
@@ -92,6 +90,7 @@ crate::ast_check! { on ["struct_item"] prefilter = ["struct"] => |node, source, 
     }
 
     if count <= MAX_FIELDS { return; }
+    if !has_inherent_methods(node, source, name) { return; }
 
     diagnostics.push(Diagnostic::at_node(
         ctx.path,

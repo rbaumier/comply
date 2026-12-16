@@ -889,7 +889,17 @@ pub fn is_in_test_macro_fn(node: Node, source: &[u8]) -> bool {
 /// honor the author's in-source suppression of it — including a struct-level or
 /// field-level `#[allow]` covering a type written in that struct's field, or a
 /// statement-scoped `#[allow]` covering the node it decorates.
+///
+/// `source` must be the whole file the node was parsed from. Every matching
+/// attribute spells `clippy::<lint>`, so a file that never contains any of
+/// `lints` returns `false` without walking the tree.
 pub fn is_suppressed_by_clippy_allow(node: Node, lints: &[&str], source: &[u8]) -> bool {
+    if !lints
+        .iter()
+        .any(|lint| crate::oxc_helpers::source_bytes_contain(source, lint))
+    {
+        return false;
+    }
     // Crate-root inner attributes: `#![allow(clippy::X)]`.
     let mut root = node;
     while let Some(parent) = root.parent() {
@@ -1511,11 +1521,12 @@ fn path_root_segment<'a>(node: Node, source: &'a [u8]) -> Option<&'a str> {
 
 /// A single leaf symbol of a `use` declaration: the module segments preceding
 /// the bound name, and the local binding name (`*` for a glob import).
+#[derive(Debug)]
 struct UsePathLeaf {
     module: Vec<String>,
     local: String,
     /// The name as written upstream when an `as` clause renamed it. `None` when
-    /// `local` is the upstream name. [`reexported_names`] matches a re-export
+    /// `local` is the upstream name. [`rebind`] matches a re-export
     /// against this name, so `pub use x::A as B;` exposes `A`.
     source_name: Option<String>,
 }
@@ -2656,7 +2667,7 @@ fn token_tree_names_option(token_tree: Node, source: &[u8], option: &str) -> boo
 /// attribute spells `lint` as an identifier token, so a file that never
 /// contains the text `lint` returns `false` without walking the tree.
 pub fn has_clippy_allow(node: Node, source: &[u8], lint: &str) -> bool {
-    if memchr::memmem::find(source, lint.as_bytes()).is_none() {
+    if !crate::oxc_helpers::source_bytes_contain(source, lint) {
         return false;
     }
     let mut cur = node;
@@ -3301,31 +3312,25 @@ pub fn is_pub_including_restricted(item: Node, source: &[u8]) -> bool {
 /// `#[derive(…)]`: a hand-written `impl Clone for Id` is an explicit opt-out
 /// from the derive, and an `impl std::error::Error for Failure` is what makes a
 /// type an error type even when its name says nothing.
+///
+/// Reads the per-file [`CheckCtx::rust_impl_items`](crate::rules::backend::CheckCtx::rust_impl_items)
+/// memo, so `node` must come from a parse of `ctx.source`.
 pub fn file_impls_trait_for_type(
     node: Node,
-    source: &[u8],
+    ctx: &crate::rules::backend::CheckCtx,
     trait_names: &[&str],
     type_name: &str,
 ) -> bool {
-    let root = root_node(node);
-    let mut cursor = root.walk();
-    let mut stack = vec![root];
-    while let Some(current) = stack.pop() {
-        if current.kind() == "impl_item"
-            && let Some(trait_node) = current.child_by_field_name("trait")
-            && let Some(target) = current.child_by_field_name("type")
-            && trait_base_name(trait_node, source).is_some_and(|name| trait_names.contains(&name))
-            && target
-                .utf8_text(source)
-                .is_ok_and(|text| base_type_name(text) == type_name)
-        {
-            return true;
-        }
-        for child in current.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    false
+    let source = ctx.source.as_bytes();
+    ctx.rust_impl_items(node).iter().any(|item| {
+        item.trait_text(source).is_some()
+            && base_type_name(item.target_text(source)) == type_name
+            && item
+                .node(node)
+                .and_then(|n| n.child_by_field_name("trait"))
+                .and_then(|t| trait_base_name(t, source))
+                .is_some_and(|name| trait_names.contains(&name))
+    })
 }
 
 /// The base name of the type targeted by the nearest enclosing inherent `impl`
@@ -3447,7 +3452,7 @@ pub fn is_inside_non_public_module(node: Node, source: &[u8]) -> bool {
 /// this rather than bare [`is_pub`], and pair it with
 /// [`crate_has_external_consumers`]: this one asks whether the item is
 /// reachable, that one whether anything outside the crate can reach it at all.
-pub fn is_effectively_pub(item: Node, source: &[u8], path: &Path) -> bool {
+pub fn is_effectively_pub(item: Node, source: &[u8], project: &ProjectCtx, path: &Path) -> bool {
     if !is_pub(item, source) || file_is_non_library_target(path) {
         return false;
     }
@@ -3461,7 +3466,7 @@ pub fn is_effectively_pub(item: Node, source: &[u8], path: &Path) -> bool {
     let Some(names) = lexical_module_names(item, source, item_name) else {
         return false;
     };
-    !module_chain_confines(path, &names, 0)
+    !module_chain_confines(project, path, &names, 0)
 }
 
 /// The names the item answers to at the top level of its own file, or `None`
@@ -3564,6 +3569,73 @@ pub fn is_test_code(node: Node, source: &[u8], ctx: &crate::rules::backend::Chec
         } else {
             is_in_test_context(node, source)
         }
+}
+
+/// Every `impl_item` of one Rust file, nested ones included: the per-file
+/// answer that "which impls target type `T`?" lookups would otherwise rebuild
+/// with a whole-tree walk per visited item.
+#[derive(Debug)]
+pub struct RustImplItems {
+    items: Vec<RustImplItem>,
+}
+
+/// Byte ranges of one `impl_item` and of its `type` / `trait` fields.
+#[derive(Debug, Clone, Copy)]
+pub struct RustImplItem {
+    range: (usize, usize),
+    target: (usize, usize),
+    trait_path: Option<(usize, usize)>,
+}
+
+impl RustImplItems {
+    /// Collects every `impl_item` of the tree `node` belongs to in one pass.
+    pub fn collect(node: Node) -> Self {
+        let root = root_node(node);
+        let mut items = Vec::new();
+        let mut cursor = root.walk();
+        let mut stack = vec![root];
+        while let Some(current) = stack.pop() {
+            if current.kind() == "impl_item"
+                && let Some(target) = current.child_by_field_name("type")
+            {
+                items.push(RustImplItem {
+                    range: (current.start_byte(), current.end_byte()),
+                    target: (target.start_byte(), target.end_byte()),
+                    trait_path: current
+                        .child_by_field_name("trait")
+                        .map(|t| (t.start_byte(), t.end_byte())),
+                });
+            }
+            for child in current.named_children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        Self { items }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &RustImplItem> {
+        self.items.iter()
+    }
+}
+
+impl RustImplItem {
+    /// Source text of the impl's `type` field (`Foo`, `Foo<T>`, `crate::Foo`).
+    pub fn target_text<'s>(&self, source: &'s [u8]) -> &'s str {
+        std::str::from_utf8(&source[self.target.0..self.target.1]).unwrap_or("")
+    }
+
+    /// Source text of the impl's `trait` field, `None` for an inherent impl.
+    pub fn trait_text<'s>(&self, source: &'s [u8]) -> Option<&'s str> {
+        self.trait_path
+            .map(|(s, e)| std::str::from_utf8(&source[s..e]).unwrap_or(""))
+    }
+
+    /// The `impl_item` node itself, found from any node of the same tree.
+    pub fn node<'t>(&self, any: Node<'t>) -> Option<Node<'t>> {
+        root_node(any)
+            .descendant_for_byte_range(self.range.0, self.range.1)
+            .filter(|n| n.kind() == "impl_item")
+    }
 }
 
 /// Byte ranges of the test-gated scopes of one Rust file: the per-file answer
@@ -3699,7 +3771,8 @@ fn is_binary_entry_point(path: &Path) -> bool {
 ///
 /// Resolution is purely structural. [`rust_module_parent_candidates`] gives the
 /// module name and the files that may declare it, from the path layout alone.
-/// Each candidate is parsed with tree-sitter and searched for the external `mod`
+/// Each candidate's top-level facts ([`RustModuleFile`], parsed once per run by
+/// [`ProjectCtx::rust_module_file`]) are searched for the external `mod`
 /// statement that pulls in THIS file — matched either by the module name
 /// (`mod foo;` for `foo.rs`) or by a `#[path = "…"]` / `#[cfg_attr(…, path =
 /// "…")]` attribute whose resolved target is this file (the platform-rename
@@ -3730,7 +3803,12 @@ fn is_binary_entry_point(path: &Path) -> bool {
 /// one declaring its module is not searched for.
 ///
 /// `depth` counts the `mod` levels already walked; callers start at 0.
-fn module_chain_confines(path: &Path, names: &[String], depth: usize) -> bool {
+fn module_chain_confines(
+    project: &ProjectCtx,
+    path: &Path,
+    names: &[String],
+    depth: usize,
+) -> bool {
     if depth >= RUST_MODULE_CHAIN_MAX_DEPTH {
         return false;
     }
@@ -3743,15 +3821,15 @@ fn module_chain_confines(path: &Path, names: &[String], depth: usize) -> bool {
         if candidate == path {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(&candidate) else {
+        let Some(module_file) = project.rust_module_file(&candidate) else {
             continue;
         };
-        match declaring_mod_exposure(&content, &candidate, &stem, path, names) {
+        match module_file.declaring_mod_exposure(&stem, path, names) {
             Some(ModExposure::Confined) => return true,
             // The item is reachable inside the declaring file's module, under
             // `rebound`; ask the same question there.
             Some(ModExposure::Reachable(rebound)) => {
-                return module_chain_confines(&candidate, &rebound, depth + 1);
+                return module_chain_confines(project, &candidate, &rebound, depth + 1);
             }
             None => continue,
         }
@@ -3769,83 +3847,102 @@ enum ModExposure {
     Reachable(Vec<String>),
 }
 
-/// Parse `content` (the parent module file at `candidate`) and return what the
-/// external `mod` statement that declares `target` does to that file's top-level
-/// `pub` items, or `None` if no such statement is found.
-///
-/// Only top-level external declarations (`mod name;`, no body) are considered. A
-/// `#[path]`/`#[cfg_attr(…, path)]` attribute overrides the module-name stem, so
-/// a path-attributed `mod` matches only when one of its resolved targets is
-/// `target`.
-fn declaring_mod_exposure(
-    content: &str,
-    candidate: &Path,
-    stem: &str,
-    target: &Path,
-    names: &[String],
-) -> Option<ModExposure> {
-    let tree = parse_rust_source(content)?;
-    let decl_dir = candidate.parent()?;
-    let source = content.as_bytes();
-
-    let root = tree.root_node();
-    let (declaring_mod, mod_name) = find_declaring_mod(root, source, decl_dir, stem, target)?;
-    Some(classify_mod_declaration(
-        declaring_mod,
-        source,
-        mod_name,
-        names,
-    ))
+impl ModExposure {
+    /// A bare-`pub mod mod_name` leaves the items reachable as
+    /// `mod_name::<name>` in the scope holding the declaration, so the module's
+    /// own name joins the tracked set: whatever sits above can re-export either
+    /// the module or a name inside it.
+    fn of_pub_mod(mod_name: &str, names: &[String]) -> Self {
+        let mut reachable = names.to_vec();
+        reachable.push(mod_name.to_string());
+        Self::Reachable(reachable)
+    }
 }
 
-/// The top-level external `mod` statement in the file rooted at `root` that
-/// declares `target`, with the name it declares, matched either by the
-/// module-name stem (`mod foo;` for `foo.rs`) or by a `#[path = "…"]` /
-/// `#[cfg_attr(…, path = "…")]` attribute whose resolved target is `target` (the
-/// platform-rename shape: `#[cfg_attr(unix, path = "unix.rs")] mod platform;`).
-///
-/// The declared name is not always the file stem — a `#[path]` rename divorces
-/// the two — and a re-export names the module as declared, so the caller needs
-/// the name this returns rather than `stem`.
-fn find_declaring_mod<'tree, 'src>(
-    root: Node<'tree>,
-    source: &'src [u8],
-    decl_dir: &Path,
-    stem: &str,
-    target: &Path,
-) -> Option<(Node<'tree>, &'src str)> {
-    let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        if child.kind() != "mod_item" {
-            continue;
-        }
-        // Only external declarations (`mod name;`) pull in a separate file.
-        if child.child_by_field_name("body").is_some() {
-            continue;
-        }
-        let Some(mod_name) = child
-            .child_by_field_name("name")
-            .and_then(|n| n.utf8_text(source).ok())
-        else {
-            continue;
-        };
-        let path_targets = mod_path_attr_targets(child, source, decl_dir);
-        if !path_targets.is_empty() {
-            // A `#[path]` rename overrides the stem: this `mod` declares the
-            // attribute's target(s), not a `<stem>.rs` sibling.
-            if path_targets
-                .iter()
-                .any(|t| paths_lexically_equal(t, target))
-            {
-                return Some((child, mod_name));
+/// The top-level module facts of one parent module file that
+/// [`module_chain_confines`] reads: its external `mod name;` declarations in
+/// source order, and the leaves of its root-level bare-`pub use`s. Holding the
+/// distilled facts instead of the parse tree keeps a per-run cache of every
+/// parent `mod.rs` small; [`ProjectCtx::rust_module_file`] memoizes it.
+#[derive(Debug)]
+pub struct RustModuleFile {
+    external_mods: Vec<ExternalMod>,
+    pub_use_leaves: Vec<UsePathLeaf>,
+}
+
+/// One top-level `mod name;` declaration (no body).
+#[derive(Debug)]
+struct ExternalMod {
+    name: String,
+    is_pub: bool,
+    /// Targets of its `#[path]` / `#[cfg_attr(…, path)]` attributes, resolved
+    /// against the declaring file's directory. Empty when it carries none.
+    path_targets: Vec<PathBuf>,
+}
+
+impl RustModuleFile {
+    /// Reads and parses the module file at `path`. `None` when it cannot be
+    /// read or parsed, or has no parent directory to resolve `#[path]` from.
+    pub fn read(path: &Path) -> Option<Self> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let tree = parse_rust_source(&content)?;
+        let decl_dir = path.parent()?;
+        let source = content.as_bytes();
+        let root = tree.root_node();
+        let mut external_mods = Vec::new();
+        let mut cursor = root.walk();
+        for child in root.named_children(&mut cursor) {
+            // Only external declarations (`mod name;`) pull in a separate file.
+            if child.kind() != "mod_item" || child.child_by_field_name("body").is_some() {
+                continue;
             }
-            continue;
+            let Some(name) = child
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(source).ok())
+            else {
+                continue;
+            };
+            external_mods.push(ExternalMod {
+                name: name.to_string(),
+                is_pub: is_pub(child, source),
+                path_targets: mod_path_attr_targets(child, source, decl_dir),
+            });
         }
-        if mod_name == stem {
-            return Some((child, mod_name));
-        }
+        Some(Self {
+            external_mods,
+            pub_use_leaves: pub_use_leaves(root, source),
+        })
     }
-    None
+
+    /// What the external `mod` statement that declares `target` does to the
+    /// items answering to `names`, or `None` if no such statement is found.
+    ///
+    /// The first declaration in source order that matches answers: either by
+    /// the module-name stem (`mod foo;` for `foo.rs`) or by a `#[path = "…"]` /
+    /// `#[cfg_attr(…, path = "…")]` attribute whose resolved target is `target`
+    /// (the platform-rename shape: `#[cfg_attr(unix, path = "unix.rs")] mod
+    /// platform;`). A path attribute overrides the stem, so a path-attributed
+    /// `mod` matches only through its targets. The declared name, not `stem`,
+    /// is what a re-export names.
+    fn declaring_mod_exposure(
+        &self,
+        stem: &str,
+        target: &Path,
+        names: &[String],
+    ) -> Option<ModExposure> {
+        let declaring = self.external_mods.iter().find(|m| {
+            if m.path_targets.is_empty() {
+                m.name == stem
+            } else {
+                m.path_targets.iter().any(|t| paths_lexically_equal(t, target))
+            }
+        })?;
+        Some(if declaring.is_pub {
+            ModExposure::of_pub_mod(&declaring.name, names)
+        } else {
+            rebind(&self.pub_use_leaves, &declaring.name, names)
+        })
+    }
 }
 
 /// Classify one `mod_item` against the names the item answers to.
@@ -3863,9 +3960,7 @@ fn classify_mod_declaration(
     names: &[String],
 ) -> ModExposure {
     if is_pub(mod_item, source) {
-        let mut reachable = names.to_vec();
-        reachable.push(mod_name.to_string());
-        return ModExposure::Reachable(reachable);
+        return ModExposure::of_pub_mod(mod_name, names);
     }
     // A parsed `mod_item` always sits in a scope. Without one there is nothing
     // to read a re-export from, so the item keeps the names it answers to and
@@ -3873,15 +3968,25 @@ fn classify_mod_declaration(
     let Some(scope) = mod_item.parent() else {
         return ModExposure::Reachable(names.to_vec());
     };
-    match reexported_names(scope, source, mod_name, names) {
-        Some(rebound) => ModExposure::Reachable(rebound),
-        None => ModExposure::Confined,
-    }
+    rebind(&pub_use_leaves(scope, source), mod_name, names)
 }
 
-/// The names the item answers to in `scope`, when a bare-`pub use` declared
-/// directly in `scope` carries it out of the module `mod_name`. `None` when no
-/// such re-export exists, which is what tells the caller the module confines it.
+/// The leaves of the bare-`pub use` declarations written directly in `scope`
+/// (nested scopes excluded): the re-exports that can carry an item of a module
+/// declared in `scope` out of it.
+fn pub_use_leaves(scope: Node, source: &[u8]) -> Vec<UsePathLeaf> {
+    let mut cursor = scope.walk();
+    scope
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "use_declaration" && is_pub(*child, source))
+        .flat_map(|child| use_declaration_leaves(child, source))
+        .collect()
+}
+
+/// What a non-`pub` `mod mod_name` does to the items answering to `names`,
+/// given the `pub use` leaves of the scope declaring it: `Reachable` under the
+/// rebound names when one of the leaves carries the item out, `Confined`
+/// otherwise.
 ///
 /// This is the facade shape: `mod cmd;` keeps the module itself private while
 /// `pub use self::cmd::CmdPreprocessor;` beside it puts that one item back on the
@@ -3896,38 +4001,27 @@ fn classify_mod_declaration(
 /// still holds the item under its own name. Tracking a superset only makes a
 /// later level more likely to find the item reachable, the direction that keeps
 /// the caller flagging.
-fn reexported_names(
-    scope: Node,
-    source: &[u8],
-    mod_name: &str,
-    names: &[String],
-) -> Option<Vec<String>> {
+fn rebind(pub_use_leaves: &[UsePathLeaf], mod_name: &str, names: &[String]) -> ModExposure {
     let mut rebound = Vec::new();
-    let mut cursor = scope.walk();
-    for child in scope.named_children(&mut cursor) {
-        if child.kind() != "use_declaration" || !is_pub(child, source) {
-            continue;
-        }
-        for leaf in use_declaration_leaves(child, source) {
-            let upstream = leaf.source_name.as_ref().unwrap_or(&leaf.local);
-            let carries = if leaf.module.iter().any(|segment| segment == mod_name) {
-                leaf.local == "*" || names.contains(upstream)
-            } else {
-                upstream == mod_name
-            };
-            if carries {
-                rebound.push(leaf.local);
-            }
+    for leaf in pub_use_leaves {
+        let upstream = leaf.source_name.as_ref().unwrap_or(&leaf.local);
+        let carries = if leaf.module.iter().any(|segment| segment == mod_name) {
+            leaf.local == "*" || names.contains(upstream)
+        } else {
+            upstream == mod_name
+        };
+        if carries {
+            rebound.push(leaf.local.clone());
         }
     }
     if rebound.is_empty() {
-        return None;
+        return ModExposure::Confined;
     }
     rebound.extend_from_slice(names);
     rebound.retain(|name| name != "*");
     rebound.sort_unstable();
     rebound.dedup();
-    Some(rebound)
+    ModExposure::Reachable(rebound)
 }
 
 /// Resolve every `#[path = "…"]` / `#[cfg_attr(…, path = "…")]` target carried
@@ -11971,7 +12065,7 @@ mod tests {
             let func = first_of_kind(tree.root_node(), "function_item")
                 .expect("snippet should contain a function_item");
             assert_eq!(
-                is_effectively_pub(func, src.as_bytes(), path),
+                is_effectively_pub(func, src.as_bytes(), &ProjectCtx::empty(), path),
                 expected,
                 "is_effectively_pub mismatch for `{src}`"
             );
@@ -12048,7 +12142,7 @@ mod tests {
             let item = first_of_kind(tree.root_node(), "struct_item")
                 .expect("snippet should contain a struct_item");
             assert_eq!(
-                is_effectively_pub(item, child_src.as_bytes(), &child_path),
+                is_effectively_pub(item, child_src.as_bytes(), &ProjectCtx::empty(), &child_path),
                 expected,
                 "is_effectively_pub mismatch for parent `{parent_src}`"
             );
@@ -12075,7 +12169,7 @@ mod tests {
             let item = first_of_kind(tree.root_node(), "struct_item")
                 .expect("snippet should contain a struct_item");
             assert_eq!(
-                is_effectively_pub(item, inner_src.as_bytes(), &inner_path),
+                is_effectively_pub(item, inner_src.as_bytes(), &ProjectCtx::empty(), &inner_path),
                 expected,
                 "is_effectively_pub mismatch for crate root `{root_decl}`"
             );
@@ -12101,7 +12195,7 @@ mod tests {
             let item = first_of_kind(tree.root_node(), "struct_item")
                 .expect("snippet should contain a struct_item");
             assert_eq!(
-                is_effectively_pub(item, custom_src.as_bytes(), &custom_path),
+                is_effectively_pub(item, custom_src.as_bytes(), &ProjectCtx::empty(), &custom_path),
                 expected,
                 "is_effectively_pub mismatch for crate root `{root_decl}`"
             );
@@ -12141,7 +12235,7 @@ mod tests {
             let item = first_of_kind(tree.root_node(), "struct_item")
                 .expect("snippet should contain a struct_item");
             assert_eq!(
-                is_effectively_pub(item, src.as_bytes(), path),
+                is_effectively_pub(item, src.as_bytes(), &ProjectCtx::empty(), path),
                 expected,
                 "is_effectively_pub mismatch for `{src}`"
             );
@@ -12186,11 +12280,34 @@ mod tests {
         ] {
             let path = dir.path().join(rel);
             assert_eq!(
-                is_effectively_pub(item, src.as_bytes(), &path),
+                is_effectively_pub(item, src.as_bytes(), &ProjectCtx::empty(), &path),
                 expected,
                 "is_effectively_pub mismatch for `{rel}`"
             );
         }
+    }
+
+    #[test]
+    fn is_effectively_pub_answers_each_item_from_one_cached_parent_file() {
+        // Both items share the parent `lib.rs`: the second query reads the
+        // facts the first one cached, and each item still gets its own answer.
+        let dir = tempfile::TempDir::new().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("lib.rs"), "mod a;\npub use a::Kept;\n").unwrap();
+        let child_path = src_dir.join("a.rs");
+        let child_src = "pub struct Kept;\npub struct Dropped;\n";
+        std::fs::write(&child_path, child_src).unwrap();
+
+        let project = ProjectCtx::empty();
+        let tree = parse(child_src);
+        let mut cursor = tree.root_node().walk();
+        let answers: Vec<_> = tree
+            .root_node()
+            .named_children(&mut cursor)
+            .map(|item| is_effectively_pub(item, child_src.as_bytes(), &project, &child_path))
+            .collect();
+        assert_eq!(answers, [true, false]);
     }
 
     #[test]
@@ -12213,7 +12330,7 @@ mod tests {
             let item = first_of_kind(tree.root_node(), "struct_item")
                 .expect("snippet should contain a struct_item");
             assert_eq!(
-                is_effectively_pub(item, engine_src.as_bytes(), &engine_path),
+                is_effectively_pub(item, engine_src.as_bytes(), &ProjectCtx::empty(), &engine_path),
                 expected,
                 "is_effectively_pub mismatch for crate root `{root_decl}`"
             );
@@ -13034,6 +13151,89 @@ mod tests {
                 "is_suppressed_by_clippy_allow mismatch for `{src}`"
             );
         }
+    }
+
+    #[test]
+    fn clippy_allow_prefilter_is_exact() {
+        // A file that spells the lint name only in a comment or a string still
+        // goes through the walk, which finds no attribute.
+        let float_cases = [
+            ("#[allow(clippy::float_cmp)]\nfn f(x: f64) -> bool { x == 1.5 }", true),
+            ("// float_cmp\nfn f(x: f64) -> bool { x == 1.5 }", false),
+            ("fn f(x: f64) -> bool { let _ = \"float_cmp\"; x == 1.5 }", false),
+            ("fn f(x: f64) -> bool { x == 1.5 }", false),
+        ];
+        for (src, expected) in float_cases {
+            let tree = parse(src);
+            let node = first_of_kind(tree.root_node(), "binary_expression")
+                .expect("snippet should contain a binary_expression");
+            assert_eq!(
+                has_clippy_allow(node, src.as_bytes(), "float_cmp"),
+                expected,
+                "has_clippy_allow mismatch for `{src}`"
+            );
+        }
+        let result_cases = [
+            ("#![allow(clippy::result_unit_err)]\nfn f() -> Result<(), ()> { Ok(()) }", true),
+            ("// clippy::result_unit_err\nfn f() -> Result<(), ()> { Ok(()) }", false),
+            ("fn f() -> Result<(), ()> { Ok(()) }", false),
+        ];
+        for (src, expected) in result_cases {
+            let tree = parse(src);
+            let node = first_of_kind(tree.root_node(), "generic_type")
+                .expect("snippet should contain a generic_type");
+            assert_eq!(
+                is_suppressed_by_clippy_allow(node, &["result_unit_err"], src.as_bytes()),
+                expected,
+                "is_suppressed_by_clippy_allow mismatch for `{src}`"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_impl_items_match_the_tree_walk() {
+        let src = "struct Foo<T>(T);\n\
+                   impl<T> Foo<T> { fn new() {} }\n\
+                   impl a::Trait for b::Foo {}\n\
+                   impl !Send for X {}\n\
+                   fn outer() { impl Display for Inner {} }\n\
+                   mod m { impl Clone for Bar { fn clone(&self) -> Self { todo!() } } }";
+        let tree = parse(src);
+        let root = tree.root_node();
+        let source = src.as_bytes();
+
+        // Reference: a `children()` DFS over every node of the tree.
+        let mut expected = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "impl_item"
+                && let Some(target) = node.child_by_field_name("type")
+            {
+                let trait_text = node
+                    .child_by_field_name("trait")
+                    .map(|t| t.utf8_text(source).unwrap());
+                expected.push((node.start_byte(), target.utf8_text(source).unwrap(), trait_text));
+            }
+            stack.extend(node.children(&mut node.walk()));
+        }
+        expected.sort_unstable();
+
+        let items = RustImplItems::collect(root);
+        let mut actual: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let node = item.node(root).expect("item resolves to its impl_item");
+                assert_eq!(node.kind(), "impl_item");
+                (node.start_byte(), item.target_text(source), item.trait_text(source))
+            })
+            .collect();
+        actual.sort_unstable();
+
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.iter().map(|(_, target, _)| *target).collect::<Vec<_>>(),
+            ["Foo<T>", "b::Foo", "X", "Inner", "Bar"]
+        );
     }
 
     #[test]
