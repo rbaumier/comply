@@ -64,7 +64,7 @@
 use rustc_hash::FxHashMap;
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::project::{EnumDecl, collect_enum_decls};
+use crate::project::EnumDecl;
 use crate::rules::backend::{AstCheck, CheckCtx};
 use crate::rules::rust_helpers::{arm_body_is_diverging, has_clippy_allow, is_test_code};
 
@@ -89,17 +89,6 @@ impl AstCheck for Check {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let source_bytes = ctx.source.as_bytes();
-        if is_test_code(node, source_bytes, ctx) {
-            return;
-        }
-        // The author opted out of the clippy lint this rule mirrors
-        // (`wildcard_enum_match_arm`), on the `match` itself or an enclosing
-        // statement/item/module/file scope; deferring to that explicit
-        // `#[allow]` / `#[expect]` avoids double-flagging an already-suppressed
-        // lint.
-        if has_clippy_allow(node, source_bytes, "wildcard_enum_match_arm") {
-            return;
-        }
         let Some(match_block) = node.child_by_field_name("body") else {
             return;
         };
@@ -156,18 +145,26 @@ impl AstCheck for Check {
             }
         }
 
-        if enum_like_arms.is_empty() {
+        // Diagnostics land on wildcard arms only.
+        if wildcard_arms.is_empty() || enum_like_arms.is_empty() {
             return;
         }
-        let mut source_file = node;
-        while let Some(parent) = source_file.parent() {
-            source_file = parent;
+        if is_test_code(node, source_bytes, ctx) {
+            return;
+        }
+        // The author opted out of the clippy lint this rule mirrors
+        // (`wildcard_enum_match_arm`), on the `match` itself or an enclosing
+        // statement/item/module/file scope; deferring to that explicit
+        // `#[allow]` / `#[expect]` avoids double-flagging an already-suppressed
+        // lint.
+        if has_clippy_allow(node, source_bytes, "wildcard_enum_match_arm") {
+            return;
         }
         let mut uncached = FileEnums::None;
         let cache = state
             .and_then(|state| state.downcast_mut::<FileEnums>())
             .unwrap_or(&mut uncached);
-        let local = &*cache.get_or_insert_with(|| collect_enum_decls(source_file, source_bytes));
+        let local = &*cache.get_or_insert_with(|| LocalEnums::collect(node, ctx));
         let uses = scope_use_declarations(node);
         let mut variant_patterns = Vec::new();
         for pattern in &enum_like_arms {
@@ -175,7 +172,7 @@ impl AstCheck for Check {
         }
         let mut has_workspace_arm = false;
         for pattern in variant_patterns {
-            match resolve_variant_enum(pattern, source_file, &uses, local, ctx) {
+            match resolve_variant_enum(pattern, &uses, local, ctx) {
                 ArmEnum::Unsettled => return,
                 ArmEnum::Foreign => {}
                 ArmEnum::Workspace { decl, cross_crate } => {
@@ -198,7 +195,10 @@ impl AstCheck for Check {
         // discriminants — listing every variant explicitly would turn each such
         // upstream addition into a build break. Skip the whole match, like the
         // other whole-match exemptions.
-        if match_covers_same_file_cxx_bridge_enum(node, &enum_like_arms, source_bytes) {
+        // `attribute_item_is_cxx_bridge` matches the literal path text.
+        if ctx.source_contains("cxx::bridge")
+            && match_covers_same_file_cxx_bridge_enum(node, &enum_like_arms, source_bytes)
+        {
             return;
         }
         // Emit on each wildcard arm found (usually just one). A wildcard
@@ -429,7 +429,69 @@ fn is_screaming_snake_const(segment: &str) -> bool {
 }
 
 /// The enums this file declares; `None` until first needed.
-type FileEnums = Option<FxHashMap<String, EnumDecl>>;
+type FileEnums = Option<LocalEnums>;
+
+#[derive(Debug)]
+struct LocalEnums {
+    decls: FxHashMap<String, EnumDecl>,
+    /// Variant name → the enum declaring it, first in a pre-order walk of the
+    /// file; `None` when that enum has no name.
+    variant_owners: FxHashMap<String, Option<String>>,
+}
+
+impl LocalEnums {
+    /// Collects the enums of the file containing `node`.
+    fn collect(node: tree_sitter::Node, ctx: &CheckCtx) -> Self {
+        let source = ctx.source.as_bytes();
+        let mut decls: FxHashMap<String, EnumDecl> = FxHashMap::default();
+        let mut variant_owners: FxHashMap<String, Option<String>> = FxHashMap::default();
+        // Every `enum_item` spells the `enum` keyword.
+        if !ctx.source_contains("enum") {
+            return Self { decls, variant_owners };
+        }
+        let mut root = node;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        let mut cursor = root.walk();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() != "enum_item" {
+                stack.extend(node.named_children(&mut cursor));
+                continue;
+            }
+            let owner = node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(source).ok());
+            if let Some(name) = owner {
+                decls
+                    .entry(name.to_owned())
+                    .or_default()
+                    .merge(EnumDecl::of_item(node, source));
+            }
+            if let Some(body) = node.child_by_field_name("body") {
+                let mut body_cursor = body.walk();
+                for variant in body
+                    .named_children(&mut body_cursor)
+                    .filter(|c| c.kind() == "enum_variant")
+                    .filter_map(|c| c.child_by_field_name("name"))
+                    .filter_map(|n| n.utf8_text(source).ok())
+                {
+                    variant_owners
+                        .entry(variant.to_owned())
+                        .or_insert_with(|| owner.map(str::to_owned));
+                }
+            }
+            stack.extend(node.named_children(&mut cursor));
+        }
+        Self { decls, variant_owners }
+    }
+
+    /// The enum this file declares with a variant named `variant`.
+    fn owner_of(&self, variant: &str) -> Option<&str> {
+        self.variant_owners.get(variant)?.as_deref()
+    }
+}
 
 /// The enum a variant pattern names, per this file's imports.
 #[derive(Debug, Clone, Copy)]
@@ -473,9 +535,8 @@ fn push_variant_patterns<'t>(
 /// Resolves the enum of one variant pattern (`r::E::V`, `E::V`, `V`).
 fn resolve_variant_enum(
     pattern: tree_sitter::Node,
-    source_file: tree_sitter::Node,
     uses: &[tree_sitter::Node],
-    local: &FxHashMap<String, EnumDecl>,
+    local: &LocalEnums,
     ctx: &CheckCtx,
 ) -> ArmEnum {
     let Ok(text) = pattern.utf8_text(ctx.source.as_bytes()) else {
@@ -484,7 +545,7 @@ fn resolve_variant_enum(
     let head = text.trim().split(['(', '{', ' ']).next().unwrap_or(text);
     let segments: Vec<&str> = head.split("::").map(str::trim).collect();
     match segments.as_slice() {
-        [variant] => resolve_bare_variant(variant, source_file, uses, local, ctx),
+        [variant] => resolve_bare_variant(variant, uses, local, ctx),
         ["Self", _] => {
             impl_self_type(pattern, ctx.source.as_bytes()).map_or(ArmEnum::Foreign, |self_type| {
                 let path: Vec<&str> = self_type.split("::").map(str::trim).collect();
@@ -500,7 +561,7 @@ fn resolve_variant_enum(
 fn resolve_enum_path(
     path: &[&str],
     uses: &[tree_sitter::Node],
-    local: &FxHashMap<String, EnumDecl>,
+    local: &LocalEnums,
     ctx: &CheckCtx,
 ) -> ArmEnum {
     match path {
@@ -525,13 +586,12 @@ fn impl_self_type<'a>(node: tree_sitter::Node, source: &'a [u8]) -> Option<&'a s
 
 fn resolve_bare_variant(
     variant: &str,
-    source_file: tree_sitter::Node,
     uses: &[tree_sitter::Node],
-    local: &FxHashMap<String, EnumDecl>,
+    local: &LocalEnums,
     ctx: &CheckCtx,
 ) -> ArmEnum {
     let source = ctx.source.as_bytes();
-    if let Some(enum_name) = enum_declaring_variant(source_file, variant, source) {
+    if let Some(enum_name) = local.owner_of(variant) {
         return workspace_enum(None, enum_name, local, ctx);
     }
     // A prelude or named-imported variant never comes from a glob.
@@ -577,7 +637,7 @@ fn resolve_bare_variant(
 fn resolve_enum_name(
     name: &str,
     uses: &[tree_sitter::Node],
-    local: &FxHashMap<String, EnumDecl>,
+    local: &LocalEnums,
     ctx: &CheckCtx,
 ) -> ArmEnum {
     let source = ctx.source.as_bytes();
@@ -589,7 +649,7 @@ fn resolve_enum_name(
         let original = use_as_original(*import, name, source).unwrap_or(name);
         return workspace_enum(crate_name, original, local, ctx);
     }
-    if local.contains_key(name) {
+    if local.decls.contains_key(name) {
         return workspace_enum(None, name, local, ctx);
     }
     let mut has_dependency_glob = false;
@@ -615,11 +675,12 @@ fn resolve_enum_name(
 fn workspace_enum(
     crate_name: Option<&str>,
     name: &str,
-    local: &FxHashMap<String, EnumDecl>,
+    local: &LocalEnums,
     ctx: &CheckCtx,
 ) -> ArmEnum {
     let decl = match crate_name {
         None => local
+            .decls
             .get(name)
             .or_else(|| ctx.project.rust_workspace_enum(ctx.path, None, name)),
         Some(_) => ctx.project.rust_workspace_enum(ctx.path, crate_name, name),
@@ -747,40 +808,6 @@ fn use_declaration_is_glob(use_decl: tree_sitter::Node) -> bool {
         }
     }
     false
-}
-
-fn enum_declaring_variant<'a>(
-    source_file: tree_sitter::Node,
-    variant: &str,
-    source: &'a [u8],
-) -> Option<&'a str> {
-    let mut cursor = source_file.walk();
-    let mut stack = vec![source_file];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "enum_item"
-            && let Some(body) = node.child_by_field_name("body")
-        {
-            let mut body_cursor = body.walk();
-            let declares_variant = body
-                .named_children(&mut body_cursor)
-                .filter(|c| c.kind() == "enum_variant")
-                .any(|candidate| {
-                    candidate
-                        .child_by_field_name("name")
-                        .and_then(|n| n.utf8_text(source).ok())
-                        .is_some_and(|name| name == variant)
-                });
-            if declares_variant {
-                return node
-                    .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(source).ok());
-            }
-        }
-        for child in node.named_children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    None
 }
 
 /// Unwrap a `block` arm body to its implicit-return expression so a brace-wrapped
@@ -2455,5 +2482,64 @@ edition = "2021"
             ("src/main.rs", matcher),
         ]);
         assert_eq!(diags.len(), 1);
+    }
+
+    /// Two same-file enums declare the bare variant `Shared`; the owner is the first
+    /// enum a pre-order walk reaches, which visits later siblings first. Here
+    /// that is the cfg-gated `B`, so the wildcard is mandated.
+    #[test]
+    fn bare_variant_owner_is_first_enum_in_walk_order_cfg_gated_last() {
+        let src = "enum A { Shared, Ay }\n\
+                   enum B { Shared, #[cfg(unix)] Bee }\n\
+                   fn f(v: A) -> i32 { match v { Shared => 1, _ => 2 } }";
+        assert!(run_on(src).is_empty());
+    }
+
+    /// Mirror of the test above: the later sibling `A` is target-stable, so it
+    /// owns `Shared` and the wildcard flags.
+    #[test]
+    fn bare_variant_owner_is_first_enum_in_walk_order_cfg_gated_first() {
+        let src = "enum B { Shared, #[cfg(unix)] Bee }\n\
+                   enum A { Shared, Ay }\n\
+                   fn f(v: A) -> i32 { match v { Shared => 1, _ => 2 } }";
+        assert_eq!(run_on(src).len(), 1);
+    }
+
+    /// A local enum declaring a variant named `None` owns the bare `None`
+    /// pattern: the local lookup runs before the `Some`/`None`/`Ok`/`Err`
+    /// prelude shortcut.
+    #[test]
+    fn flags_bare_local_variant_named_like_a_prelude_variant() {
+        let src = "enum Mode { None, Full }\n\
+                   use Mode::*;\n\
+                   fn f(m: Mode) -> i32 { match m { None => 1, _ => 2 } }";
+        assert_eq!(run_on(src).len(), 1);
+    }
+
+    /// A match without a `_` arm emits nothing, even on a workspace enum.
+    #[test]
+    fn allows_match_without_wildcard_on_workspace_enum() {
+        let src = "enum Foo { A, B }\n\
+                   fn f(x: Foo) -> i32 { match x { Foo::A => 1, Foo::B => 2 } }";
+        assert!(run_on(src).is_empty());
+    }
+
+    /// The matching file never spells `enum`; the enum lives in a sibling file
+    /// of the same crate and still resolves, for qualified and glob-imported
+    /// bare variants alike.
+    #[test]
+    fn flags_sibling_file_enum_from_a_file_without_enum_keyword() {
+        let mode = "pub enum Mode {\n    Fast,\n    Slow,\n    Off,\n}";
+        let matcher = "mod mode;\n\
+                       use crate::mode::Mode;\n\
+                       use crate::mode::Mode::*;\n\
+                       pub fn qualified(m: Mode) -> i32 { match m { Mode::Fast => 1, _ => 2 } }\n\
+                       pub fn bare(m: Mode) -> i32 { match m { Slow => 1, _ => 2 } }";
+        let diags = run_cross_file(&[
+            ("Cargo.toml", POEM_CARGO_TOML),
+            ("src/mode.rs", mode),
+            ("src/main.rs", matcher),
+        ]);
+        assert_eq!(diags.len(), 2, "{diags:?}");
     }
 }

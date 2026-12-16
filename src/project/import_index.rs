@@ -389,6 +389,9 @@ pub struct ImportIndex {
     rust_unresolved_mod_names: FxHashSet<String>,
     /// Rust-only: directories whose modules an `include!` or a macro may declare.
     rust_opaque_mod_dirs: FxHashSet<PathBuf>,
+    /// Rust-only: canonical file → the enums it declares, for files whose
+    /// source passes [`crate::project::source_declares_enum`].
+    rust_enums: FxHashMap<PathBuf, FxHashMap<String, crate::project::EnumDecl>>,
     /// Augmented (canonical) file → member names contributed to it by every
     /// `declare module '<specifier>' { … }` block in the project that resolves
     /// to it. TypeScript merges these members into the module's exports, so a
@@ -438,10 +441,15 @@ impl ImportIndex {
         // did. Lets cross-file rules canonicalize `ctx.path` with a map hit.
         let mut canonical: FxHashMap<PathBuf, PathBuf> =
             FxHashMap::with_capacity_and_hasher(per_file_raw.len(), Default::default());
+        let mut rust_enums: FxHashMap<PathBuf, FxHashMap<String, crate::project::EnumDecl>> =
+            FxHashMap::default();
         let per_file: Vec<(PathBuf, FileExtract)> = per_file_raw
             .into_iter()
-            .map(|(raw, canon, extract)| {
+            .map(|(raw, canon, mut extract)| {
                 canonical.insert(raw, canon.clone());
+                if !extract.rust_enums.is_empty() {
+                    rust_enums.insert(canon.clone(), std::mem::take(&mut extract.rust_enums));
+                }
                 (canon, extract)
             })
             .collect();
@@ -761,6 +769,7 @@ impl ImportIndex {
             rust_mod_children,
             rust_unresolved_mod_names,
             rust_opaque_mod_dirs,
+            rust_enums,
             augmented_exports,
             dom_tree_methods,
             client_reachable,
@@ -1104,6 +1113,13 @@ impl ImportIndex {
     /// after `ProjectCtx::load` returns.
     pub fn indexed_paths(&self) -> impl Iterator<Item = &Path> {
         self.exports.keys().map(PathBuf::as_path)
+    }
+
+    /// Every indexed Rust file that declares an enum, with those enums by name.
+    pub fn rust_enum_decls(
+        &self,
+    ) -> impl Iterator<Item = (&Path, &FxHashMap<String, crate::project::EnumDecl>)> {
+        self.rust_enums.iter().map(|(path, enums)| (path.as_path(), enums))
     }
 
     /// True when some indexed `mod foo;` declaration resolves to `path`.
@@ -1648,6 +1664,9 @@ struct FileExtract {
     /// Next.js client-graph traversal in [`ImportIndex::build`]: every module a
     /// client file reaches through import / re-export edges runs on the client.
     has_use_client: bool,
+    /// Rust-only: the enums this file declares, by name (see
+    /// [`crate::project::collect_enum_decls`]). Empty for every other language.
+    rust_enums: FxHashMap<String, crate::project::EnumDecl>,
 }
 
 /// A `declare module '<specifier>' { … }` augmentation declared in a file.
@@ -1725,6 +1744,11 @@ fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<(PathBuf, FileE
         let (exports, imports, mod_decls, declares_opaque_mods) =
             extract_rust(&tree, source.as_bytes());
         let canon = std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
+        let rust_enums = if crate::project::source_declares_enum(&source) {
+            crate::project::collect_enum_decls(tree.root_node(), source.as_bytes())
+        } else {
+            FxHashMap::default()
+        };
         // Cross-file call-site tracking is TS-only for now.
         return Some((
             canon,
@@ -1739,6 +1763,7 @@ fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<(PathBuf, FileE
                 module_augmentations: Vec::new(),
                 dom_tree_methods: DomTreeMethods::default(),
                 has_use_client: false,
+                rust_enums,
             },
         ));
     }
@@ -1888,6 +1913,7 @@ fn extract_vue(parser: &mut Parser, source: &str, path: &Path) -> Option<(PathBu
             module_augmentations: Vec::new(),
             dom_tree_methods: DomTreeMethods::default(),
             has_use_client: false,
+            rust_enums: FxHashMap::default(),
         },
     ))
 }
@@ -3656,6 +3682,7 @@ fn extract_ts_oxc(source: &str, path: &Path) -> Option<FileExtract> {
         module_augmentations,
         dom_tree_methods,
         has_use_client: false,
+        rust_enums: FxHashMap::default(),
     })
 }
 
@@ -7712,6 +7739,28 @@ mod tests {
     }
 
     #[test]
+    fn rust_enum_decls_collects_flags_of_files_passing_the_line_prefilter() {
+        let (_dir, index, paths) = build_index(&[
+            ("lib.rs", "#[non_exhaustive]\npub enum E { A }\n"),
+            // Fails `source_declares_enum`: no line opens with `enum ` or
+            // `pub… enum `.
+            ("attr.rs", "#[derive(Debug)] enum Mode { A, B }\n"),
+        ]);
+        let decls: Vec<_> = index.rust_enum_decls().collect();
+        assert_eq!(decls.len(), 1, "only lib.rs passes the prefilter: {decls:?}");
+        let (path, enums) = decls[0];
+        assert_eq!(path, paths[0]);
+        assert_eq!(enums.len(), 1);
+        assert_eq!(
+            enums.get("E"),
+            Some(&crate::project::EnumDecl {
+                non_exhaustive: true,
+                cfg_gated: false,
+            })
+        );
+    }
+
+    #[test]
     fn rust_use_wildcard_is_namespace_kind() {
         let (_dir, index, paths) = build_index(&[
             ("lib.rs", "pub mod util;\n"),
@@ -8736,6 +8785,7 @@ mod tests {
             module_augmentations: Vec::new(),
             dom_tree_methods,
             has_use_client: false,
+            rust_enums: FxHashMap::default(),
         }
     }
 
