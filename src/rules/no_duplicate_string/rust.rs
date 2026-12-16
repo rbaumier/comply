@@ -275,22 +275,135 @@ fn is_const_table_element(node: tree_sitter::Node<'_>) -> bool {
     false
 }
 
+/// The content a string literal contributes to the duplicate tally, or `None`
+/// when the literal is too short, spec-mandated, test code, or sits where it
+/// cannot be hoisted to a `const`. Every predicate only excludes, so their
+/// order is free: the cheap ones run first, the ancestor climbs last.
+fn counted_content<'s>(
+    node: tree_sitter::Node<'_>,
+    ctx: &CheckCtx<'s>,
+    min_length: usize,
+) -> Option<&'s str> {
+    let source = ctx.source.as_bytes();
+    let content = super::strip_string_delimiters(node.utf8_text(source).ok()?);
+    let is_excluded = content.chars().count() < min_length
+        || super::is_spec_literal(content)
+        || crate::rules::rust_helpers::is_test_code(node, source, ctx)
+        || is_format_template_arg(node, source, content)
+        || is_lookup_table_cell(node)
+        || is_cfg_macro_arg(node, source)
+        || is_macro_attribute_arg(node)
+        || super::should_ignore_string_node(node, source)
+        || is_in_macro_rules_body(node);
+    (!is_excluded).then_some(content)
+}
+
+/// True when `node` is MISSING or lies inside an ERROR/MISSING subtree. The
+/// engine's multiplexed walk descends into parse-error regions, whose
+/// recovered literals are not real source strings and are not counted.
+fn is_in_parse_error(node: tree_sitter::Node<'_>) -> bool {
+    let mut current = Some(node);
+    while let Some(candidate) = current {
+        if candidate.is_error() || candidate.is_missing() {
+            return true;
+        }
+        current = candidate.parent();
+    }
+    false
+}
+
+/// Per-file state of the multiplexed walk, initialised on the first visited
+/// literal because `create_state` has no access to the file context.
+enum FileTally {
+    Pending,
+    /// Test directories and Cargo `examples/` targets: illustrative code whose
+    /// intentional repetition (e.g. a source identifier threaded through a
+    /// builder chain) need not be hoisted to a `const`.
+    Skipped,
+    Counting(Tally),
+}
+
+struct Tally {
+    min_length: usize,
+    min_occurrences: usize,
+    has_parse_error: bool,
+    occurrences: super::Occurrences,
+}
+
+impl FileTally {
+    fn start(node: tree_sitter::Node<'_>, ctx: &CheckCtx) -> Self {
+        if ctx.file.path_segments.in_test_dir || is_cargo_example_path(ctx.path) {
+            return Self::Skipped;
+        }
+        let mut root = node;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        Self::Counting(Tally {
+            min_length: ctx.config.threshold(super::META.id, "min_length", ctx.lang),
+            min_occurrences: ctx.config.threshold(super::META.id, "min_occurrences", ctx.lang),
+            has_parse_error: root.has_error(),
+            occurrences: super::Occurrences::default(),
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Check;
 
 impl AstCheck for Check {
-    fn check(&self, ctx: &CheckCtx, tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
-        if ctx.file.path_segments.in_test_dir {
-            return Vec::new();
+    fn interested_kinds(&self) -> Option<&'static [&'static str]> {
+        Some(RUST_STRING_KINDS)
+    }
+
+    fn create_state(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(FileTally::Pending))
+    }
+
+    fn visit_node(
+        &self,
+        node: tree_sitter::Node,
+        ctx: &CheckCtx,
+        state: Option<&mut dyn std::any::Any>,
+        _diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let Some(file_tally) = state.and_then(|s| s.downcast_mut::<FileTally>()) else {
+            return;
+        };
+        if matches!(file_tally, FileTally::Pending) {
+            *file_tally = FileTally::start(node, ctx);
         }
-        // Cargo `examples/` files are illustrative example targets, not
-        // production code. Intentional string repetition there (e.g. a source
-        // identifier threaded through a builder chain) is part of the demo and
-        // need not be hoisted to a `const`, so skip them like test code.
-        if is_cargo_example_path(ctx.path) {
-            return Vec::new();
+        let FileTally::Counting(tally) = file_tally else {
+            return;
+        };
+        if tally.has_parse_error && is_in_parse_error(node) {
+            return;
         }
-        super::collect_diagnostics(tree, ctx, RUST_STRING_KINDS)
+        let Some(content) = counted_content(node, ctx, tally.min_length) else {
+            return;
+        };
+        let pos = node.start_position();
+        let position = (pos.row + 1, pos.column + 1);
+        match tally.occurrences.get_mut(content) {
+            Some(positions) => positions.push(position),
+            None => {
+                tally.occurrences.insert(content.to_owned(), vec![position]);
+            }
+        }
+    }
+
+    fn finish(
+        &self,
+        ctx: &CheckCtx,
+        state: Option<Box<dyn std::any::Any>>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let Some(file_tally) = state.and_then(|s| s.downcast::<FileTally>().ok()) else {
+            return;
+        };
+        if let FileTally::Counting(tally) = *file_tally {
+            diagnostics.extend(super::emit(ctx, &tally.occurrences, tally.min_occurrences));
+        }
     }
 }
 
@@ -1022,5 +1135,64 @@ mod tests {
             }
         "#;
         assert_eq!(run(src).len(), 1);
+    }
+
+    /// Lint through the engine's multiplexed walk, which differs from the
+    /// `check` path used by `run`: it descends into parse-error regions.
+    fn engine_lines(path: &str, src: &str) -> Vec<usize> {
+        crate::engine::lint_in_memory(
+            std::path::Path::new(path),
+            crate::files::Language::Rust,
+            src,
+            crate::config::default_static_config(),
+            None,
+        )
+        .iter()
+        .filter(|d| d.rule_id.as_ref() == super::super::META.id)
+        .map(|d| d.line)
+        .collect()
+    }
+
+    const THREE_IN_PRODUCTION: &str = r#"fn f() {
+    let a = "hello world";
+    let b = "hello world";
+    let c = "hello world";
+}
+"#;
+
+    #[test]
+    fn engine_flags_third_occurrence_in_production_code() {
+        assert_eq!(engine_lines("src/lib.rs", THREE_IN_PRODUCTION), vec![4]);
+    }
+
+    #[test]
+    fn engine_skips_strings_in_cfg_test_module() {
+        let src = r#"#[cfg(test)]
+mod tests {
+    fn setup() {
+        let a = "hello world";
+        let b = "hello world";
+        let c = "hello world";
+    }
+}
+"#;
+        assert!(engine_lines("src/lib.rs", src).is_empty());
+    }
+
+    #[test]
+    fn engine_does_not_count_strings_inside_parse_error_region() {
+        let src = r#"fn f() {
+    let a = "hello world";
+    let b = "hello world";
+}
+@@ "hello world" @@
+"#;
+        assert!(engine_lines("src/lib.rs", src).is_empty());
+    }
+
+    #[test]
+    fn engine_skips_cargo_examples_and_test_dirs() {
+        assert!(engine_lines("examples/demo.rs", THREE_IN_PRODUCTION).is_empty());
+        assert!(engine_lines("crate/tests/it.rs", THREE_IN_PRODUCTION).is_empty());
     }
 }

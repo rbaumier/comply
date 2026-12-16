@@ -1,12 +1,9 @@
 //! no-duplicate-string oxc backend for TS / JS / TSX.
 
-use rustc_hash::FxHashMap;
-
-use crate::diagnostic::{Diagnostic, Severity};
+use crate::diagnostic::Diagnostic;
 use crate::oxc_helpers::byte_offset_to_line_col;
 use crate::rules::backend::{AstKind, CheckCtx, OxcCheck};
 use crate::rules::tailwind_class_strings::CLASS_HELPERS;
-use std::sync::Arc;
 
 pub struct Check;
 
@@ -25,7 +22,7 @@ impl OxcCheck for Check {
             .config
             .threshold("no-duplicate-string", "min_occurrences", ctx.lang);
 
-        let mut occurrences: FxHashMap<String, Vec<(usize, usize)>> = FxHashMap::default();
+        let mut occurrences = super::Occurrences::default();
 
         for node in semantic.nodes() {
             let (content, offset) = match node.kind() {
@@ -52,28 +49,7 @@ impl OxcCheck for Check {
                 .push((line, column));
         }
 
-        let mut diagnostics = Vec::new();
-        for (content, positions) in &occurrences {
-            if positions.len() < min_occurrences {
-                continue;
-            }
-            for &(line, column) in &positions[min_occurrences - 1..] {
-                diagnostics.push(Diagnostic {
-                    path: Arc::clone(&ctx.path_arc),
-                    line,
-                    column,
-                    rule_id: super::META.id.into(),
-                    message: format!(
-                        "String `\"{content}\"` appears {count} times — extract to a constant.",
-                        count = positions.len()
-                    ),
-                    severity: Severity::Error,
-                    span: None,
-                });
-            }
-        }
-        diagnostics.sort_by_key(|d| (d.line, d.column));
-        diagnostics
+        super::emit(ctx, &occurrences, min_occurrences)
     }
 }
 

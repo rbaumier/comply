@@ -1,11 +1,10 @@
 //! no-duplicate-string — Vue SFC backend.
 
-use crate::diagnostic::{Diagnostic, Severity};
+use crate::diagnostic::Diagnostic;
 use crate::rules::backend::{AstCheck, CheckCtx};
 use crate::rules::sql_helpers::TS_STRING_KINDS;
 use crate::rules::vue_sfc::{self, ScriptBlock};
 use crate::rules::walker::collect_nodes_of_kinds;
-use rustc_hash::FxHashMap;
 
 #[derive(Debug)]
 pub struct Check;
@@ -23,8 +22,7 @@ impl AstCheck for Check {
         // Count occurrences across ALL <script> blocks of this SFC so
         // a string used in both the regular `<script>` and in
         // `<script setup>` counts as two.
-        let mut occurrences: FxHashMap<String, Vec<(ScriptBlock<'_>, tree_sitter::Point)>> =
-            FxHashMap::default();
+        let mut occurrences = super::Occurrences::default();
         let mut inner_trees: Vec<(ScriptBlock<'_>, tree_sitter::Tree)> = Vec::new();
         for block in blocks {
             let mut parser = tree_sitter::Parser::new();
@@ -52,40 +50,20 @@ impl AstCheck for Check {
                 if super::should_ignore_string_node(node, source_bytes) {
                     continue;
                 }
-                occurrences
-                    .entry(content.to_string())
-                    .or_default()
-                    .push((block.clone(), node.start_position()));
-            }
-        }
-        let mut diagnostics = Vec::new();
-        for (content, hits) in &occurrences {
-            if hits.len() < min_occurrences {
-                continue;
-            }
-            for (block, pos) in &hits[min_occurrences - 1..] {
+                let pos = node.start_position();
                 let file_row = pos.row + block.start_row;
                 let file_col = if pos.row == 0 {
                     pos.column + block.start_column
                 } else {
                     pos.column
                 };
-                diagnostics.push(Diagnostic {
-                    path: std::sync::Arc::clone(&ctx.path_arc),
-                    line: file_row + 1,
-                    column: file_col + 1,
-                    rule_id: "no-duplicate-string".into(),
-                    message: format!(
-                        "String `\"{content}\"` appears {count} times — extract to a constant.",
-                        count = hits.len()
-                    ),
-                    severity: Severity::Error,
-                    span: None,
-                });
+                occurrences
+                    .entry(content.to_string())
+                    .or_default()
+                    .push((file_row + 1, file_col + 1));
             }
         }
-        diagnostics.sort_by_key(|d| (d.line, d.column));
-        diagnostics
+        super::emit(ctx, &occurrences, min_occurrences)
     }
 }
 
