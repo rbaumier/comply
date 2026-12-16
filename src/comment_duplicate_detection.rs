@@ -21,12 +21,12 @@ use std::path::Path;
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use tree_sitter::Parser;
 
 use crate::config::Config;
+use crate::cross_file_cache::{CacheDir, Consumer, Detector, FileVisit, PerFile};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::{Language, SourceFile};
-use crate::parsing::parse_with_grammar;
+use crate::parsing::SharedParse;
 
 pub const RULE_ID: &str = "no-duplicate-comments";
 
@@ -698,52 +698,94 @@ pub fn register() -> crate::rules::RuleDef {
     }
 }
 
-/// A copy shared with `reference` reports on the `files` side.
-#[must_use]
-pub fn lint_files(
-    files: &[&SourceFile],
-    reference: &[&SourceFile],
-    config: &Config,
-    cache_dir: Option<&Path>,
-) -> Vec<Diagnostic> {
-    let is_checked = |f: &&SourceFile| {
-        is_target_language(f.language)
-            && !crate::rules::file_ctx::scan_path(&f.path).is_relaxed_dir
-            && !crate::rules::file_ctx::is_generated_path(&f.path)
-            && !is_locale_path(&f.path)
-    };
-    let mut checked: Vec<&SourceFile> = reference.iter().copied().filter(is_checked).collect();
-    let reference_count = checked.len();
-    checked.extend(files.iter().copied().filter(is_checked));
-    let files = checked;
+/// The duplicate-comment pass, fed by `cross_file_cache::prepass`.
+pub struct Pass<'f> {
+    per_file: PerFile<'f, Vec<CommentEntry>>,
+    reference_count: usize,
+    min_words: usize,
+    prefix_words: usize,
+    prefix_pct: f64,
+}
 
-    if files.len() < 2 {
-        return vec![];
+impl<'f> Detector<'f> for Pass<'f> {
+    fn new(
+        files: &[&'f SourceFile],
+        reference: &[&'f SourceFile],
+        config: &Config,
+        cache_dir: Option<&CacheDir>,
+    ) -> Self {
+        let is_checked = |f: &&SourceFile| {
+            is_target_language(f.language)
+                && !crate::rules::file_ctx::scan_path(&f.path).is_relaxed_dir
+                && !crate::rules::file_ctx::is_generated_path(&f.path)
+                && !is_locale_path(&f.path)
+        };
+        let mut checked: Vec<&SourceFile> = reference.iter().copied().filter(is_checked).collect();
+        let reference_count = checked.len();
+        checked.extend(files.iter().copied().filter(is_checked));
+        // Below two files there is nothing to compare: extract nothing.
+        if checked.len() < 2 {
+            checked.clear();
+        }
+
+        // Cross-language rule: its knobs live in a single non-per-language
+        // `[rules.<id>]` block, so the `Language` passed to the config lookup is
+        // immaterial — any value reads the same number.
+        let min_words = config.threshold(RULE_ID, "min_words", Language::TypeScript);
+        let prefix_words = config.threshold(RULE_ID, "shared_prefix_words", Language::TypeScript);
+        let prefix_pct = config.float(RULE_ID, "prefix_pct", Language::TypeScript);
+        Self {
+            per_file: PerFile::new(checked, cache_dir, RULE_ID, (min_words, prefix_words)),
+            reference_count,
+            min_words,
+            prefix_words,
+            prefix_pct,
+        }
     }
 
-    // Cross-language rule: its knobs live in a single non-per-language
-    // `[rules.<id>]` block, so the `Language` passed to the config lookup is
-    // immaterial — any value reads the same number.
-    let min_words = config.threshold(RULE_ID, "min_words", Language::TypeScript);
-    let prefix_words = config.threshold(RULE_ID, "shared_prefix_words", Language::TypeScript);
-    let prefix_pct = config.float(RULE_ID, "prefix_pct", Language::TypeScript);
-
-    let entries: Vec<CommentEntry> = crate::cross_file_cache::extract_per_file(
-        &files,
-        cache_dir,
-        RULE_ID,
-        (min_words, prefix_words),
-        |parser, file, source| extract_entries(parser, file, source, min_words, prefix_words),
-    )
-    .into_iter()
-    .enumerate()
-    .flat_map(|(file_idx, (_, file_entries))| {
-        file_entries
+    fn finish(self) -> Vec<Diagnostic> {
+        let Self {
+            per_file,
+            reference_count,
+            prefix_pct,
+            ..
+        } = self;
+        let files: Vec<&SourceFile> = per_file.files().to_vec();
+        if files.len() < 2 {
+            return vec![];
+        }
+        let entries: Vec<CommentEntry> = per_file
+            .finish()
             .into_iter()
-            .map(move |entry| CommentEntry { file_idx, ..entry })
-    })
-    .collect();
+            .enumerate()
+            .flat_map(|(file_idx, (_, file_entries))| {
+                file_entries
+                    .into_iter()
+                    .map(move |entry| CommentEntry { file_idx, ..entry })
+            })
+            .collect();
+        report(&files, reference_count, prefix_pct, &entries)
+    }
+}
 
+impl Consumer for Pass<'_> {
+    fn files(&self) -> &[&SourceFile] {
+        self.per_file.files()
+    }
+
+    fn visit(&self, pos: usize, file: &mut FileVisit<'_>) {
+        self.per_file.visit(pos, file, |_, shared| {
+            extract_entries(shared, self.min_words, self.prefix_words)
+        });
+    }
+}
+
+fn report(
+    files: &[&SourceFile],
+    reference_count: usize,
+    prefix_pct: f64,
+    entries: &[CommentEntry],
+) -> Vec<Diagnostic> {
     let mut buckets: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
     for (i, entry) in entries.iter().enumerate() {
         buckets
@@ -1166,20 +1208,19 @@ fn is_suffixed_variant(root: &str, name: &str) -> bool {
 }
 
 fn extract_entries(
-    parser: &mut Parser,
-    file: &SourceFile,
-    source: &str,
+    shared: &mut SharedParse<'_>,
     min_words: usize,
     prefix_words: usize,
 ) -> Vec<CommentEntry> {
+    let source = shared.source();
     if crate::rules::file_ctx::is_generated_content(source) {
         return Vec::new();
     }
-    let Some(tree) = parse_with_grammar(parser, file.language, source.as_bytes()) else {
+    let Some(tree) = shared.tree() else {
         return Vec::new();
     };
 
-    let raws = collect_raw_comments(&tree, source.as_bytes());
+    let raws = collect_raw_comments(tree, source.as_bytes());
     let groups = merge_groups(&raws, source);
 
     // `prefix` slicing requires at least `prefix_words`; never index past the
@@ -1796,7 +1837,9 @@ fn prefix_passes_entropy(prefix: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parsing::parse_with_grammar;
     use std::path::PathBuf;
+    use tree_sitter::Parser;
 
     fn write(dir: &tempfile::TempDir, name: &str, content: &str) -> SourceFile {
         let path = dir.path().join(name);
@@ -1814,7 +1857,7 @@ mod tests {
     }
 
     fn run(files: &[&SourceFile]) -> Vec<Diagnostic> {
-        lint_files(files, &[], &Config::default(), None)
+        crate::cross_file_cache::lint_files::<Pass>(files, &[], &Config::default(), None)
     }
 
     const C1: &str = "\
@@ -4886,7 +4929,12 @@ pub fn aes128_decrypt(x: u8) -> u8 { x }
         let dir = tempfile::TempDir::new().unwrap();
         let changed = write(&dir, "a.ts", C1);
         let original = write(&dir, "z.ts", &format!("const pad = 0;\n{C1}"));
-        let diags = lint_files(&[&changed], &[&original], &Config::default(), None);
+        let diags = crate::cross_file_cache::lint_files::<Pass>(
+            &[&changed],
+            &[&original],
+            &Config::default(),
+            None,
+        );
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].path.as_ref(), changed.path.as_path());
         assert!(

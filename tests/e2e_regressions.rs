@@ -825,18 +825,20 @@ fn warm_staged_scan_reuses_cache_without_rewriting_issue_8705() {
 
     staged_scan_8705(dir.path(), &cache_home);
     let written = cache_files_8705(&cache_home);
-    let modified = |files: &[std::path::PathBuf]| -> Vec<std::time::SystemTime> {
+    // A rewrite renames a new file into place; a read only bumps the mtime.
+    let inodes = |files: &[std::path::PathBuf]| -> Vec<u64> {
+        use std::os::unix::fs::MetadataExt;
         files
             .iter()
-            .map(|file| fs::metadata(file).unwrap().modified().unwrap())
+            .map(|file| fs::metadata(file).unwrap().ino())
             .collect()
     };
-    let after_cold = modified(&written);
+    let after_cold = inodes(&written);
     staged_scan_8705(dir.path(), &cache_home);
 
     assert!(!written.is_empty(), "no cache file written");
     assert_eq!(cache_files_8705(&cache_home), written);
-    assert_eq!(modified(&written), after_cold);
+    assert_eq!(inodes(&written), after_cold);
 }
 
 #[test]

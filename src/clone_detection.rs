@@ -4,7 +4,7 @@
 //! - Hash sliding windows of `min_tokens` tokens (`[rules.no-clones]`)
 //! - Cross-file collisions with token-by-token verification = clones
 
-use std::path::Path;
+use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -13,16 +13,17 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::Parser;
 
 use crate::config::Config;
+use crate::cross_file_cache::{CacheDir, Consumer, Detector, FileVisit, PerFile};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::{Language, SourceFile};
-use crate::parsing;
+use crate::parsing::{self, SharedParse};
 
 pub const RULE_ID: &str = "no-clones";
 /// Polynomial multiplier for the sliding-window Rabin-Karp hash.
 const WINDOW_HASH_MULT: u64 = 6_364_136_223_846_793_005;
 const BUCKET_SATURATED: usize = 64;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Token {
     kind_id: u16,
     start_byte: usize,
@@ -31,9 +32,25 @@ struct Token {
     hash: u64,
 }
 
+/// A `Token` as `tokenize_file` emits and the cache stores it: the line and
+/// hash are recomputed from the source by `expand_tokens`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LeafToken {
+    kind_id: u16,
+    /// tree-sitter byte offsets are `u32`.
+    start_byte: u32,
+    len: u32,
+}
+
 struct FileTokens {
-    source: Vec<u8>,
+    source: Arc<str>,
     tokens: Vec<Token>,
+}
+
+impl FileTokens {
+    fn text(&self, token: &Token) -> &[u8] {
+        &self.source.as_bytes()[token.start_byte..token.end_byte]
+    }
 }
 
 struct Occurrence {
@@ -62,59 +79,94 @@ pub fn register() -> crate::rules::RuleDef {
     }
 }
 
-#[must_use]
-pub fn lint_files(
-    files: &[&SourceFile],
-    config: &Config,
-    cache_dir: Option<&Path>,
-) -> Vec<Diagnostic> {
-    // One window serves all languages; lookup language is immaterial.
-    let min_tokens = config.threshold(RULE_ID, "min_tokens", Language::TypeScript);
-    let min_distinct_trigrams =
-        config.threshold(RULE_ID, "min_distinct_trigrams", Language::TypeScript);
-    assert!(
-        min_tokens > 0,
-        "config key `[rules.\"no-clones\"] min_tokens` must be at least 1"
-    );
+/// The clone pass, fed by `cross_file_cache::prepass`.
+pub struct Pass<'f> {
+    per_file: PerFile<'f, Option<Vec<LeafToken>>>,
+    /// The first `reference_count` files are canonical candidates only: a
+    /// clone never reports on them.
+    reference_count: usize,
+    min_tokens: usize,
+    min_distinct_trigrams: usize,
+}
 
-    // Sample/example/docs/fixture/bench directories hold intentionally
-    // self-contained, duplicated code (multi-bundler demos, standalone sample
-    // apps). Generated files (e.g. TanStack Router's `routeTree.gen.ts`) are
-    // machine-emitted and structurally repetitive by design. Drop both up front
-    // so a relaxed file is neither reported nor used as a canonical match, and
-    // downstream `file_data`/`files` indices stay internally consistent.
-    let files: Vec<&SourceFile> = files
-        .iter()
-        .copied()
-        .filter(|file| {
+impl<'f> Detector<'f> for Pass<'f> {
+    fn new(
+        files: &[&'f SourceFile],
+        reference: &[&'f SourceFile],
+        config: &Config,
+        cache_dir: Option<&CacheDir>,
+    ) -> Self {
+        // One window serves all languages; lookup language is immaterial.
+        let min_tokens = config.threshold(RULE_ID, "min_tokens", Language::TypeScript);
+        let min_distinct_trigrams =
+            config.threshold(RULE_ID, "min_distinct_trigrams", Language::TypeScript);
+        assert!(
+            min_tokens > 0,
+            "config key `[rules.\"no-clones\"] min_tokens` must be at least 1"
+        );
+
+        // Sample/example/docs/fixture/bench directories hold intentionally
+        // self-contained, duplicated code (multi-bundler demos, standalone sample
+        // apps). Generated files (e.g. TanStack Router's `routeTree.gen.ts`) are
+        // machine-emitted and structurally repetitive by design. Drop both up front
+        // so a relaxed file is neither reported nor used as a canonical match, and
+        // downstream `file_data`/`files` indices stay internally consistent.
+        let is_checked = |file: &&SourceFile| {
             !crate::rules::file_ctx::scan_path(&file.path).is_relaxed_dir
                 && !crate::rules::file_ctx::is_generated_path(&file.path)
-        })
-        .collect();
-
-    if files.len() < 2 {
-        return vec![];
+        };
+        // The first file seen is canonical, so references go first.
+        let mut checked: Vec<&SourceFile> = reference.iter().copied().filter(is_checked).collect();
+        let reference_count = checked.len();
+        checked.extend(files.iter().copied().filter(is_checked));
+        // Below two files there is nothing to compare: extract nothing.
+        if checked.len() < 2 {
+            checked.clear();
+        }
+        Self {
+            per_file: PerFile::new(checked, cache_dir, RULE_ID, ()),
+            reference_count,
+            min_tokens,
+            min_distinct_trigrams,
+        }
     }
 
-    let file_data: Vec<Option<FileTokens>> =
-        crate::cross_file_cache::extract_per_file(&files, cache_dir, RULE_ID, (), tokenize_file)
-            .into_iter()
-            .map(|(source, tokens)| {
-                tokens.map(|tokens| FileTokens {
-                    source: source.into_bytes(),
-                    tokens,
-                })
+    fn finish(self) -> Vec<Diagnostic> {
+        let files: Vec<&SourceFile> = self.per_file.files().to_vec();
+        if files.len() < 2 {
+            return vec![];
+        }
+        let file_data: Vec<Option<FileTokens>> = self
+            .per_file
+            .finish()
+            .into_par_iter()
+            .zip(&files)
+            .map(|((source, tokens), file)| {
+                let grammar_tag = grammar_family(file.language)?;
+                let tokens = expand_tokens(&tokens?, source.as_bytes(), grammar_tag);
+                Some(FileTokens { source, tokens })
             })
             .collect();
 
-    let mut raw = find_raw_clones(&file_data, min_tokens);
-    merge_and_emit(
-        &mut raw,
-        &file_data,
-        &files,
-        min_tokens,
-        min_distinct_trigrams,
-    )
+        let mut raw = find_raw_clones(&file_data, self.min_tokens, self.reference_count);
+        merge_and_emit(
+            &mut raw,
+            &file_data,
+            &files,
+            self.min_tokens,
+            self.min_distinct_trigrams,
+        )
+    }
+}
+
+impl Consumer for Pass<'_> {
+    fn files(&self) -> &[&SourceFile] {
+        self.per_file.files()
+    }
+
+    fn visit(&self, pos: usize, file: &mut FileVisit<'_>) {
+        self.per_file.visit(pos, file, tokenize_file);
+    }
 }
 
 /// Number of hash shards `find_raw_clones` fans out over. Each window hash
@@ -125,10 +177,15 @@ pub fn lint_files(
 /// order *within* one bucket.
 const FIND_SHARDS: u64 = 16;
 
-fn find_raw_clones(file_data: &[Option<FileTokens>], min_tokens: usize) -> Vec<RawClone> {
+/// Files before `first_reporter` are matched against but never report.
+fn find_raw_clones(
+    file_data: &[Option<FileTokens>],
+    min_tokens: usize,
+    first_reporter: usize,
+) -> Vec<RawClone> {
     (0..FIND_SHARDS)
         .into_par_iter()
-        .flat_map_iter(|shard| find_raw_clones_shard(file_data, shard, min_tokens))
+        .flat_map_iter(|shard| find_raw_clones_shard(file_data, shard, min_tokens, first_reporter))
         .collect()
 }
 
@@ -139,6 +196,7 @@ fn find_raw_clones_shard(
     file_data: &[Option<FileTokens>],
     shard: u64,
     min_tokens: usize,
+    first_reporter: usize,
 ) -> Vec<RawClone> {
     // Weight of the token leaving the window when rolling one step right, i.e.
     // `WINDOW_HASH_MULT^(min_tokens - 1)`.
@@ -187,14 +245,18 @@ fn find_raw_clones_shard(
                     && let Some(ref canon_ft) = file_data[occ.file_idx]
                     && verify_tokens(ft, start, canon_ft, occ.start_token, min_tokens)
                 {
-                    raw.push((
-                        fi,
-                        start,
-                        ft.tokens[start].line,
-                        occ.file_idx,
-                        occ.start_token,
-                        occ.start_line,
-                    ));
+                    // A reference window still matches, so it stays out of
+                    // the bucket exactly as a reported one does.
+                    if fi >= first_reporter {
+                        raw.push((
+                            fi,
+                            start,
+                            ft.tokens[start].line,
+                            occ.file_idx,
+                            occ.start_token,
+                            occ.start_line,
+                        ));
+                    }
                     matched = true;
                     break;
                 }
@@ -227,7 +289,7 @@ fn verify_tokens(
         if ta.kind_id != tb.kind_id {
             return false;
         }
-        if a.source[ta.start_byte..ta.end_byte] != b.source[tb.start_byte..tb.end_byte] {
+        if a.text(ta) != b.text(tb) {
             return false;
         }
     }
@@ -262,10 +324,7 @@ fn has_enough_distinct_texts(
         let a = &ft.tokens[i];
         let b = &ft.tokens[i + 1];
         let c = &ft.tokens[i + 2];
-        let ta = &ft.source[a.start_byte..a.end_byte];
-        let tb = &ft.source[b.start_byte..b.end_byte];
-        let tc = &ft.source[c.start_byte..c.end_byte];
-        seen.insert((ta, tb, tc));
+        seen.insert((ft.text(a), ft.text(b), ft.text(c)));
         if seen.len() >= min_distinct_trigrams {
             return true;
         }
@@ -572,15 +631,17 @@ fn endpoint_in_rust_test_context(
         return false;
     };
     let offset = token.start_byte;
-    let tree = tree_memo
-        .entry(fi)
-        .or_insert_with(|| parsing::parse_with_grammar(parser, files[fi].language, &ft.source));
+    let tree = tree_memo.entry(fi).or_insert_with(|| {
+        parsing::parse_with_grammar(parser, files[fi].language, ft.source.as_bytes())
+    });
     let Some(tree) = tree.as_ref() else {
         return false;
     };
     tree.root_node()
         .descendant_for_byte_range(offset, offset)
-        .is_some_and(|node| crate::rules::rust_helpers::is_in_test_context(node, &ft.source))
+        .is_some_and(|node| {
+            crate::rules::rust_helpers::is_in_test_context(node, ft.source.as_bytes())
+        })
 }
 
 fn clone_line_span(
@@ -1273,20 +1334,19 @@ fn is_lockfile(file: &SourceFile) -> bool {
         .is_some_and(|n| LOCKFILE_NAMES.contains(&n))
 }
 
-fn tokenize_file(parser: &mut Parser, file: &SourceFile, source_str: &str) -> Option<Vec<Token>> {
+fn tokenize_file(file: &SourceFile, shared: &mut SharedParse<'_>) -> Option<Vec<LeafToken>> {
     if is_lockfile(file) {
         return None;
     }
-    let grammar_tag = grammar_family(file.language)?;
+    grammar_family(file.language)?;
     // Header markers (`@generated`, blanket `eslint-disable`, …) flag a file as
     // machine-emitted even when its name and directory carry no codegen signal.
     // The path-based filter in `lint_files` cannot see these, so drop them here
     // — clone detection bypasses the engine gate that already honors this.
-    if crate::rules::file_ctx::is_generated_content(source_str) {
+    if crate::rules::file_ctx::is_generated_content(shared.source()) {
         return None;
     }
-    let source = source_str.as_bytes();
-    let tree = parsing::parse_with_grammar(parser, file.language, source)?;
+    let tree = shared.tree()?;
     let mut tokens = Vec::new();
     let mut cursor = tree.walk();
 
@@ -1301,17 +1361,12 @@ fn tokenize_file(parser: &mut Parser, file: &SourceFile, source_str: &str) -> Op
         }
 
         if node.child_count() == 0 && !is_comment_kind(node.kind()) {
-            let kind_id = node.kind_id();
-            let start_byte = node.start_byte();
-            let end_byte = node.end_byte();
-            let line = node.start_position().row + 1;
-            let hash = token_hash(grammar_tag, kind_id, &source[start_byte..end_byte]);
-            tokens.push(Token {
-                kind_id,
-                start_byte,
-                end_byte,
-                line,
-                hash,
+            let offset =
+                |byte: usize| u32::try_from(byte).expect("tree-sitter byte offsets are u32");
+            tokens.push(LeafToken {
+                kind_id: node.kind_id(),
+                start_byte: offset(node.start_byte()),
+                len: offset(node.end_byte() - node.start_byte()),
             });
         }
 
@@ -1325,6 +1380,32 @@ fn tokenize_file(parser: &mut Parser, file: &SourceFile, source_str: &str) -> Op
     }
 
     Some(tokens)
+}
+
+/// Rebuild full tokens from leaves in document order. tree-sitter counts
+/// rows on `\n` alone, so counting `\n` bytes reproduces its lines.
+fn expand_tokens(leaves: &[LeafToken], source: &[u8], grammar_tag: u8) -> Vec<Token> {
+    let mut line = 1;
+    let mut counted_to = 0;
+    leaves
+        .iter()
+        .map(|leaf| {
+            let start_byte = leaf.start_byte as usize;
+            let end_byte = start_byte + leaf.len as usize;
+            line += source[counted_to..start_byte]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            counted_to = start_byte;
+            Token {
+                kind_id: leaf.kind_id,
+                start_byte,
+                end_byte,
+                line,
+                hash: token_hash(grammar_tag, leaf.kind_id, &source[start_byte..end_byte]),
+            }
+        })
+        .collect()
 }
 
 fn advance_to_next_sibling(cursor: &mut tree_sitter::TreeCursor) -> bool {
@@ -1394,7 +1475,7 @@ mod tests {
     const MIN_TOKENS: usize = 100;
 
     fn lint_files(files: &[&SourceFile]) -> Vec<Diagnostic> {
-        super::lint_files(files, &Config::default(), None)
+        crate::cross_file_cache::lint_files::<Pass>(files, &[], &Config::default(), None)
     }
 
     /// Lints `files` under a `comply.toml` in `dir` lowering both thresholds.
@@ -1404,7 +1485,12 @@ mod tests {
             "[rules.no-clones]\nmin_tokens = 20\nmin_distinct_trigrams = 15\n",
         )
         .unwrap();
-        super::lint_files(files, &Config::load_from(dir.path()).unwrap(), None)
+        crate::cross_file_cache::lint_files::<Pass>(
+            files,
+            &[],
+            &Config::load_from(dir.path()).unwrap(),
+            None,
+        )
     }
 
     #[test]
@@ -1772,14 +1858,11 @@ mod tests {
         //
         // Each token points at a distinct 4-byte slice so the window has
         // 100 distinct texts and clears MIN_DISTINCT_TEXTS.
-        let make_source = |prefix: u8| -> Vec<u8> {
+        let make_source = |prefix: char| -> Arc<str> {
             (0..MIN_TOKENS)
-                .flat_map(|i| {
-                    let mut s = vec![prefix];
-                    s.extend_from_slice(format!("{i:03}").as_bytes());
-                    s
-                })
-                .collect()
+                .map(|i| format!("{prefix}{i:03}"))
+                .collect::<String>()
+                .into()
         };
         let make_tokens = |n: usize| -> Vec<Token> {
             (0..n)
@@ -1795,20 +1878,20 @@ mod tests {
 
         let file_data: Vec<Option<FileTokens>> = vec![
             Some(FileTokens {
-                source: make_source(b'a'),
+                source: make_source('a'),
                 tokens: make_tokens(MIN_TOKENS),
             }),
             Some(FileTokens {
-                source: make_source(b'b'),
+                source: make_source('b'),
                 tokens: make_tokens(MIN_TOKENS),
             }),
             Some(FileTokens {
-                source: make_source(b'a'),
+                source: make_source('a'),
                 tokens: make_tokens(MIN_TOKENS),
             }),
         ];
 
-        let raw = find_raw_clones(&file_data, MIN_TOKENS);
+        let raw = find_raw_clones(&file_data, MIN_TOKENS, 0);
         // File 2 matches file 0, file 1 matches neither.
         assert_eq!(raw.len(), 1);
         let (rfi, _, _, cfi, _, _) = raw[0];
@@ -1833,7 +1916,8 @@ mod tests {
             language: Language::TypeScript,
         };
         let mut parser = Parser::new();
-        let tokens = tokenize_file(&mut parser, &fa, &broken).unwrap();
+        let mut shared = SharedParse::new(&mut parser, fa.language, &broken);
+        let tokens = tokenize_file(&fa, &mut shared).unwrap();
         assert!(
             tokens.len() < MIN_TOKENS,
             "ERROR subtree tokens should be skipped, got {} tokens",
@@ -1852,11 +1936,9 @@ mod tests {
         // Each token points at a distinct 4-byte slice so the merged span
         // has plenty of distinct trigrams and clears the diversity gate.
         let make_ft = |n: usize| -> FileTokens {
-            let source: Vec<u8> = (0..n)
-                .flat_map(|i| format!("t{i:03}").into_bytes())
-                .collect();
+            let source: String = (0..n).map(|i| format!("t{i:03}")).collect();
             FileTokens {
-                source,
+                source: Arc::from(source),
                 tokens: (0..n)
                     .map(|i| Token {
                         kind_id: 1,
@@ -1963,10 +2045,12 @@ mod tests {
             language: Language::TypeScript,
         };
         let mut parser = Parser::new();
-        let tokens = tokenize_file(&mut parser, &f, content).unwrap();
+        let mut shared = SharedParse::new(&mut parser, f.language, content);
+        let tokens = tokenize_file(&f, &mut shared).unwrap();
         assert!(tokens.len() >= 10);
         for t in &tokens {
-            let text = &content[t.start_byte..t.end_byte];
+            let start = t.start_byte as usize;
+            let text = &content[start..start + t.len as usize];
             assert!(!text.starts_with("//"));
         }
     }
@@ -3348,6 +3432,96 @@ mod tests {
             lint_files(&[&fa, &fb]).len(),
             1,
             "identical relative paths without package.json roots must still be flagged"
+        );
+    }
+
+    /// Full tokens straight from the tree, as tree-sitter reports them.
+    fn tokens_from_tree(file: &SourceFile, source: &str) -> Vec<Token> {
+        fn walk(node: tree_sitter::Node<'_>, tag: u8, source: &[u8], out: &mut Vec<Token>) {
+            if node.is_error() || node.is_missing() {
+                return;
+            }
+            if node.child_count() == 0 {
+                if !is_comment_kind(node.kind()) {
+                    out.push(Token {
+                        kind_id: node.kind_id(),
+                        start_byte: node.start_byte(),
+                        end_byte: node.end_byte(),
+                        line: node.start_position().row + 1,
+                        hash: token_hash(tag, node.kind_id(), &source[node.byte_range()]),
+                    });
+                }
+                return;
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                walk(child, tag, source, out);
+            }
+        }
+        let mut parser = Parser::new();
+        let tree = parsing::parse_with_grammar(&mut parser, file.language, source.as_bytes())
+            .expect("fixture parses");
+        let mut out = Vec::new();
+        let tag = grammar_family(file.language).expect("fixture has a clone grammar");
+        walk(tree.root_node(), tag, source.as_bytes(), &mut out);
+        out
+    }
+
+    #[test]
+    fn compact_tokens_expand_to_the_tree_tokens() {
+        let rust = "fn a() {\r\n    let s = r#\"one\r\ntwo\nthree\"#;\r\n    /* block\n comment */ let n = 1;\n}\n\nfn b() -> u8 { 2 }\n";
+        let ts = "const a = `x\ny`;\n// line\r\nfunction f(n: number) {\n  return n + 1;\n}\n";
+        for (path, language, source) in [
+            ("/a.rs", Language::Rust, rust),
+            ("/a.ts", Language::TypeScript, ts),
+        ] {
+            let file = make_file(path, language);
+            let mut parser = Parser::new();
+            let mut shared = SharedParse::new(&mut parser, language, source);
+            let leaves = tokenize_file(&file, &mut shared).expect("tokenizable fixture");
+            let tag = grammar_family(language).expect("fixture has a clone grammar");
+            let expanded = expand_tokens(&leaves, source.as_bytes(), tag);
+            assert_eq!(expanded, tokens_from_tree(&file, source), "{path}");
+        }
+    }
+
+    #[test]
+    fn reference_files_are_matched_but_never_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = large_ts_block(20);
+        let write = |rel: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &block).unwrap();
+            make_file(path.to_str().unwrap(), Language::TypeScript)
+        };
+        // A relaxed reference is filtered out before the reporter split.
+        let relaxed = write("examples/r0.ts");
+        let r1 = write("src/r1.ts");
+        let r2 = write("src/r2.ts");
+        let scanned = write("src/s.ts");
+        let key = |d: &Diagnostic| (d.path.to_path_buf(), d.line, d.message.clone());
+
+        let restricted: Vec<_> = crate::cross_file_cache::lint_files::<Pass>(
+            &[&scanned],
+            &[&relaxed, &r1, &r2],
+            &Config::default(),
+            None,
+        )
+        .iter()
+        .map(key)
+        .collect();
+        let filtered: Vec<_> = lint_files(&[&relaxed, &r1, &r2, &scanned])
+            .iter()
+            .filter(|d| *d.path == *scanned.path)
+            .map(key)
+            .collect();
+
+        assert_eq!(restricted.len(), 1, "got {restricted:?}");
+        assert_eq!(restricted, filtered);
+        assert!(
+            restricted[0].2.contains("r1.ts"),
+            "canonical is the first reference"
         );
     }
 }
