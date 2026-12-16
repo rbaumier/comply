@@ -287,6 +287,7 @@ mod tests {
             config: &config,
             project: &project,
             file: &file_ctx, lang: crate::files::Language::TypeScript,
+            memo: Default::default(),
         };
         let diags = Check.check(&ctx);
         (dir, diags)
@@ -513,6 +514,7 @@ mod tests {
             project: &project,
             file: &file_ctx,
             lang: Language::TypeScript,
+            memo: Default::default(),
         };
         let diags = Check.check(&ctx);
 
@@ -732,6 +734,7 @@ mod tests {
             project: &project,
             file: &file_ctx,
             lang: Language::TypeScript,
+            memo: Default::default(),
         };
         let diags = Check.check(&ctx);
 

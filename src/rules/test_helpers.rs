@@ -132,6 +132,7 @@ pub fn run_oxc_check_with_config(
         project: crate::project::default_static_project_ctx(),
         file: crate::rules::file_ctx::default_static_file_ctx(),
         lang: Language::TypeScript,
+        memo: Default::default(),
     };
     run_oxc_check_in(check, &ctx)
 }

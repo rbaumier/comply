@@ -2739,7 +2739,10 @@ const ATTRIBUTE_BLOCK_FILLER_KINDS: &[&str] =
 ///
 /// The preceding-sibling counterpart of [`any_owned_attribute`]. Every
 /// attribute-presence predicate in this module reads its attributes through
-/// this one walk, so they cannot drift apart on which siblings they see.
+/// this one walk, so they cannot drift apart on which siblings they see. The
+/// one exception is [`RustTestScopes::collect`], which reads the same blocks in
+/// a forward pass; `rust_test_scopes_match_the_ancestor_walk_on_every_node`
+/// pins the two together.
 fn preceding_attribute_items(item: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     std::iter::successors(item.prev_named_sibling(), |s| s.prev_named_sibling())
         .take_while(|s| {
@@ -3538,13 +3541,86 @@ pub fn crate_has_external_consumers(project: &ProjectCtx, path: &Path) -> bool {
 /// rules relaxing their discipline for test code call this, not a hand-written
 /// combination.
 ///
-/// Both halves are node- and path-local on purpose: this runs on every node a
-/// rule visits, so it must not reach for [`is_test_only_rust_file`], whose
-/// manifest and module-graph lookups take a process-wide lock. A rule that
-/// needs the `#[cfg(test)] mod …;` chain pairs the two behind its own cheap
-/// filter, as `no-timing-attack` does.
+/// This runs on every node a rule visits. The attribute half reads the per-file
+/// [`CheckCtx::rust_test_scopes`](crate::rules::backend::CheckCtx::rust_test_scopes)
+/// memo, so each query is a binary search; a node parsed from a source other
+/// than `ctx.source` falls back to the [`is_in_test_context`] walk. Neither half
+/// reaches for [`is_test_only_rust_file`], whose manifest and module-graph
+/// lookups take a process-wide lock. A rule that needs the
+/// `#[cfg(test)] mod …;` chain pairs the two behind its own cheap filter, as
+/// `no-timing-attack` does.
 pub fn is_test_code(node: Node, source: &[u8], ctx: &crate::rules::backend::CheckCtx) -> bool {
-    is_under_tests_dir(ctx.path) || is_in_test_context(node, source)
+    let is_ctx_source = std::ptr::eq(source, ctx.source.as_bytes());
+    is_under_tests_dir(ctx.path)
+        || if is_ctx_source {
+            ctx.rust_test_scopes(node).contains(node)
+        } else {
+            is_in_test_context(node, source)
+        }
+}
+
+/// Byte ranges of the test-gated scopes of one Rust file: the per-file answer
+/// [`is_in_test_context`] recomputes per node.
+#[derive(Debug)]
+pub struct RustTestScopes {
+    is_test_file: bool,
+    /// Outermost test-gated fn/mod/impl ranges: disjoint, sorted by start.
+    scopes: Vec<(usize, usize)>,
+}
+
+impl RustTestScopes {
+    /// Collects the scopes of the tree `node` belongs to in one forward pass,
+    /// keeping only the outermost test-gated fn/mod/impl items. The attribute
+    /// block of each item is read as [`preceding_attribute_items`] reads it:
+    /// filler kinds are skipped, unrelated attributes traversed, and any other
+    /// sibling ends the block.
+    pub fn collect(node: Node, source: &[u8]) -> Self {
+        let mut root = node;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        if file_has_inner_attribute(root, source, cfg_predicate_activates_test) {
+            return Self { is_test_file: true, scopes: Vec::new() };
+        }
+        let mut scopes = Vec::new();
+        let mut stack = vec![root];
+        let mut cursor = root.walk();
+        while let Some(parent) = stack.pop() {
+            let mut pending_test_attr = false;
+            for child in parent.named_children(&mut cursor) {
+                let kind = child.kind();
+                if kind == "attribute_item" {
+                    pending_test_attr |= child.utf8_text(source).is_ok_and(attr_marks_test);
+                    continue;
+                }
+                if ATTRIBUTE_BLOCK_FILLER_KINDS.contains(&kind) {
+                    continue;
+                }
+                if pending_test_attr && is_attributable_scope(child) {
+                    scopes.push((child.start_byte(), child.end_byte()));
+                } else {
+                    stack.push(child);
+                }
+                pending_test_attr = false;
+            }
+        }
+        scopes.sort_unstable();
+        Self { is_test_file: false, scopes }
+    }
+
+    /// True when `node` lies strictly inside a test-gated scope, the same
+    /// strict ancestry the [`is_in_test_context`] walk tests: the gated item
+    /// itself is not inside its own scope.
+    pub fn contains(&self, node: Node) -> bool {
+        if self.is_test_file {
+            return true;
+        }
+        let (start, end) = (node.start_byte(), node.end_byte());
+        let idx = self.scopes.partition_point(|&(s, _)| s <= start);
+        self.scopes[..idx]
+            .last()
+            .is_some_and(|&(s, e)| end <= e && (s, e) != (start, end))
+    }
 }
 
 /// True when `node` sits in code compiled into a Rust library target that some
@@ -11527,6 +11603,42 @@ mod tests {
                 expected,
                 "src: {src}"
             );
+        }
+    }
+
+    /// `RustTestScopes` answers exactly what the per-node ancestor walk answers,
+    /// for every node of shapes that exercise each branch of the walk.
+    #[test]
+    fn rust_test_scopes_match_the_ancestor_walk_on_every_node() {
+        let sources = [
+            "#![cfg(test)]\nfn a() { let x = 1; }",
+            "#![cfg(not(test))]\nfn a() { let x = 1; }",
+            "#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() { let y = 2; }\n    fn helper() {}\n}\nfn prod() { 1 }",
+            "/// doc\n#[cfg_attr(test, derive(Debug))]\n// c\n#[inline]\npub fn f() { g() }",
+            "#[cfg(not(test))]\nfn prod() { a() }\n#[cfg(all(test, feature = \"x\"))]\nimpl Foo { fn m(&self) {} }",
+            "#[cfg(test)]\nstruct S;\nfn after() { 1 }",
+            "#[cfg(test)]\nuse x;\nmod m { #[tokio::test(flavor = \"multi_thread\")] async fn t() { k().await } fn p() {} }",
+            "mod outer { #[cfg(test)] mod inner { mod deeper { fn d() {} } } fn sib() {} }",
+            "#[test]\n#[cfg(test)]\nmod m;\nfn x() {}",
+            "#[cfg(test)] fn broken( { let = ; }\nfn ok() {}",
+        ];
+        for src in sources {
+            let tree = parse(src);
+            let source = src.as_bytes();
+            let scopes = RustTestScopes::collect(tree.root_node(), source);
+            let mut stack = vec![tree.root_node()];
+            while let Some(node) = stack.pop() {
+                assert_eq!(
+                    scopes.contains(node),
+                    is_in_test_context(node, source),
+                    "{} {}..{} in {src:?}",
+                    node.kind(),
+                    node.start_byte(),
+                    node.end_byte()
+                );
+                let mut cursor = node.walk();
+                stack.extend(node.children(&mut cursor));
+            }
         }
     }
 

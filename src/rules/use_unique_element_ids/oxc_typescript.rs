@@ -450,6 +450,7 @@ mod tests {
             project,
             file,
             lang: Language::Tsx,
+            memo: Default::default(),
         };
         Check.run_on_semantic(&semantic, &ctx)
     }

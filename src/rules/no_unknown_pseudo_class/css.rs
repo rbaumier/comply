@@ -538,6 +538,7 @@ mod tests {
             project: crate::project::default_static_project_ctx(),
             file: crate::rules::file_ctx::default_static_file_ctx(),
             lang: crate::files::Language::Css,
+            memo: Default::default(),
         };
         Check.check(&ctx, &tree)
     }

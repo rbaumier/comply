@@ -27,8 +27,9 @@ use crate::diagnostic::Diagnostic;
 use crate::files::Language;
 use crate::project::ProjectCtx;
 use crate::rules::file_ctx::FileCtx;
+use crate::rules::rust_helpers::RustTestScopes;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Post-filter for a delegated rule's false-positive narrowing logic.
 ///
@@ -70,6 +71,9 @@ pub trait PostFilter: Send + Sync {
 /// `path_arc` is the same path as `path`, but reference-counted so rules can
 /// hand it to `Diagnostic` without per-diagnostic `to_path_buf()` allocation.
 /// The Arc is built once per file in `dispatch_with_lang`.
+///
+/// `memo` holds lazy per-file analyses.
+/// It never outlives the `source` it reads.
 #[derive(Debug)]
 pub struct CheckCtx<'a> {
     pub path: &'a Path,
@@ -79,9 +83,27 @@ pub struct CheckCtx<'a> {
     pub project: &'a ProjectCtx,
     pub file: &'a FileCtx,
     pub lang: Language,
+    pub memo: FileMemo,
+}
+
+/// Per-file answers memoized for one [`CheckCtx`].
+/// The context borrows its source.
+/// So a memo cannot outlive or mismatch that source.
+#[derive(Debug, Default)]
+pub struct FileMemo {
+    rust_test_scopes: OnceLock<RustTestScopes>,
 }
 
 impl<'a> CheckCtx<'a> {
+    /// The test-gated scopes of this file's Rust tree.
+    /// The first call collects them from the tree of `node`.
+    /// `node` must come from a parse of `self.source`.
+    pub fn rust_test_scopes(&self, node: tree_sitter::Node) -> &RustTestScopes {
+        self.memo
+            .rust_test_scopes
+            .get_or_init(|| RustTestScopes::collect(node, self.source.as_bytes()))
+    }
+
     /// Memoized `self.source.contains(needle)` — see
     /// [`crate::oxc_helpers::source_contains`]. Use this instead of
     /// `self.source.contains(...)` inside per-node `OxcCheck::run` to avoid
@@ -108,6 +130,7 @@ impl<'a> CheckCtx<'a> {
             project: crate::project::default_static_project_ctx(),
             file: crate::rules::file_ctx::default_static_file_ctx(),
             lang,
+            memo: FileMemo::default(),
         }
     }
 
@@ -126,6 +149,7 @@ impl<'a> CheckCtx<'a> {
             project,
             file: crate::rules::file_ctx::default_static_file_ctx(),
             lang,
+            memo: FileMemo::default(),
         }
     }
 
@@ -146,6 +170,7 @@ impl<'a> CheckCtx<'a> {
             project: crate::project::default_static_project_ctx(),
             file,
             lang,
+            memo: Default::default(),
         }
     }
 
@@ -167,6 +192,7 @@ impl<'a> CheckCtx<'a> {
             project,
             file,
             lang,
+            memo: Default::default(),
         }
     }
 }
