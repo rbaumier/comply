@@ -55,9 +55,12 @@ impl AstCheck for Check {
         // (`// log!(target: ..., Level::Info, ...)`), the canonical Rust macro
         // style — embedded usage documentation, not commented-out code. Comments
         // nested deeper (inside an arm's expansion body) stay checked.
-        if node
-            .parent()
-            .is_some_and(|p| p.kind() == "macro_definition")
+        // `macro_definition` nodes only come from `macro_rules!` source text,
+        // so the `parent()` walk runs only in files that contain it.
+        if ctx.source_contains("macro_rules")
+            && node
+                .parent()
+                .is_some_and(|p| p.kind() == "macro_definition")
         {
             return;
         }
@@ -153,6 +156,11 @@ fn build_group_body(group: &[&CommentSpan]) -> Option<String> {
 /// at module scope. A top-level `let` is a hard parse error; wrapped,
 /// it's a legal `let_declaration`.
 pub(super) fn parses_as_rust_code(body: &str) -> bool {
+    // A tree-sitter parse of prose spends most of its time in error recovery.
+    // A body for which `has_unlexable_char` returns `true` always parses with an error.
+    if has_unlexable_char(body) {
+        return false;
+    }
     let wrapped = format!("fn __probe__() {{\n{body}\n}}");
     let mut parser = tree_sitter::Parser::new();
     if parser
@@ -178,6 +186,66 @@ pub(super) fn parses_as_rust_code(body: &str) -> bool {
         return false;
     };
     contains_rich_code(block)
+}
+
+/// Return `true` when `body` holds a character that no tree-sitter-rust
+/// token accepts, so the wrapped parse of `body` always has an `ERROR` node.
+/// The scan stops (returns `false`) at the first opener of a token whose
+/// content is free text: a string (`"`), a comment (`//`, `/*`) or a macro
+/// repetition separator (`$`). A char literal holds one char or one escape,
+/// so a candidate right after `'` or `'\` may be literal content and is
+/// skipped; this test needs no knowledge of how the lexer pairs the quotes.
+fn has_unlexable_char(body: &str) -> bool {
+    let mut before = ['\0'; 2];
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '$' => return false,
+            '/' if matches!(chars.peek(), Some('/' | '*')) => return false,
+            c if is_unlexable_rust_char(c) && before[1] != '\'' && before != ['\'', '\\'] => {
+                return true;
+            }
+            _ => {}
+        }
+        before = [before[1], c];
+    }
+    false
+}
+
+/// Characters outside every Rust token: `` ` ``, `\`, `~`, and the non-ASCII
+/// Unicode `Pattern_Syntax` ranges (dashes, curly quotes, arrows, math
+/// symbols, box drawing). `Pattern_Syntax` is immutable and disjoint from
+/// `XID_Continue` and `White_Space`, so none of these can be part of an
+/// identifier or of whitespace in any Unicode version.
+fn is_unlexable_rust_char(c: char) -> bool {
+    matches!(
+        c,
+        '`' | '\\'
+            | '~'
+            | '\u{A1}'..='\u{A7}'
+            | '\u{A9}'
+            | '\u{AB}'..='\u{AC}'
+            | '\u{AE}'
+            | '\u{B0}'..='\u{B1}'
+            | '\u{B6}'
+            | '\u{BB}'
+            | '\u{BF}'
+            | '\u{D7}'
+            | '\u{F7}'
+            | '\u{2010}'..='\u{2027}'
+            | '\u{2030}'..='\u{203E}'
+            | '\u{2041}'..='\u{2053}'
+            | '\u{2055}'..='\u{205E}'
+            | '\u{2190}'..='\u{245F}'
+            | '\u{2500}'..='\u{2775}'
+            | '\u{2794}'..='\u{2BFF}'
+            | '\u{2E00}'..='\u{2E7F}'
+            | '\u{3001}'..='\u{3003}'
+            | '\u{3008}'..='\u{3020}'
+            | '\u{3030}'
+            | '\u{FD3E}'..='\u{FD3F}'
+            | '\u{FE45}'..='\u{FE46}'
+    )
 }
 
 /// Return `true` if `node`'s subtree contains a rich Rust construct (a
@@ -359,6 +427,74 @@ macro_rules! m {
     #[test]
     fn allows_string_literal_with_semicolons() {
         assert!(run(r#"// "a; b; c""#).is_empty());
+    }
+
+    #[test]
+    fn flags_code_whose_unlexable_chars_sit_in_literals_or_comments() {
+        // The fast reject must not hide code: the backtick, dash or arrow sits
+        // inside a string, a char literal or a trailing comment.
+        assert_eq!(run(r#"// println!("`{x}` — done");"#).len(), 1);
+        assert_eq!(run("// let tick = '`';").len(), 1);
+        assert_eq!(run("// let x = compute(a); // → cached").len(), 1);
+        assert_eq!(run("// let x = compute(a); /* — */").len(), 1);
+        assert_eq!(run(r##"// let s = r#"a — b"#;"##).len(), 1);
+        // `''` is an empty char literal token: the quotes the lexer pairs can
+        // differ from a left-to-right `'x'` pairing.
+        assert_eq!(run(r#"// m!(''"'—");"#).len(), 1);
+        assert_eq!(run(r"// m!(''a'\—');").len(), 1);
+        assert_eq!(run("// m!('' '—');").len(), 1);
+    }
+
+    #[test]
+    fn allows_prose_with_unlexable_char() {
+        assert!(
+            run("// Regression: useEffect((() => {}), []) — the `_ => false` arm.").is_empty()
+        );
+    }
+
+    #[test]
+    fn unlexable_char_implies_parse_error() {
+        // `has_unlexable_char` is a fast path of the parse verdict: whenever it
+        // fires, the wrapped tree-sitter parse must contain an error.
+        let bodies = [
+            "Regression: useEffect((() => {}), []) — parent",
+            "the `_ => false` arm; keep it",
+            "don't touch `x`; it's shared",
+            "a ~ b; c \\ d;",
+            "x → y; z ≤ w {",
+            "let c = 'a'; `oops`",
+            "f('x'); “quoted”",
+            "let c = '\\u{2014}'; `",
+        ];
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("rust grammar");
+        for body in bodies {
+            assert!(has_unlexable_char(body), "{body}");
+            let tree = parser
+                .parse(format!("fn __probe__() {{\n{body}\n}}"), None)
+                .expect("parse");
+            assert!(tree.root_node().has_error(), "{body}");
+        }
+    }
+
+    #[test]
+    fn unlexable_char_inside_free_text_tokens_is_not_rejected() {
+        for body in [
+            r#"println!("`x`");"#,
+            "let c = '`';",
+            "let c = '\\—';",
+            "let c = '\\\\';",
+            r#"m!(''"'—");"#,
+            r"m!(''a'\—');",
+            "m!('' '—');",
+            "f(); // `x`",
+            "f(); /* `x` */",
+            "m!($(a)`x`*);",
+        ] {
+            assert!(!has_unlexable_char(body), "{body}");
+        }
     }
 
     #[test]
