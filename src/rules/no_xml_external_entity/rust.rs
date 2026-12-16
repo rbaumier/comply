@@ -45,8 +45,39 @@ const XML_PARSER_PATTERNS: &[&str] = &[
     "from_str",
 ];
 
-crate::ast_check! { on ["call_expression"] => |node, source, ctx, diagnostics|
+crate::ast_check! { on ["call_expression"]
+    prefilter = ["ParserConfig", "EventReader::new", "XmlReader::new", "from_reader", "from_str"]
+    => |node, source, ctx, diagnostics|
     let Some(callee) = node.child_by_field_name("function") else { return };
+    let callee_text = callee.utf8_text(source).unwrap_or("");
+
+    // quick_xml is a streaming parser with no external-entity expansion — XXE is
+    // impossible by construction, so it is never flagged.
+    if callee_text.contains("quick_xml")
+        || !XML_PARSER_PATTERNS.iter().any(|pattern| callee_text.contains(pattern))
+    {
+        return;
+    }
+
+    // Must be in an XML context: the callee or the call's source line mentions XML.
+    let start = node.start_byte();
+    let line_start = ctx.source[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = ctx.source[start..].find('\n').map_or(ctx.source.len(), |i| start + i);
+    let line = &source[line_start..line_end];
+    if !callee_text.contains("Xml")
+        && !callee_text.contains("xml")
+        && !line.windows(3).any(|w| w.eq_ignore_ascii_case(b"xml"))
+    {
+        return;
+    }
+
+    // A chained outer call (`inner(...).map_err(...)`) has a callee subtree that
+    // contains the inner call, so a substring pattern match would re-flag the same
+    // construction. Only the innermost call is the real parser usage — skip any call
+    // whose callee itself contains a nested call_expression.
+    if callee_subtree_contains_call_expression(callee) {
+        return;
+    }
 
     // Test code and cargo-fuzz targets (any crate) feed XML to a parser to
     // exercise it on fixtures, not as a production sink — XXE in a fixture is
@@ -54,10 +85,10 @@ crate::ast_check! { on ["call_expression"] => |node, source, ctx, diagnostics|
     // Dual-read: the unit-test harness injects an empty default FileCtx, so the
     // `path_segments` flags are false in tests — fall back to the pure path
     // predicates, which read `ctx.path` directly.
-    if crate::rules::rust_helpers::is_test_code(node, source, ctx)
-        || ctx.file.path_segments.in_test_dir
+    if ctx.file.path_segments.in_test_dir
         || ctx.file.path_segments.in_fuzz_targets
         || crate::rules::path_utils::is_fuzz_targets_path(ctx.path)
+        || crate::rules::rust_helpers::is_test_code(node, source, ctx)
     {
         return;
     }
@@ -72,51 +103,16 @@ crate::ast_check! { on ["call_expression"] => |node, source, ctx, diagnostics|
         return;
     }
 
-    // A chained outer call (`inner(...).map_err(...)`) has a callee subtree that
-    // contains the inner call, so a substring pattern match would re-flag the same
-    // construction. Only the innermost call is the real parser usage — skip any call
-    // whose callee itself contains a nested call_expression.
-    if callee_subtree_contains_call_expression(callee) {
-        return;
-    }
-
-    let callee_text = callee.utf8_text(source).unwrap_or("");
-
-    // quick_xml is a streaming parser with no external-entity expansion — XXE is
-    // impossible by construction, so it is never flagged.
-    if callee_text.contains("quick_xml") {
-        return;
-    }
-
-    // Check context: only flag if line references XML parsing
-    let line_idx = node.start_position().row;
-    let full_text = std::str::from_utf8(source).unwrap_or("");
-    let line = match full_text.lines().nth(line_idx) {
-        Some(l) => l,
-        None => return,
-    };
-    let line_lower = line.to_ascii_lowercase();
-
-    // Must be in an XML context
-    if !line_lower.contains("xml") && !callee_text.contains("Xml") && !callee_text.contains("xml") {
-        return;
-    }
-
-    for &pattern in XML_PARSER_PATTERNS {
-        if callee_text.contains(pattern) {
-            let pos = node.start_position();
-            diagnostics.push(Diagnostic {
-                path: std::sync::Arc::clone(&ctx.path_arc),
-                line: pos.row + 1,
-                column: pos.column + 1,
-                rule_id: "no-xml-external-entity".into(),
-                message: "XML parser without explicit XXE protection — disable external entity resolution.".into(),
-                severity: Severity::Error,
-                span: None,
-            });
-            return;
-        }
-    }
+    let pos = node.start_position();
+    diagnostics.push(Diagnostic {
+        path: std::sync::Arc::clone(&ctx.path_arc),
+        line: pos.row + 1,
+        column: pos.column + 1,
+        rule_id: "no-xml-external-entity".into(),
+        message: "XML parser without explicit XXE protection — disable external entity resolution.".into(),
+        severity: Severity::Error,
+        span: None,
+    });
 }
 
 
@@ -213,6 +209,43 @@ mod tests {
             run_on("fn f() { let p = xml::EventReader::new(get_input()); }").len(),
             1,
         );
+    }
+
+    #[test]
+    fn prefilter_lists_every_parser_pattern() {
+        use crate::rules::backend::AstCheck;
+        assert_eq!(Check.prefilter(), Some(XML_PARSER_PATTERNS));
+    }
+
+    #[test]
+    fn engine_flags_parser_through_prefilter() {
+        let diagnostics = crate::engine::lint_in_memory(
+            std::path::Path::new("src/handler.rs"),
+            crate::files::Language::Rust,
+            "fn parse(input: &str) { let p = xml::EventReader::new(input); }\n",
+            crate::config::default_static_config(),
+            None,
+        );
+        assert!(diagnostics.iter().any(|d| d.rule_id.as_ref() == "no-xml-external-entity"));
+    }
+
+    #[test]
+    fn flags_xml_context_on_call_line_deep_in_file() {
+        let mut src = "fn pad() {}\n".repeat(50);
+        src.push_str("fn f() {\n    let v: T = de::from_str(xml_body);\n}\n");
+        assert_eq!(run_on(&src).len(), 1);
+    }
+
+    #[test]
+    fn allows_xml_context_only_on_neighbour_line() {
+        assert!(run_on("fn f() {\n    // parse the xml\n    let v: T = de::from_str(body);\n}\n").is_empty());
+    }
+
+    #[test]
+    fn flags_xml_context_with_crlf_line_endings() {
+        let diags = run_on("fn f() {\r\n    let v: T = de::from_str(xml_body);\r\n}\r\n");
+        assert_eq!(diags.len(), 1);
+        assert_eq!((diags[0].line, diags[0].column), (2, 16));
     }
 
     #[test]
