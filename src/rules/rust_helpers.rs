@@ -2651,7 +2651,14 @@ fn token_tree_names_option(token_tree: Node, source: &[u8], option: &str) -> boo
 ///
 /// Used by rules that overlap a clippy/rustc lint to defer to an author's
 /// explicit `#[allow]`/`#[expect]` of that exact lint.
+///
+/// `source` must be the whole file the node was parsed from. Every matching
+/// attribute spells `lint` as an identifier token, so a file that never
+/// contains the text `lint` returns `false` without walking the tree.
 pub fn has_clippy_allow(node: Node, source: &[u8], lint: &str) -> bool {
+    if memchr::memmem::find(source, lint.as_bytes()).is_none() {
+        return false;
+    }
     let mut cur = node;
     let mut outer_attributes_in_scope = true;
     loop {
@@ -13071,6 +13078,16 @@ mod tests {
                 "has_clippy_allow mismatch for `{src}`"
             );
         }
+    }
+
+    #[test]
+    fn has_clippy_allow_is_false_when_the_file_never_names_the_lint() {
+        let src = "#![allow(clippy::float_cmp)]\nfn f(x: f64) -> bool { x == 1.5 }";
+        let tree = parse(src);
+        let node = first_of_kind(tree.root_node(), "binary_expression")
+            .expect("snippet should contain a binary_expression");
+        assert!(!has_clippy_allow(node, src.as_bytes(), "float_cmp_const"));
+        assert!(has_clippy_allow(node, src.as_bytes(), "float_cmp"));
     }
 
     #[test]
