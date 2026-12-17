@@ -1393,7 +1393,7 @@ import { ref } from 'vue';
         fs::write(&file_path, source).unwrap();
 
         // A second input directly under the repo root pulls the common ancestor
-        // up to the root, so `detect_project_root` resolves the workspaces-root
+        // up to the root, so `ProjectCtx::detect_root` resolves the workspaces-root
         // manifest (not the member's), mirroring a real whole-repo run.
         let anchor_path = dir.path().join("eslint.config.ts");
         fs::write(&anchor_path, "export default [];").unwrap();

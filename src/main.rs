@@ -977,11 +977,16 @@ fn collect_all_diagnostics(
     } else {
         discovered_refs.clone()
     };
-    // clippy and cargo-shear read only the `.rs` files and config.
-    // They run beside the prepass, the index and the engines.
+    // The subprocess backends read only their files and the config, so they
+    // run beside the prepass, the index and the engines.
     std::thread::scope(|scope| {
         let rust_backends = (!by_lang.rs.is_empty())
             .then(|| RustBackends::spawn(scope, &by_lang.rs, config, is_partial));
+        let ts_backends = (!by_lang.ts.is_empty()).then(|| {
+            let project_root = crate::project::ProjectCtx::detect_root(&index_refs)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            TsBackends::spawn(scope, &by_lang.ts, project_root, config, type_aware)
+        });
         let t_prepass = Instant::now();
         // One canonicalize per spelled path, shared by the linted/reference split,
         // the import index and the cache keys.
@@ -1094,52 +1099,75 @@ fn collect_all_diagnostics(
                 if is_partial {
                     project.set_linted_paths(linted.clone());
                 }
+                let ts_tail = ts_backends.map(|backends| backends.with_project(scope, &project));
 
-                let mut diags = Vec::with_capacity(discovered.len());
-                if !by_lang.ts.is_empty() {
-                    diags.extend(lint_typescript(
-                        &by_lang.ts,
-                        config,
-                        &project,
-                        timings,
-                        type_aware,
-                    )?);
-                }
-                if let Some(backends) = rust_backends {
-                    diags.extend(lint_rust(&by_lang.rs, config, &project, timings, backends)?);
-                }
-                if !by_lang.vue.is_empty() {
+                // One engine call per language keeps the per-call time budget.
+                let lint = |files: &[&SourceFile]| -> PhaseOut {
+                    if files.is_empty() {
+                        return (Ok(Vec::new()), Duration::ZERO);
+                    }
                     let t = Instant::now();
-                    let vue_diags =
-                        engine::lint_files_with_project(&by_lang.vue, config, &project, None)?;
-                    timings.engine_vue = t.elapsed();
-                    diags.extend(vue_diags);
-                }
-                if !by_lang.json.is_empty() {
-                    diags.extend(engine::lint_files_with_project(
-                        &by_lang.json,
-                        config,
-                        &project,
-                        None,
-                    )?);
-                }
+                    let result = engine::lint_files_with_project(files, config, &project, None);
+                    (result, t.elapsed())
+                };
+                let (ts_res, engine_ts) = lint(&by_lang.ts);
+                let (rs_res, engine_rs) = lint(&by_lang.rs);
+                let (vue_res, engine_vue) = lint(&by_lang.vue);
+                let (json_res, _) = lint(&by_lang.json);
                 // Text/tree-sitter-only languages share the same engine entry point as
-                // vue/json; the engine picks each rule by its declared `Language`. Each
-                // bucket stays behind `is_empty()` so a project without these file types
-                // pays nothing.
-                for bucket in [
+                // vue/json; the engine picks each rule by its declared `Language`.
+                let bucket_results: Vec<Result<Vec<Diagnostic>>> = [
                     &by_lang.toml,
                     &by_lang.css,
                     &by_lang.yaml,
                     &by_lang.dockerfile,
                     &by_lang.sql,
                     &by_lang.nginx,
-                ] {
-                    if !bucket.is_empty() {
-                        diags.extend(engine::lint_files_with_project(
-                            bucket, config, &project, None,
-                        )?);
+                ]
+                .into_iter()
+                .map(|bucket| lint(bucket).0)
+                .collect();
+                timings.engine_ts = engine_ts;
+                timings.engine_rs = engine_rs;
+                timings.engine_vue = engine_vue;
+
+                let (oxlint_res, sidecar_res) = match ts_tail {
+                    Some(tail) => {
+                        let (oxlint_res, (sidecar_res, sidecar_dur)) = tail.join();
+                        timings.type_aware = sidecar_dur;
+                        let oxlint_res = oxlint_res.map(|run| {
+                            timings.oxlint = run.elapsed;
+                            timings.type_aware_backend = run.backend;
+                            run.output
+                        });
+                        (oxlint_res, sidecar_res)
                     }
+                    None => (Ok(Vec::new()), Ok(Vec::new())),
+                };
+                let (clippy_res, shear_res) = match rust_backends {
+                    Some(backends) => {
+                        let ((clippy_res, clippy_dur), (shear_res, shear_dur)) = backends.join();
+                        timings.clippy = clippy_dur;
+                        timings.cargo_shear = shear_dur;
+                        (clippy_res, shear_res)
+                    }
+                    None => (Ok(Vec::new()), Ok(Vec::new())),
+                };
+
+                // This order is the output order and the error precedence:
+                // a missing oxlint is reported before a missing clippy, and a
+                // missing clippy before a missing cargo-shear.
+                let mut diags = Vec::with_capacity(discovered.len());
+                diags.extend(oxlint_res?);
+                diags.extend(ts_res?);
+                diags.extend(sidecar_res?);
+                diags.extend(clippy_res?);
+                diags.extend(shear_res?);
+                diags.extend(rs_res?);
+                diags.extend(vue_res?);
+                diags.extend(json_res?);
+                for bucket in bucket_results {
+                    diags.extend(bucket?);
                 }
                 Ok((project, diags))
             };
@@ -1266,42 +1294,117 @@ impl<'scope> RustBackends<'scope> {
         Self { clippy, shear }
     }
 
-    /// Wait for both backends, re-raising a backend thread's panic.
+    /// Wait for both backends.
     fn join(self) -> (PhaseOut, PhaseOut) {
-        let wait = |handle: std::thread::ScopedJoinHandle<'scope, PhaseOut>| {
-            handle
-                .join()
-                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-        };
-        (wait(self.clippy), wait(self.shear))
+        (join_backend(self.clippy), join_backend(self.shear))
     }
 }
 
-/// Lint Rust files via clippy subprocess + custom tree-sitter rules.
-/// The two passes are complementary: clippy catches type-aware lints
-/// and the standard library footguns; custom rules catch the architecture
-/// and naming concerns that clippy doesn't model.
-fn lint_rust(
-    rs_files: &[&SourceFile],
-    config: &Config,
-    project: &std::sync::Arc<crate::project::ProjectCtx>,
-    timings: &mut Timings,
-    backends: RustBackends<'_>,
-) -> Result<Vec<Diagnostic>> {
-    let t = Instant::now();
-    let engine_res = engine::lint_files_with_project(rs_files, config, project, None);
-    timings.engine_rs = t.elapsed();
+/// Wait for a backend thread, re-raising its panic.
+fn join_backend<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
 
-    // The backends started before the prepass.
-    let ((clippy_res, clippy_dur), (shear_res, shear_dur)) = backends.join();
-    timings.clippy = clippy_dur;
-    timings.cargo_shear = shear_dur;
+/// oxlint's output, its busy time and the type-aware backend it ran with.
+struct OxlintRun<T> {
+    output: T,
+    elapsed: Duration,
+    backend: Option<oxlint::TypeAwareBackend>,
+}
 
-    // A missing clippy is reported before a missing cargo-shear.
-    let mut diagnostics = clippy_res?;
-    diagnostics.extend(shear_res?);
-    diagnostics.extend(engine_res?);
-    Ok(diagnostics)
+/// oxlint and the typescript-go sidecar, each on its own thread.
+struct TsBackends<'scope> {
+    ts_files: &'scope [&'scope SourceFile],
+    config: &'scope Config,
+    oxlint: std::thread::ScopedJoinHandle<'scope, Result<OxlintRun<oxlint::Projectless>>>,
+    sidecar: Option<std::thread::ScopedJoinHandle<'scope, PhaseOut>>,
+}
+
+impl<'scope> TsBackends<'scope> {
+    /// Start every oxlint group that needs no project, and the sidecar.
+    /// oxlint is not optional: it backs comply's TS/JS lints, so a missing
+    /// oxlint refuses the run rather than report a false "clean".
+    /// OS threads: a rayon worker blocked on a subprocess slows the prepass.
+    fn spawn(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        ts_files: &'scope [&'scope SourceFile],
+        project_root: std::path::PathBuf,
+        config: &'scope Config,
+        type_aware: bool,
+    ) -> Self {
+        let oxlint = scope.spawn(move || {
+            let path_env = std::env::var_os("PATH");
+            oxlint::check(path_env.as_deref())?;
+            let backend = type_aware
+                .then(|| oxlint::resolve_backend(&project_root, path_env.as_deref()))
+                .transpose()?;
+            let t = Instant::now();
+            let output = oxlint::lint_files_projectless(ts_files, config, backend.as_ref())?;
+            Ok(OxlintRun {
+                output,
+                elapsed: t.elapsed(),
+                backend,
+            })
+        });
+        // Only rules needing resolved types drive the typescript-go sidecar.
+        let sidecar = type_aware.then(|| {
+            scope.spawn(move || {
+                let t = Instant::now();
+                (typeaware::lint_files(ts_files, config), t.elapsed())
+            })
+        });
+        Self {
+            ts_files,
+            config,
+            oxlint,
+            sidecar,
+        }
+    }
+
+    /// Finish oxlint on its own thread once the project has loaded.
+    fn with_project(
+        self,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        project: &std::sync::Arc<crate::project::ProjectCtx>,
+    ) -> TsTail<'scope> {
+        let Self {
+            ts_files,
+            config,
+            oxlint,
+            sidecar,
+        } = self;
+        let project = std::sync::Arc::clone(project);
+        let oxlint = scope.spawn(move || {
+            let run = join_backend(oxlint)?;
+            let t = Instant::now();
+            let output = oxlint::finish_with_project(ts_files, config, &project, run.output)?;
+            Ok(OxlintRun {
+                output,
+                elapsed: run.elapsed + t.elapsed(),
+                backend: run.backend,
+            })
+        });
+        TsTail { oxlint, sidecar }
+    }
+}
+
+/// [`TsBackends`] finishing against the loaded project.
+struct TsTail<'scope> {
+    oxlint: std::thread::ScopedJoinHandle<'scope, Result<OxlintRun<Vec<Diagnostic>>>>,
+    sidecar: Option<std::thread::ScopedJoinHandle<'scope, PhaseOut>>,
+}
+
+impl TsTail<'_> {
+    /// Wait for oxlint and the sidecar.
+    fn join(self) -> (Result<OxlintRun<Vec<Diagnostic>>>, PhaseOut) {
+        let oxlint = join_backend(self.oxlint);
+        let sidecar = self
+            .sidecar
+            .map_or_else(|| (Ok(Vec::new()), Duration::ZERO), join_backend);
+        (oxlint, sidecar)
+    }
 }
 
 /// Files grouped by language family for dispatch.
@@ -1338,71 +1441,6 @@ fn partition_by_language(discovered: &[SourceFile]) -> FilesByLanguage<'_> {
         sql: of_language(Language::Sql),
         nginx: of_language(Language::Nginx),
     }
-}
-
-fn lint_typescript(
-    ts_files: &[&SourceFile],
-    config: &Config,
-    project: &std::sync::Arc<crate::project::ProjectCtx>,
-    timings: &mut Timings,
-    type_aware: bool,
-) -> Result<Vec<Diagnostic>> {
-    // oxlint is not optional: it backs comply's TS/JS lints, so a missing
-    // oxlint would silently under-report. Refuse to run rather than report a
-    // false "clean".
-    let start = project
-        .project_root
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let path_env = std::env::var_os("PATH");
-    oxlint::check(path_env.as_deref())?;
-    let backend = type_aware
-        .then(|| oxlint::resolve_backend(&start, path_env.as_deref()))
-        .transpose()?;
-
-    let project2 = std::sync::Arc::clone(project);
-    let oxlint_phase = || -> PhaseOut {
-        let t = Instant::now();
-        (
-            oxlint::lint_files(ts_files, config, project, backend.as_ref()),
-            t.elapsed(),
-        )
-    };
-    let engine_phase = || -> PhaseOut {
-        let t = Instant::now();
-        (
-            engine::lint_files_with_project(ts_files, config, &project2, None),
-            t.elapsed(),
-        )
-    };
-    // Only rules needing resolved types drive the typescript-go sidecar.
-    let sidecar_phase = || -> PhaseOut {
-        if !type_aware {
-            return (Ok(vec![]), Duration::ZERO);
-        }
-        let t = Instant::now();
-        (typeaware::lint_files(ts_files, config), t.elapsed())
-    };
-
-    let (oxlint_out, (engine_out, sidecar_out)) =
-        rayon::join(oxlint_phase, || rayon::join(engine_phase, sidecar_phase));
-
-    let mut diagnostics = Vec::new();
-
-    let (oxlint_res, oxlint_dur) = oxlint_out;
-    timings.oxlint = oxlint_dur;
-    timings.type_aware_backend = backend;
-    diagnostics.extend(oxlint_res?);
-
-    let (engine_res, engine_dur) = engine_out;
-    timings.engine_ts = engine_dur;
-    diagnostics.extend(engine_res?);
-
-    let (sidecar_res, sidecar_dur) = sidecar_out;
-    timings.type_aware = sidecar_dur;
-    diagnostics.extend(sidecar_res?);
-
-    Ok(diagnostics)
 }
 
 /// Print diagnostics and a summary line.

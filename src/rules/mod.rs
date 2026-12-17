@@ -195,7 +195,7 @@ pub fn collect_tsgolint_bindings() -> Vec<(&'static str, &'static RuleMeta, Seve
 
 /// Build a map from comply rule-id to the post-filters for that rule.
 ///
-/// Called once by the oxlint dispatcher (`crate::oxlint::lint_files`).
+/// Called once by the oxlint dispatcher (`crate::oxlint::finish_with_project`).
 /// The dispatcher retains each diagnostic only when every filter in the Vec
 /// returns `true` (`all()` = suppress if any filter returns `false`).
 pub fn collect_delegated_post_filters()

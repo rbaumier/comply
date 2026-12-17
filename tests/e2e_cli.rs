@@ -352,6 +352,111 @@ fn missing_clippy_and_shear_reports_clippy() {
         .stderr(predicate::str::contains("cargo-shear").not());
 }
 
+/// `one_crate_fixture` plus a TS file, `app.ts`, next to `Cargo.toml`.
+#[cfg(unix)]
+fn mixed_ts_rust_fixture(ts_source: &str, rs_source: &str) -> TempDir {
+    let krate = one_crate_fixture();
+    std::fs::write(krate.path().join("app.ts"), ts_source).unwrap();
+    std::fs::write(krate.path().join("src/lib.rs"), rs_source).unwrap();
+    krate
+}
+
+/// With oxlint missing and clippy failing its probe, the oxlint refusal wins.
+#[cfg(unix)]
+#[test]
+fn missing_oxlint_is_reported_before_missing_clippy() {
+    let krate = mixed_ts_rust_fixture("export const a = 1;\n", "pub fn one() -> u8 {\n    1\n}\n");
+    let (bin, _log, _path) = path_shim(
+        "cargo",
+        "case \" $* \" in *' clippy --version '*) exit 1;; *' --version '*) echo 'cargo 1.90.0'; exit 0;; esac\n",
+    );
+
+    // Only the shim dir: no oxlint anywhere on PATH.
+    common::comply()
+        .env("PATH", bin.path())
+        .arg(krate.path())
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("npm install -g oxlint"))
+        .stderr(predicate::str::contains("rustup component add clippy").not());
+}
+
+/// A Rust-only scan never needs oxlint.
+#[cfg(unix)]
+#[test]
+fn rust_only_scan_runs_without_oxlint() {
+    let krate = one_crate_fixture();
+    let (bin, _log, _path) = path_shim(
+        "cargo",
+        "case \" $* \" in *' --version '*) echo 'cargo 1.90.0'; exit 0;; esac\n",
+    );
+
+    // Only the shim dir: no oxlint anywhere on PATH.
+    common::comply()
+        .env("PATH", bin.path())
+        .arg(krate.path())
+        .assert()
+        .code(predicate::ne(2))
+        .stderr(predicate::str::contains("oxlint").not());
+}
+
+/// Within a file, diagnostics come out in backend order: oxlint before the
+/// TS engine, clippy before the Rust engine.
+#[cfg(unix)]
+#[test]
+fn mixed_scan_orders_diagnostics_by_backend() {
+    let krate = mixed_ts_rust_fixture(
+        "export function show(value: any) {\n  console.log(value);\n  return value == 1;\n}\n",
+        "pub fn show(value: u8) {\n    println!(\"{}\", value);\n}\n",
+    );
+    // Canonical paths: the output groups a file's diagnostics by the path
+    // they were reported with, and clippy reports canonical paths.
+    let root = krate.path().canonicalize().unwrap();
+    let (_oxlint_bin, _oxlint_log, oxlint_path) = path_shim(
+        "oxlint",
+        &format!(
+            "[ \"$1\" = --version ] && {{ echo 'Version: 1.98.0'; exit 0; }}\n\
+             echo '{{\"diagnostics\":[{{\"message\":\"debugger\",\"code\":\"eslint(no-debugger)\",\
+             \"filename\":\"{}\",\"labels\":[{{\"span\":{{\"line\":1,\"column\":1}}}}]}}]}}'\n",
+            root.join("app.ts").display()
+        ),
+    );
+    let (cargo_bin, _cargo_log, _cargo_path) = path_shim(
+        "cargo",
+        "case \" $* \" in *' --version '*) echo 'cargo 1.90.0'; exit 0;; esac\n\
+         case \" $* \" in *' clippy '*) echo '{\"reason\":\"compiler-message\",\"message\":{\"message\":\"needless borrow\",\
+         \"code\":{\"code\":\"clippy::needless_borrow\"},\"level\":\"warning\",\
+         \"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":1,\"column_start\":1,\"is_primary\":true}]}}';; esac\n",
+    );
+
+    let output = common::comply()
+        .env("PATH", format!("{}:{oxlint_path}", cargo_bin.path().display()))
+        .arg("--json")
+        .arg(&root)
+        .output()
+        .unwrap();
+
+    let diagnostics: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stderr)));
+    let rules_in = |file: &str| -> Vec<&str> {
+        diagnostics
+            .iter()
+            .filter(|d| d["path"].as_str().unwrap().ends_with(file))
+            .map(|d| d["ruleId"].as_str().unwrap())
+            .collect()
+    };
+    // The ESM oxlint group reports the code unmapped: it is oxlint output too.
+    let backend_first = |rules: &[&str], is_backend: fn(&str) -> bool| {
+        let backend_count = rules.iter().filter(|rule| is_backend(rule)).count();
+        assert!(backend_count > 0, "no backend finding: {rules:?}");
+        assert!(backend_count < rules.len(), "no engine finding: {rules:?}");
+        assert!(rules[..backend_count].iter().all(|rule| is_backend(rule)), "{rules:?}");
+    };
+    backend_first(&rules_in("app.ts"), |rule| rule.ends_with("no-debugger"));
+    backend_first(&rules_in("lib.rs"), |rule| rule.starts_with("clippy::"));
+}
+
 /// A TS project linking a local `tsrs-lint` 7.1.0-rc.4.
 #[cfg(unix)]
 fn ts_project_with_local_tsrs() -> TempDir {

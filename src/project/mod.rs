@@ -3466,9 +3466,24 @@ impl ProjectCtx {
         Self::load_with_index(files, config, ImportIndex::build(files))
     }
 
+    /// The project root `load_with_index` assigns to `project_root` for
+    /// `files`: the nearest `package.json`, else `.git`, above their common
+    /// ancestor. A pure function of the file list, so a backend can start
+    /// before the project loads.
+    pub(crate) fn detect_root(files: &[&SourceFile]) -> Option<PathBuf> {
+        let start = common_ancestor(files)?;
+        if let Some(dir) = walk_up_finding(&start, "package.json") {
+            return Some(dir);
+        }
+        if let Some(dir) = walk_up_finding(&start, ".git") {
+            return Some(dir);
+        }
+        Some(start)
+    }
+
     /// `load` with an import index already built from `files`.
     pub fn load_with_index(files: &[&SourceFile], config: &Config, index: ImportIndex) -> Self {
-        let root = detect_project_root(files);
+        let root = Self::detect_root(files);
         let pkg = root
             .as_ref()
             .and_then(|r| load_manifest_at(r, "package.json", PackageJson::parse))
@@ -7214,16 +7229,6 @@ fn nearest_parsed_at<T>(
     Some(arc)
 }
 
-fn detect_project_root(files: &[&SourceFile]) -> Option<PathBuf> {
-    let start = common_ancestor(files)?;
-    if let Some(dir) = walk_up_finding(&start, "package.json") {
-        return Some(dir);
-    }
-    if let Some(dir) = walk_up_finding(&start, ".git") {
-        return Some(dir);
-    }
-    Some(start)
-}
 
 fn common_ancestor(files: &[&SourceFile]) -> Option<PathBuf> {
     let mut iter = files.iter().filter_map(|f| f.path.parent());
@@ -11928,5 +11933,34 @@ model Envelope {
         let ctx = ProjectCtx::empty();
         assert!(ctx.is_declared_entry_source(&dir.path().join("bin/run.ts")));
         assert!(!ctx.is_declared_entry_source(&dir.path().join("bin/helper.ts")));
+    }
+
+    /// oxlint's early start reads the root from `detect_root`, before the
+    /// project loads: it must be the root the loaded project ends up with.
+    #[test]
+    fn detect_root_is_the_loaded_project_root() {
+        use crate::files::Language;
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("packages/app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(app.join("lib")).unwrap();
+        std::fs::write(app.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        let sources: Vec<SourceFile> = ["src/a.ts", "lib/b.ts"]
+            .into_iter()
+            .map(|rel| {
+                let path = app.join(rel);
+                std::fs::write(&path, "export const a = 1;\n").unwrap();
+                SourceFile {
+                    path,
+                    language: Language::TypeScript,
+                }
+            })
+            .collect();
+        let refs: Vec<&SourceFile> = sources.iter().collect();
+
+        let root = ProjectCtx::detect_root(&refs);
+
+        assert_eq!(root.as_deref(), Some(app.as_path()));
+        assert_eq!(root, ProjectCtx::load(&refs, &Config::default()).project_root);
     }
 }
