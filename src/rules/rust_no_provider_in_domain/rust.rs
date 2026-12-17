@@ -84,13 +84,23 @@ impl AstCheck for Check {
         state: Option<&mut dyn std::any::Any>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
+        let Some(slot) = state.and_then(|s| s.downcast_mut::<Option<FileScope>>()) else {
+            return;
+        };
+        let scope = slot.get_or_insert_with(|| match resolve_scope(ctx) {
+            Some(providers) => FileScope::Domain(providers),
+            None => FileScope::Outside,
+        });
+        let FileScope::Domain(providers) = scope else {
+            return;
+        };
         let Some(name_node) = declared_name_node(node) else {
             return;
         };
         let Ok(name) = name_node.utf8_text(ctx.source.as_bytes()) else {
             return;
         };
-        let Some(provider) = provider_named_by(name, ctx, state) else {
+        let Some(provider) = matched_provider(name, providers) else {
             return;
         };
         diagnostics.push(Diagnostic::at_node(
@@ -106,33 +116,6 @@ impl AstCheck for Check {
             Severity::Error,
         ));
     }
-}
-
-/// The configured provider `name` carries, or `None` when the file is outside
-/// the domain globs or the name is clean.
-///
-/// The per-file verdict — path gate plus provider list — is memoized in
-/// `state`, so the config read and the glob compile happen once per file
-/// instead of once per declaration. Matching runs inside that borrow and only
-/// the winning provider is copied out, so a clean declaration allocates
-/// nothing.
-fn provider_named_by(
-    name: &str,
-    ctx: &CheckCtx,
-    state: Option<&mut dyn std::any::Any>,
-) -> Option<String> {
-    // No memo (a caller outside the standard walk): resolve inline.
-    let Some(slot) = state.and_then(|s| s.downcast_mut::<Option<FileScope>>()) else {
-        return matched_provider(name, &resolve_scope(ctx)?).map(str::to_owned);
-    };
-    let scope = slot.get_or_insert_with(|| match resolve_scope(ctx) {
-        Some(providers) => FileScope::Domain(providers),
-        None => FileScope::Outside,
-    });
-    let FileScope::Domain(providers) = scope else {
-        return None;
-    };
-    matched_provider(name, providers).map(str::to_owned)
 }
 
 /// Read both config keys and apply the path gate. `None` = file is not domain
@@ -340,6 +323,16 @@ mod tests {
         assert!(run_at(src, ADAPTER_PATH).is_empty());
         assert!(run_at(src, "src/infra/stripe_gateway.rs").is_empty());
         assert!(run_at(src, "src/main.rs").is_empty());
+    }
+
+    #[test]
+    fn path_verdict_is_per_file_on_one_thread() {
+        // Glob matchers are cached per thread; the domain/outside verdict
+        // must still follow each file's own path.
+        let src = "struct TwilioNumber { id: String }";
+        assert_eq!(run_in_domain(src).len(), 1);
+        assert!(run_at(src, ADAPTER_PATH).is_empty());
+        assert_eq!(run_in_domain(src).len(), 1);
     }
 
     #[test]
