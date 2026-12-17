@@ -1,14 +1,15 @@
 //! Project configuration loaded from `comply.toml`.
 //!
 //! Lookup order at startup:
-//!   1. Walk up from the current working directory looking for the
-//!      nearest `comply.toml`.
+//!   1. Walk up from the scanned files' directory, made absolute against
+//!      the current working directory, looking for the nearest
+//!      `comply.toml`.
 //!   2. If found, parse it and merge the user's overrides on top of
 //!      the hardcoded defaults from `defaults::build_default_config`.
 //!   3. If not found, use defaults verbatim.
 //!
 //! Public API for the rest of the codebase:
-//!   - `Config::load_from_cwd()` — entry point used by `main`
+//!   - `Config::load_from(start_dir)` — entry point used by `main` and the LSP
 //!   - `Config::default()` — defaults only, used by tests
 //!   - `Config::is_rule_enabled(rule_id, file_path)` — combine global
 //!     `disabled = true` with per-glob `disable = [...]` overrides
@@ -76,6 +77,9 @@ impl Config {
     }
 
     /// Walk up from `start_dir` looking for the nearest `comply.toml`.
+    /// A relative `start_dir` is resolved against the current working
+    /// directory first, so the walk continues above the cwd: scanning a
+    /// subdirectory still loads the repository's `comply.toml`.
     /// If one is found, layer the user's overrides on top of the
     /// defaults; otherwise return the defaults verbatim.
     pub fn load_from(start_dir: &Path) -> Result<Self> {
@@ -445,18 +449,21 @@ fn build_lang_config(raw: &mut ComplyToml) -> Result<LangConfigMap> {
 
 /// Walk up from `start` looking for `comply.toml`. Returns the absolute
 /// path to the file if one is found, or `None` if we hit the filesystem
-/// root without finding one.
+/// root without finding one. The path is made absolute lexically (no
+/// symlink resolution), so the walk visits `start` and its parents the
+/// way they are spelled, then every directory above the cwd.
 fn find_comply_toml(start: &Path) -> Option<PathBuf> {
-    let mut cur = start.to_path_buf();
-    loop {
-        let candidate = cur.join(CONFIG_FILE_NAME);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        if !cur.pop() {
-            return None;
-        }
-    }
+    // `Path::new("a.rs").parent()` is `""`, which `absolute` rejects.
+    let start = if start.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        start
+    };
+    std::path::absolute(start)
+        .ok()?
+        .ancestors()
+        .map(|dir| dir.join(CONFIG_FILE_NAME))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Layer `user` on top of `base`. Per-rule overrides merge field-by-field:
@@ -998,5 +1005,14 @@ mod tests {
             cfg.iter_rules()
                 .all(|(id, _)| id == "max-function-lines" || !id.contains(".ts"))
         );
+    }
+
+    #[test]
+    fn empty_start_resolves_against_the_cwd_to_an_absolute_path() {
+        // `cargo test` runs in the crate root, which holds comply's own
+        // `comply.toml`; `""` is what `Path::new("a.rs").parent()` yields.
+        let found = find_comply_toml(Path::new("")).expect("crate root has a comply.toml");
+        assert!(found.is_absolute(), "{}", found.display());
+        assert_eq!(found, std::env::current_dir().unwrap().join(CONFIG_FILE_NAME));
     }
 }
