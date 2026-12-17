@@ -128,20 +128,6 @@ fn is_function_scope_kind(kind: &str) -> bool {
     )
 }
 
-/// Whether the declaration at `decl` is nested inside another function's body —
-/// i.e. it has a function-like ancestor. A module-top-level function cannot
-/// reference enclosing-function-scope bindings; a nested one can.
-fn is_nested_function(decl: Node) -> bool {
-    let mut cur = decl.parent();
-    while let Some(node) = cur {
-        if is_function_scope_kind(node.kind()) {
-            return true;
-        }
-        cur = node.parent();
-    }
-    false
-}
-
 /// Whether any body free variable resolves to neither an import nor a top-level
 /// module-local declaration — meaning it is bound in an enclosing function scope
 /// (a closure capture). Applied only to nested functions: for a module-level
@@ -492,11 +478,9 @@ fn extract_functions(
     };
     let bytes = source.as_bytes();
 
-    let mut module_local_decls = FxHashMap::default();
-    collect_module_local_decls(tree.root_node(), bytes, &mut module_local_decls);
-
-    // Each entry is paired with whether its declaration is nested inside another
-    // function's body, decided during the walk while the parent chain is at hand.
+    // `name → signature` of every `is_module_local` function.
+    let mut module_local_decls: FxHashMap<String, Vec<u8>> = FxHashMap::default();
+    // Each entry is paired with whether it is nested inside another function.
     let mut entries: Vec<(FnEntry, bool)> = Vec::new();
     let mut import_map = FxHashMap::default();
     if file.language == Language::Rust {
@@ -504,23 +488,38 @@ fn extract_functions(
         import_map.insert("crate".to_string(), "crate::".to_string());
         import_map.insert("super".to_string(), "super::".to_string());
     }
+    // Kinds of the current node's ancestors, root first, and how many of them
+    // are function scopes: the nesting and module-level facts without `parent()`.
+    let mut ancestors: Vec<&'static str> = Vec::new();
+    let mut function_scopes = 0usize;
     let mut cursor = tree.walk();
     'walk: loop {
         let node = cursor.node();
-        if node.kind() == "import_statement" {
+        let kind = node.kind();
+        if kind == "import_statement" {
             collect_import(node, bytes, &mut import_map);
         }
-        if node.kind() == "use_declaration"
+        if kind == "use_declaration"
             && let Some(argument) = node.child_by_field_name("argument")
         {
             collect_use(argument, "", bytes, &mut import_map);
         }
-        if let Some((name, decl, sig_node, body)) = named_function_parts(node)
-            && let Some(entry) = build_entry(name, decl, sig_node, body, bytes, min_body_tokens)
-        {
-            entries.push((entry, is_nested_function(decl)));
+        if let Some((name, decl, sig_node, body)) = named_function_parts(node) {
+            let scan = scan_function(sig_node, body, bytes);
+            // Before the size gate: a tiny divergent callee still matters.
+            if is_module_local(node, &ancestors)
+                && let Ok(text) = name.utf8_text(bytes)
+                && !text.is_empty()
+            {
+                module_local_decls.insert(text.to_string(), scan.signature.clone());
+            }
+            if let Some(entry) = finish_entry(name, decl, scan, bytes, min_body_tokens) {
+                entries.push((entry, function_scopes > 0));
+            }
         }
         if cursor.goto_first_child() {
+            ancestors.push(kind);
+            function_scopes += usize::from(is_function_scope_kind(kind));
             continue;
         }
         loop {
@@ -530,6 +529,8 @@ fn extract_functions(
             if !cursor.goto_parent() {
                 break 'walk;
             }
+            let left = ancestors.pop().unwrap_or_default();
+            function_scopes -= usize::from(is_function_scope_kind(left));
         }
     }
 
@@ -555,62 +556,25 @@ fn extract_functions(
     (entries, import_map, module_local_decls)
 }
 
-/// Top-level, non-`export`ed declarations that resolve to a module-local
-/// implementation, as `name → signature fingerprint`: a `function foo() {…}`
-/// declaration or a `const foo = (…) => {…}` / `const foo = function (…) {…}`
-/// binding (and the `let`/`var` forms). The same identifier can name a
-/// completely different implementation per file, so a body delegating to one
-/// may not be interchangeable across files. The fingerprint lets the caller
-/// tell an actually-divergent callee from a byte-identical one (which is
-/// hoistable). `export`ed declarations are excluded: they carry an importable
-/// surface and are hoistable alongside, not a hidden divergence (an
-/// `export_statement` wrapper is not matched here, so its declarations are
-/// skipped). Only direct children of the program are scanned, so a binding
-/// nested inside a function body — which cannot collide with another file's
-/// top-level name — is ignored.
-/// A Rust `fn` counts only without `pub`.
-fn collect_module_local_decls(root: Node, source: &[u8], out: &mut FxHashMap<String, Vec<u8>>) {
-    let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        match child.kind() {
-            "function_declaration" => insert_decl_fingerprint(child, source, out),
-            "function_item"
-                if !child
-                    .named_children(&mut child.walk())
-                    .any(|c| c.kind() == "visibility_modifier") =>
-            {
-                insert_decl_fingerprint(child, source, out);
-            }
-            "lexical_declaration" | "variable_declaration" => {
-                let mut inner = child.walk();
-                for declarator in child.named_children(&mut inner) {
-                    insert_decl_fingerprint(declarator, source, out);
-                }
-            }
-            _ => {}
+/// Whether the named function `node`, under `ancestors` (kinds, root first), is
+/// a top-level, non-`export`ed declaration: a `function foo() {…}`, a
+/// `const foo = (…) => {…}` / `const foo = function (…) {…}` binding (and the
+/// `let`/`var` forms), or a Rust `fn` without `pub`. The same name can be a
+/// different implementation per file, so a body delegating to one may not be
+/// interchangeable across files. An `export`ed declaration sits under an
+/// `export_statement`, one level deeper: it carries an importable surface, not
+/// a hidden divergence.
+fn is_module_local(node: Node, ancestors: &[&str]) -> bool {
+    match (ancestors, node.kind()) {
+        ([_], "function_declaration") => true,
+        ([_], "function_item") => !node
+            .named_children(&mut node.walk())
+            .any(|c| c.kind() == "visibility_modifier"),
+        ([_, parent], "variable_declarator") => {
+            matches!(*parent, "lexical_declaration" | "variable_declaration")
         }
+        _ => false,
     }
-}
-
-/// Insert `declared-name → signature fingerprint` for `node` when it is a named
-/// function form — a `function_declaration`, or a `variable_declarator` bound to
-/// an arrow/function expression. Reuses `named_function_parts` so the same
-/// binding-kind rule that selects entries also selects module-local callees;
-/// other declarators (e.g. `const MAX = 5`, a destructuring pattern) carry no
-/// callee that can diverge under a shared name and are skipped.
-/// A Rust `function_item` is a named function form too.
-fn insert_decl_fingerprint(node: Node, source: &[u8], out: &mut FxHashMap<String, Vec<u8>>) {
-    let Some((name, _, sig_node, body)) = named_function_parts(node) else {
-        return;
-    };
-    let Ok(text) = name.utf8_text(source) else {
-        return;
-    };
-    if text.is_empty() {
-        return;
-    }
-    let (fingerprint, _) = signature_fingerprint(sig_node, body, source, &FxHashSet::default());
-    out.insert(text.to_string(), fingerprint);
 }
 
 /// Record every local binding an `import` statement introduces as
@@ -748,217 +712,277 @@ fn named_function_parts<'a>(node: Node<'a>) -> Option<(Node<'a>, Node<'a>, Node<
     }
 }
 
-/// Token fingerprint of type parameters, parameters, return type and body.
-/// Names in `bound` become first-use ranks; empty means exact.
-/// Returns it with the body token count.
-/// A method's `impl` or trait header comes first.
-fn signature_fingerprint(
-    sig_node: Node,
-    body: Node,
-    source: &[u8],
-    bound: &FxHashSet<String>,
-) -> (Vec<u8>, usize) {
-    let mut signature = Vec::new();
-    let mut seen = Vec::new();
-    let mut head_count = 0;
+/// One function, from one walk of its owner header, signature node and body:
+/// the exact token fingerprint, where its `identifier` tokens sit (so the renamed
+/// fingerprint is a rewrite, not a second walk), the names it binds and the
+/// identifiers its parameters and body reference.
+#[derive(Default)]
+struct FnScan<'s> {
+    signature: Vec<u8>,
+    body_token_count: usize,
+    /// `(offset in signature, text)` of every emitted UTF-8 `identifier` token.
+    identifier_tokens: Vec<(usize, &'s str)>,
+    bound_names: Vec<String>,
+    param_idents: Vec<&'s str>,
+    body_idents: Vec<&'s str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// The `impl`/`trait` header: tokens only.
+    Owner,
+    /// A signature child outside the fingerprint: binding names only.
+    Unprinted,
+    /// Type parameters and return type.
+    Head,
+    /// The parameter list: its identifiers are not free names of the body.
+    Params,
+    /// The body: its tokens count toward the size gate.
+    Body,
+}
+
+fn scan_function<'s>(sig_node: Node, body: Node, source: &'s [u8]) -> FnScan<'s> {
+    let mut scan = FnScan::default();
     let owner = sig_node
         .parent()
         .filter(|list| list.kind() == "declaration_list")
         .and_then(|list| list.parent())
         .filter(|owner| matches!(owner.kind(), "impl_item" | "trait_item"));
+    let mut cursor = sig_node.walk();
     if let Some(owner) = owner {
-        for child in owner.children(&mut owner.walk()) {
+        for child in owner.children(&mut cursor) {
             if child.kind() != "declaration_list" {
-                collect_body_tokens(
-                    child,
-                    source,
-                    bound,
-                    &mut seen,
-                    &mut signature,
-                    &mut head_count,
-                );
+                scan_part(child, Part::Owner, source, &mut scan);
             }
         }
     }
-    for field in ["type_parameters", "parameters", "return_type"] {
-        if let Some(head) = sig_node.child_by_field_name(field) {
-            collect_body_tokens(
-                head,
-                source,
-                bound,
-                &mut seen,
-                &mut signature,
-                &mut head_count,
-            );
+    collect_binding(sig_node, source, &mut scan.bound_names);
+    let fields = [
+        sig_node.child_by_field_name("type_parameters"),
+        sig_node.child_by_field_name("parameters"),
+        sig_node.child_by_field_name("return_type"),
+    ];
+    if let Some(params) = fields[1] {
+        collect_param_bindings(params, source, &mut scan.bound_names);
+    }
+    for (field, part) in fields.iter().zip([Part::Head, Part::Params, Part::Head]) {
+        if let Some(head) = field {
+            scan_part(*head, part, source, &mut scan);
         }
     }
-    signature.extend_from_slice(b"\x00body\x00");
-
-    let mut body_token_count = 0;
-    collect_body_tokens(
-        body,
-        source,
-        bound,
-        &mut seen,
-        &mut signature,
-        &mut body_token_count,
-    );
-    (signature, body_token_count)
+    scan.signature.extend_from_slice(b"\x00body\x00");
+    scan_part(body, Part::Body, source, &mut scan);
+    // Signature children outside the fingerprint still bind names (a Rust
+    // `fn(x: u32)` type in a `where` clause).
+    cursor.reset(sig_node);
+    for child in sig_node.named_children(&mut cursor) {
+        let printed = child == body || fields.contains(&Some(child));
+        if !printed {
+            scan_part(child, Part::Unprinted, source, &mut scan);
+        }
+    }
+    scan
 }
 
-/// Names bound by parameters, declarators, `for`/`catch` heads, nested functions.
-fn collect_bound_names(sig_node: Node, source: &[u8], out: &mut Vec<String>) {
-    let mut stack = vec![sig_node];
-    while let Some(node) = stack.pop() {
-        if let Some(params) = node.child_by_field_name("parameters") {
-            for param in params.named_children(&mut params.walk()) {
-                let pattern = param.child_by_field_name("pattern").unwrap_or(param);
-                collect_pattern_names(pattern, source, out);
-            }
+/// One cursor walk of `root`. Every part but `Owner` collects binding names;
+/// `Owner`/`Head`/`Params`/`Body` print tokens; `Params`/`Body` collect
+/// identifiers. Tokens stop at an error or missing node, names do not.
+fn scan_part<'s>(root: Node, part: Part, source: &'s [u8], scan: &mut FnScan<'s>) {
+    let prints = part != Part::Unprinted;
+    let binds = part != Part::Owner;
+    let mut cursor = root.walk();
+    let mut depth = 0usize;
+    let mut silent_from: Option<usize> = None;
+    'walk: loop {
+        let node = cursor.node();
+        let kind = node.kind();
+        let is_broken = node.is_error() || node.is_missing();
+        let is_printing = prints && silent_from.is_none();
+        if is_printing && is_broken {
+            silent_from = Some(depth);
         }
-        let binding = match node.kind() {
-            "variable_declarator"
-            | "function_declaration"
-            | "function_item"
-            | "function_expression"
-            | "generator_function"
-            | "generator_function_declaration" => node.child_by_field_name("name"),
-            "arrow_function" | "catch_clause" => node.child_by_field_name("parameter"),
-            "let_declaration" | "for_expression" => node.child_by_field_name("pattern"),
-            // `for (x of xs)` without `const` assigns an outer name.
-            "for_in_statement" if node.child_by_field_name("kind").is_some() => {
-                node.child_by_field_name("left")
+        record_identifier(node, kind, part, source, scan);
+        if binds && node.is_named() {
+            // `root` is the signature's own child: its field is the caller's.
+            if depth > 0 && cursor.field_name() == Some("parameters") {
+                collect_param_bindings(node, source, &mut scan.bound_names);
             }
-            _ => None,
-        };
-        if let Some(binding) = binding {
-            collect_pattern_names(binding, source, out);
+            collect_binding(node, source, &mut scan.bound_names);
         }
-        stack.extend(node.named_children(&mut node.walk()));
+        let has_child = cursor.goto_first_child();
+        if !has_child && is_printing && !is_broken {
+            print_token(node, kind, part, source, scan);
+        }
+        if has_child {
+            depth += 1;
+            continue;
+        }
+        loop {
+            if silent_from == Some(depth) {
+                silent_from = None;
+            }
+            if depth == 0 {
+                break 'walk;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+            depth -= 1;
+        }
     }
 }
 
-fn build_entry(
+/// Record `node` as a parameter or body identifier when it is an `identifier`
+/// or the root of a Rust `crate::`/`super::` path.
+fn record_identifier<'s>(
+    node: Node,
+    kind: &str,
+    part: Part,
+    source: &'s [u8],
+    scan: &mut FnScan<'s>,
+) {
+    let idents = match part {
+        Part::Params => &mut scan.param_idents,
+        Part::Body => &mut scan.body_idents,
+        Part::Owner | Part::Unprinted | Part::Head => return,
+    };
+    let is_path_root = matches!(kind, "crate" | "super")
+        && node
+            .parent()
+            .is_some_and(|p| matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier"));
+    if (kind == "identifier" || is_path_root)
+        && let Some(bytes) = source.get(node.start_byte()..node.end_byte())
+        && let Ok(text) = std::str::from_utf8(bytes)
+        && !text.is_empty()
+    {
+        idents.push(text);
+    }
+}
+
+fn print_token<'s>(node: Node, kind: &str, part: Part, source: &'s [u8], scan: &mut FnScan<'s>) {
+    if is_comment_kind(kind) {
+        return;
+    }
+    let Some(text) = source.get(node.start_byte()..node.end_byte()) else {
+        return;
+    };
+    if text.is_empty() {
+        return;
+    }
+    let sig = &mut scan.signature;
+    sig.extend_from_slice(&node.kind_id().to_le_bytes());
+    sig.push(0);
+    if kind == "identifier"
+        && let Ok(name) = std::str::from_utf8(text)
+    {
+        scan.identifier_tokens.push((sig.len(), name));
+    }
+    sig.extend_from_slice(text);
+    sig.push(0);
+    if part == Part::Body {
+        scan.body_token_count += 1;
+    }
+}
+
+/// The names a parameter list binds.
+fn collect_param_bindings(params: Node, source: &[u8], out: &mut Vec<String>) {
+    for param in params.named_children(&mut params.walk()) {
+        let pattern = param.child_by_field_name("pattern").unwrap_or(param);
+        collect_pattern_names(pattern, source, out);
+    }
+}
+
+/// The name `node` itself binds, if it is a declarator or binding head.
+fn collect_binding(node: Node, source: &[u8], out: &mut Vec<String>) {
+    let binding = match node.kind() {
+        "variable_declarator"
+        | "function_declaration"
+        | "function_item"
+        | "function_expression"
+        | "generator_function"
+        | "generator_function_declaration" => node.child_by_field_name("name"),
+        "arrow_function" | "catch_clause" => node.child_by_field_name("parameter"),
+        "let_declaration" | "for_expression" => node.child_by_field_name("pattern"),
+        "for_in_statement" if node.child_by_field_name("kind").is_some() => {
+            node.child_by_field_name("left")
+        }
+        _ => None,
+    };
+    if let Some(binding) = binding {
+        collect_pattern_names(binding, source, out);
+    }
+}
+
+fn finish_entry(
     name: Node,
     decl: Node,
-    sig_node: Node,
-    body: Node,
+    scan: FnScan<'_>,
     source: &[u8],
     min_body_tokens: usize,
 ) -> Option<FnEntry> {
-    let name_text = source.get(name.start_byte()..name.end_byte())?;
-    let name_str = std::str::from_utf8(name_text).ok()?.to_string();
-
-    let (signature, body_token_count) =
-        signature_fingerprint(sig_node, body, source, &FxHashSet::default());
-    if body_token_count < min_body_tokens {
+    if scan.body_token_count < min_body_tokens {
         return None;
     }
-    let mut bound_names = vec![name_str.clone()];
-    collect_bound_names(sig_node, source, &mut bound_names);
-    let bound: FxHashSet<String> = bound_names.into_iter().collect();
-    let (renamed_signature, _) = signature_fingerprint(sig_node, body, source, &bound);
+    let name_text = source.get(name.start_byte()..name.end_byte())?;
+    let name_str = std::str::from_utf8(name_text).ok()?.to_string();
+    let mut bound: FxHashSet<&str> = FxHashSet::default();
+    bound.insert(&name_str);
+    bound.extend(scan.bound_names.iter().map(String::as_str));
+    let renamed_signature = rename_bound(&scan.signature, &scan.identifier_tokens, &bound);
 
-    // Free-ish variables: identifiers used in the body minus the function's own
-    // parameters, so a parameter named like an import is not mistaken for a
-    // reference to that import. Property accesses (`property_identifier`) and
-    // type-level names (`type_identifier`) are different node kinds and are not
-    // captured here.
-    let mut params_idents = FxHashSet::default();
-    if let Some(params) = sig_node.child_by_field_name("parameters") {
-        collect_identifiers(params, source, &mut params_idents);
-    }
-    // A path root in a parameter type binds nothing.
-    params_idents.remove("crate");
-    params_idents.remove("super");
-    let mut body_idents = FxHashSet::default();
-    collect_identifiers(body, source, &mut body_idents);
-    body_idents.retain(|n| !params_idents.contains(n));
+    // Free-ish names: body identifiers minus the function's own parameters, so a
+    // parameter named like an import is not mistaken for that import. A path
+    // root in a parameter type binds nothing.
+    let params_idents: FxHashSet<&str> = scan
+        .param_idents
+        .into_iter()
+        .filter(|n| !matches!(*n, "crate" | "super"))
+        .collect();
+    let body_idents: FxHashSet<String> = scan
+        .body_idents
+        .into_iter()
+        .filter(|n| !params_idents.contains(n))
+        .map(str::to_string)
+        .collect();
 
     let pos = name.start_position();
     Some(FnEntry {
         file_idx: 0,
-        name: name_str,
         line: pos.row + 1,
         column: pos.column + 1,
         span: (decl.start_byte(), decl.end_byte() - decl.start_byte()),
         is_exported: is_exported(decl),
-        signature,
         renamed_signature,
+        signature: scan.signature,
         body_idents,
+        name: name_str,
     })
 }
 
-/// Insert the text of every `identifier` leaf under `node` into `out`. Property
-/// accesses (`property_identifier`) and type references (`type_identifier`) are
-/// distinct node kinds and so are not collected.
-fn collect_identifiers(node: Node, source: &[u8], out: &mut FxHashSet<String>) {
-    // A Rust path root names the crate-relative import key.
-    let is_path_root = matches!(node.kind(), "crate" | "super")
-        && node
-            .parent()
-            .is_some_and(|p| matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier"));
-    if node.kind() == "identifier" || is_path_root {
-        if let Ok(text) = node.utf8_text(source)
-            && !text.is_empty()
-        {
-            out.insert(text.to_string());
+/// `signature` with each bound `identifier` token replaced by its first-use rank.
+/// The bound set is complete before ranking, so a use before its declaration
+/// (hoisting) ranks too.
+fn rename_bound(signature: &[u8], tokens: &[(usize, &str)], bound: &FxHashSet<&str>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(signature.len());
+    let mut seen: Vec<&str> = Vec::new();
+    let mut copied = 0;
+    for &(offset, text) in tokens {
+        if !bound.contains(text) {
+            continue;
         }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_identifiers(child, source, out);
-    }
-}
-
-/// Append every leaf token under `node` (comments excluded) to `sig` as
-/// `kind_id` + text, separated so two distinct token streams can never collide.
-/// Counts the tokens so the caller can gate trivial bodies.
-fn collect_body_tokens<'s>(
-    node: Node,
-    source: &'s [u8],
-    bound: &FxHashSet<String>,
-    seen: &mut Vec<&'s [u8]>,
-    sig: &mut Vec<u8>,
-    count: &mut usize,
-) {
-    if node.is_error() || node.is_missing() {
-        return;
-    }
-    if node.child_count() == 0 {
-        if is_comment_kind(node.kind()) {
-            return;
+        let rank = seen.iter().position(|s| *s == text).unwrap_or(seen.len());
+        if rank == seen.len() {
+            seen.push(text);
         }
-        let Some(text) = source.get(node.start_byte()..node.end_byte()) else {
-            return;
-        };
-        if text.is_empty() {
-            return;
-        }
-        sig.extend_from_slice(&node.kind_id().to_le_bytes());
-        sig.push(0);
-        let is_bound = node.kind() == "identifier"
-            && std::str::from_utf8(text).is_ok_and(|name| bound.contains(name));
-        if is_bound {
-            // Identifiers never start with 0x01, so ranks cannot collide.
-            let rank = seen.iter().position(|s| *s == text).unwrap_or(seen.len());
-            if rank == seen.len() {
-                seen.push(text);
-            }
-            sig.push(1);
-            sig.extend_from_slice(&rank.to_le_bytes());
-        } else {
-            sig.extend_from_slice(text);
-        }
-        sig.push(0);
-        *count += 1;
-        return;
+        out.extend_from_slice(&signature[copied..offset]);
+        // Identifiers never start with 0x01, so ranks cannot collide.
+        out.push(1);
+        out.extend_from_slice(&rank.to_le_bytes());
+        copied = offset + text.len();
     }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_body_tokens(child, source, bound, seen, sig, count);
-    }
+    out.extend_from_slice(&signature[copied..]);
+    out
 }
 
 #[cfg(test)]
@@ -2332,5 +2356,167 @@ function helper(a: number, b: number): number {
             "a module-scope no-capture duplicate is still flagged"
         );
         assert!(diags[0].message.contains("`helper`"));
+    }
+
+    #[test]
+    fn renamed_copy_using_a_binding_before_its_declaration_is_flagged() {
+        // `lineTotal` is called before the nested declaration that binds it, so
+        // its first use must already read as bound.
+        let dir = tempfile::tempdir().unwrap();
+        let original = "\
+export function priceOf(items: Item[]): number {
+  return items.map(lineTotal).reduce((sum, next) => sum + next, 0);
+  function lineTotal(item: Item): number {
+    return item.price * item.qty;
+  }
+}
+";
+        let renamed = original
+            .replace("priceOf", "costOf")
+            .replace("lineTotal", "rowTotal")
+            .replace("items", "entries")
+            .replace("item", "entry");
+        let a = write(&dir, "a.ts", original);
+        let b = write(&dir, "b.ts", &renamed);
+        let diags = run(&[&a, &b]);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("`costOf` is a renamed copy of `priceOf`")),
+            "{diags:?}"
+        );
+    }
+
+    /// A function whose body holds a parse error wrapping `helper`.
+    fn body_with_error_node(import: &str, helper: &str) -> String {
+        format!(
+            "{import}export function load(id: string): string {{\n\
+            \x20 const row = fetchRow(id);\n\
+            \x20 const text = render(row) {helper};\n\
+            \x20 return text.trim() + row.name;\n\
+             }}\n"
+        )
+    }
+
+    #[test]
+    fn tokens_inside_an_error_node_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(&dir, "a.ts", &body_with_error_node("", "helperA"));
+        let b = write(&dir, "b.ts", &body_with_error_node("", "helperB"));
+        let diags = run(&[&a, &b]);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn identifier_inside_an_error_node_still_checks_its_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(
+            &dir,
+            "a.ts",
+            &body_with_error_node("import { helper } from \"pkg-a\";\n", "helper"),
+        );
+        let b = write(
+            &dir,
+            "b.ts",
+            &body_with_error_node("import { helper } from \"pkg-b\";\n", "helper"),
+        );
+        assert!(run(&[&a, &b]).is_empty());
+    }
+
+    /// A method under `impl<T: Clone> Source<T> for <owner><T>`, with `key`
+    /// renamed to `param`.
+    fn generic_impl_method(owner: &str, param: &str) -> String {
+        format!(
+            "impl<T: Clone> Source<T> for {owner}<T> {{\n\
+            \x20   fn fetch(&self, {param}: &str) -> Option<T> {{\n\
+            \x20       let guard = self.map.lock().unwrap();\n\
+            \x20       guard.get({param}).cloned().filter(|v| v.is_ready())\n\
+            \x20   }}\n\
+             }}\n"
+        )
+    }
+
+    #[test]
+    fn rust_renamed_method_in_same_generic_impl_is_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(&dir, "a.rs", &generic_impl_method("Store", "key"));
+        let b = write(&dir, "b.rs", &generic_impl_method("Store", "id"));
+        let diags = run(&[&a, &b]);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("renamed copy"));
+    }
+
+    #[test]
+    fn rust_renamed_method_in_other_generic_impl_not_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(&dir, "a.rs", &generic_impl_method("Store", "key"));
+        let b = write(&dir, "b.rs", &generic_impl_method("Cache", "id"));
+        assert!(run(&[&a, &b]).is_empty());
+    }
+
+    /// `notify` nested in an arrow that binds `prefix`, then returned as `returned`.
+    fn nested_notify(returned: &str) -> String {
+        format!(
+            "export const setup = (prefix: string) => {{\n\
+            \x20 const notify = (msg: string) => {{\n\
+            \x20   const line = `${{prefix}}: ${{msg}}`;\n\
+            \x20   console.log(line.trim(), msg.length);\n\
+            \x20 }};\n\
+            \x20 return {returned};\n\
+             }};\n"
+        )
+    }
+
+    #[test]
+    fn nested_const_arrow_capturing_outer_parameter_not_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(&dir, "a.ts", &nested_notify("notify"));
+        let b = write(&dir, "b.ts", &nested_notify("{ notify }"));
+        assert!(run(&[&a, &b]).is_empty());
+    }
+
+    #[test]
+    fn top_level_const_arrow_copy_still_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = "\
+export const notify = (prefix: string, msg: string) => {
+  const line = `${prefix}: ${msg}`;
+  console.log(line.trim(), msg.length);
+};
+";
+        let a = write(&dir, "a.ts", src);
+        let b = write(&dir, "b.ts", src);
+        assert_eq!(run(&[&a, &b]).len(), 1);
+    }
+
+    /// An exported `total` delegating to a private callee too small to be
+    /// compared on its own.
+    fn total_with_tiny_callee(factor: &str) -> String {
+        format!(
+            "function scale(n: number): number {{\n\
+            \x20 return n * {factor};\n\
+             }}\n\
+             export function total(xs: number[]): number {{\n\
+            \x20 return xs.map(scale).reduce((sum, next) => sum + next, 0);\n\
+             }}\n"
+        )
+    }
+
+    #[test]
+    fn divergent_callee_below_size_gate_not_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(&dir, "a.ts", &total_with_tiny_callee("2"));
+        let b = write(&dir, "b.ts", &total_with_tiny_callee("3"));
+        assert!(run(&[&a, &b]).is_empty());
+    }
+
+    #[test]
+    fn identical_callee_below_size_gate_still_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(&dir, "a.ts", &total_with_tiny_callee("2"));
+        let b = write(&dir, "b.ts", &total_with_tiny_callee("2"));
+        let diags = run(&[&a, &b]);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("`total`"));
     }
 }
