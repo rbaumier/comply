@@ -6,31 +6,31 @@
 //! about `reason == "compiler-message"`.
 //!
 //! Inside a compiler-message, the `message` field is rustc's diagnostic
-//! format (also used by `rustc --error-format=json`). The structure is
-//! stable enough to depend on but verbose, so we use `IgnoredAny` for
-//! the fields we don't need.
+//! format (also used by `rustc --error-format=json`).
+//! The mirrors declare only the fields comply reads.
+//! Serde ignores every other key by default.
+//! They are `#[non_exhaustive]` because cargo's format gains fields.
 
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 
 /// External wire format mirror — see comply:rust-serde-deny-unknown-fields.
 /// Top-level cargo message envelope. We only deserialize the `reason`
 /// discriminator and the `message` payload — every other field of the
 /// envelope (target, package_id, manifest_path, etc.) is ignored.
 #[derive(Debug, Deserialize)]
+#[non_exhaustive]
 pub struct CargoMessage {
     #[serde(default)]
     pub reason: String,
     #[serde(default)]
     pub message: Option<RustcDiagnostic>,
-    #[serde(default, flatten)]
-    pub _extra: IgnoredAny,
 }
 
 /// External wire format mirror — see comply:rust-serde-deny-unknown-fields.
 /// A rustc/clippy diagnostic. Mirrors what `rustc --error-format=json`
 /// produces inside a cargo `compiler-message`.
 #[derive(Debug, Deserialize)]
+#[non_exhaustive]
 pub struct RustcDiagnostic {
     #[serde(default)]
     pub message: String,
@@ -47,21 +47,19 @@ pub struct RustcDiagnostic {
     /// A `disallowed-*` entry's `reason` arrives as a `note` child.
     #[serde(default)]
     pub children: Vec<RustcDiagnostic>,
-    #[serde(default, flatten)]
-    pub _extra: IgnoredAny,
 }
 
 /// External wire format mirror — see comply:rust-serde-deny-unknown-fields.
 #[derive(Debug, Deserialize)]
+#[non_exhaustive]
 pub struct RustcCode {
     #[serde(default)]
     pub code: String,
-    #[serde(default, flatten)]
-    pub _extra: IgnoredAny,
 }
 
 /// External wire format mirror — see comply:rust-serde-deny-unknown-fields.
 #[derive(Debug, Deserialize)]
+#[non_exhaustive]
 pub struct RustcSpan {
     #[serde(default)]
     pub file_name: String,
@@ -71,6 +69,4 @@ pub struct RustcSpan {
     pub column_start: usize,
     #[serde(default)]
     pub is_primary: bool,
-    #[serde(default, flatten)]
-    pub _extra: IgnoredAny,
 }
