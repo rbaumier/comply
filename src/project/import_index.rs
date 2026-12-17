@@ -49,7 +49,6 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use oxc_resolver::{
     ResolveOptions, Resolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
@@ -57,6 +56,7 @@ use oxc_resolver::{
 use rayon::prelude::*;
 use tree_sitter::Node;
 
+use crate::cross_file_cache::{CacheDir, CanonicalPaths, Consumer, FileVisit, PerFile};
 use crate::files::{Language, SourceFile};
 use crate::parsing::SharedParse;
 use crate::rules::no_implicit_deps::is_bare_specifier;
@@ -65,7 +65,7 @@ use crate::rules::walker::walk_tree;
 /// Kind of an exported symbol. Tracks syntactic shape, not type — `Function`
 /// means it was declared with `function`, `Class` with `class`, etc. `Value`
 /// covers `const`/`let`/`var` bindings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExportKind {
     /// `export default …`
     Default,
@@ -88,7 +88,7 @@ pub enum ExportKind {
 }
 
 /// One exported symbol at a source location.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExportedSymbol {
     /// Local name visible to importers. For `export default` this is
     /// `"default"` regardless of the original identifier.
@@ -220,7 +220,7 @@ impl ExportedSymbol {
 }
 
 /// Kind of an imported symbol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ImportKind {
     /// `import foo from '…'`
     Default,
@@ -233,7 +233,7 @@ pub enum ImportKind {
 }
 
 /// One imported symbol at a source location.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImportedSymbol {
     /// Local binding name in the importing file. For `import { a as b }`
     /// this is `"b"`. For side-effect imports this is empty.
@@ -284,7 +284,7 @@ pub struct Usage {
 }
 
 /// Whether an identifier reference is invoked with `new` or as a plain call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CallKind {
     /// `new Foo(...)`
     New,
@@ -429,8 +429,8 @@ impl ImportIndex {
     /// the cross-file references they declare.
     #[must_use]
     pub fn build(files: &[&SourceFile]) -> Self {
-        let pass = IndexPass::new(files);
-        let canonical = crate::cross_file_cache::canonicalize_all(&pass.files);
+        let pass = IndexPass::new(files, None);
+        let canonical = crate::cross_file_cache::canonicalize_all(pass.files());
         crate::cross_file_cache::prepass(&[&pass], &canonical);
         pass.finish(&canonical)
     }
@@ -1580,7 +1580,7 @@ fn scc_has_runtime_edge(
 /// silent across the project, because the DOM-only replacement
 /// (`parent.append()` / `child.remove()`) does not exist on the custom type and
 /// would throw at runtime.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct DomTreeMethods {
     append_child: bool,
     remove_child: bool,
@@ -1619,7 +1619,7 @@ impl DomTreeMethods {
 
 /// One Vite glob-import pattern captured from an `import.meta.glob` /
 /// `import.meta.globEager` call site.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct GlobImport {
     /// The raw pattern string, resolved against the calling file's directory.
     pattern: String,
@@ -1634,7 +1634,7 @@ struct GlobImport {
 }
 
 /// Raw per-file extract before cross-file resolution.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct FileExtract {
     exports: Vec<ExportedSymbol>,
     imports: Vec<ImportedSymbol>,
@@ -1687,7 +1687,7 @@ struct FileExtract {
 /// `specifier` is the raw module specifier being augmented (resolved against the
 /// declaring file later); `members` are the names the block adds to that
 /// module's namespace.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ModuleAugmentation {
     specifier: String,
     members: Vec<String>,
@@ -1696,7 +1696,7 @@ struct ModuleAugmentation {
 /// A `new X(...)` / `X(...)` site captured during per-file extract. The
 /// `local_name` is the identifier as written in this file; it is linked to an
 /// exporting file + exported name later via the import list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct LocalCall {
     local_name: String,
     line: usize,
@@ -1750,36 +1750,36 @@ fn compute_client_reachable(
 }
 
 /// The index pass: every indexable file's extract, fed by
-/// `cross_file_cache::prepass`.
+/// `cross_file_cache::prepass` and cached per file under a `CacheDir`.
 pub struct IndexPass<'f> {
-    files: Vec<&'f SourceFile>,
-    extracts: Vec<OnceLock<Option<FileExtract>>>,
+    per_file: PerFile<'f, Option<FileExtract>>,
 }
 
 impl<'f> IndexPass<'f> {
+    /// An extract reads only the file's name and source, so the pass has no
+    /// config key.
     #[must_use]
-    pub fn new(files: &[&'f SourceFile]) -> Self {
+    pub fn new(files: &[&'f SourceFile], cache_dir: Option<&CacheDir>) -> Self {
         let files: Vec<&SourceFile> = files
             .iter()
             .copied()
             .filter(|f| is_indexable(f.language))
             .collect();
-        let extracts = std::iter::repeat_with(OnceLock::new)
-            .take(files.len())
-            .collect();
-        Self { files, extracts }
+        Self {
+            per_file: PerFile::new(files, cache_dir, "import-index", ()),
+        }
     }
 
     /// Build the index. A file missing from `canonical` keys on its spelled
     /// path; an unreadable or unparsable file is left out.
     #[must_use]
-    pub fn finish(self, canonical: &crate::cross_file_cache::CanonicalPaths) -> ImportIndex {
-        let per_file_raw: Vec<(PathBuf, PathBuf, FileExtract)> = self
-            .files
-            .iter()
-            .zip(self.extracts)
-            .filter_map(|(file, extract)| {
-                let extract = extract.into_inner().flatten()?;
+    pub fn finish(self, canonical: &CanonicalPaths) -> ImportIndex {
+        let files = self.per_file.files().to_vec();
+        let per_file_raw: Vec<(PathBuf, PathBuf, FileExtract)> = files
+            .into_iter()
+            .zip(self.per_file.finish())
+            .filter_map(|(file, (_source, extract))| {
+                let extract = extract?;
                 let canon = canonical
                     .get(&file.path)
                     .cloned()
@@ -1791,17 +1791,13 @@ impl<'f> IndexPass<'f> {
     }
 }
 
-impl crate::cross_file_cache::Consumer for IndexPass<'_> {
+impl Consumer for IndexPass<'_> {
     fn files(&self) -> &[&SourceFile] {
-        &self.files
+        self.per_file.files()
     }
 
-    fn visit(&self, pos: usize, file: &mut crate::cross_file_cache::FileVisit<'_>) {
-        let extract = extract_for(self.files[pos], &mut file.shared);
-        assert!(
-            self.extracts[pos].set(extract).is_ok(),
-            "prepass visits each position once"
-        );
+    fn visit(&self, pos: usize, file: &mut FileVisit<'_>) {
+        self.per_file.visit(pos, file, extract_for);
     }
 }
 
@@ -5187,6 +5183,25 @@ fn is_vite_dir(dir: &Path) -> bool {
     .any(|f| dir.join(f).is_file())
 }
 
+/// The project markers `OxcPathResolver::discover` reads in one directory.
+struct DirProbe {
+    has_tsconfig: bool,
+    package: Option<crate::project::PackageJson>,
+    is_nuxt: bool,
+    is_vite: bool,
+}
+
+impl DirProbe {
+    fn of(dir: &Path) -> Self {
+        Self {
+            has_tsconfig: dir.join("tsconfig.json").exists(),
+            package: read_package_json(&dir.join("package.json")),
+            is_nuxt: is_nuxt_dir(dir),
+            is_vite: is_vite_dir(dir),
+        }
+    }
+}
+
 /// Parse a `package.json`, or `None` when the file is absent or unparseable.
 fn read_package_json(manifest: &Path) -> Option<crate::project::PackageJson> {
     let raw = std::fs::read_to_string(manifest).ok()?;
@@ -5405,7 +5420,6 @@ struct TsconfigResolver {
 
 impl OxcPathResolver {
     fn discover(known_paths: &FxHashSet<PathBuf>) -> Self {
-        let mut seen_dirs: FxHashSet<PathBuf> = FxHashSet::default();
         let mut tsconfig_dirs: FxHashMap<PathBuf, PathBuf> = FxHashMap::default();
         // Directories that are the root of a Nuxt project. Their `~/*` and `@/*`
         // aliases are synthesized below, independent of a checked-in
@@ -5426,39 +5440,41 @@ impl OxcPathResolver {
         let mut subpath_import_dirs: FxHashMap<PathBuf, Vec<(String, String)>> =
             FxHashMap::default();
 
+        // Every ancestor dir of an indexed file once, in walk order. The probes
+        // are independent syscalls; folding them in walk order keeps the
+        // first-wins choice between same-name packages.
+        let mut seen_dirs: FxHashSet<&Path> = FxHashSet::default();
+        let mut dirs: Vec<&Path> = Vec::new();
         for path in known_paths {
-            let Some(mut dir) = path.parent() else {
-                continue;
-            };
-            loop {
-                if seen_dirs.contains(dir) {
+            let mut dir = path.parent();
+            while let Some(current) = dir {
+                if !seen_dirs.insert(current) {
                     break;
                 }
-                seen_dirs.insert(dir.to_path_buf());
-                let candidate = dir.join("tsconfig.json");
-                if candidate.exists() {
-                    tsconfig_dirs.entry(dir.to_path_buf()).or_insert(candidate);
+                dirs.push(current);
+                dir = current.parent();
+            }
+        }
+        let probes: Vec<DirProbe> = dirs.par_iter().map(|dir| DirProbe::of(dir)).collect();
+        for (dir, probe) in dirs.into_iter().zip(probes) {
+            if probe.has_tsconfig {
+                tsconfig_dirs.insert(dir.to_path_buf(), dir.join("tsconfig.json"));
+            }
+            if let Some(pkg) = probe.package {
+                if let Some(name) = pkg.name {
+                    workspace_packages
+                        .entry(name)
+                        .or_insert_with(|| dir.to_path_buf());
                 }
-                if let Some(pkg) = read_package_json(&dir.join("package.json")) {
-                    if let Some(name) = pkg.name {
-                        workspace_packages
-                            .entry(name)
-                            .or_insert_with(|| dir.to_path_buf());
-                    }
-                    if !pkg.subpath_import_targets.is_empty() {
-                        subpath_import_dirs
-                            .entry(dir.to_path_buf())
-                            .or_insert(pkg.subpath_import_targets);
-                    }
+                if !pkg.subpath_import_targets.is_empty() {
+                    subpath_import_dirs.insert(dir.to_path_buf(), pkg.subpath_import_targets);
                 }
-                if is_nuxt_dir(dir) {
-                    nuxt_dirs.insert(dir.to_path_buf());
-                }
-                if is_vite_dir(dir) {
-                    vite_dirs.insert(dir.to_path_buf());
-                }
-                let Some(parent) = dir.parent() else { break };
-                dir = parent;
+            }
+            if probe.is_nuxt {
+                nuxt_dirs.insert(dir.to_path_buf());
+            }
+            if probe.is_vite {
+                vite_dirs.insert(dir.to_path_buf());
             }
         }
 
@@ -5879,7 +5895,7 @@ fn text_declares_mod(text: &str) -> bool {
 }
 
 /// A file-backed `mod foo;` declaration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ModDecl {
     name: String,
     /// `#[path = "…"]`, relative to the declaring file's directory.
@@ -6260,10 +6276,16 @@ impl RustModuleGraph {
                         dir.join(&m.name).join("mod.rs"),
                     ],
                 };
-                let resolved = candidates
-                    .iter()
-                    .filter_map(|candidate| std::fs::canonicalize(candidate).ok())
-                    .find(|c| known_paths.contains(c));
+                // `parent_file` is canonical, so a plain candidate is usually a
+                // known path as spelled: its canonical form is itself.
+                let resolved = candidates.into_iter().find_map(|candidate| {
+                    if known_paths.contains(&candidate) {
+                        return Some(candidate);
+                    }
+                    std::fs::canonicalize(candidate)
+                        .ok()
+                        .filter(|c| known_paths.contains(c))
+                });
                 match resolved {
                     Some(c) => {
                         children.insert((parent_file.clone(), m.name.clone()), c);
@@ -6454,6 +6476,182 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    fn extract_fixture(dir: &TempDir, name: &str, source: &str) -> FileExtract {
+        let path = dir.path().join(name);
+        fs::write(&path, source).unwrap();
+        let file = SourceFile {
+            language: Language::from_path(&path).unwrap(),
+            path,
+        };
+        let mut parser = tree_sitter::Parser::new();
+        let mut shared = SharedParse::new(&mut parser, file.language, source);
+        extract_for(&file, &mut shared).unwrap()
+    }
+
+    #[test]
+    fn file_extract_survives_a_cache_round_trip() {
+        let dir = TempDir::new().unwrap();
+        let rust = extract_fixture(
+            &dir,
+            "lib.rs",
+            "mod a;\n#[path = \"x.rs\"]\nmod b;\npub use a::f;\n#[non_exhaustive]\npub enum E { A }\n",
+        );
+        let ts = extract_fixture(
+            &dir,
+            "page.ts",
+            "'use client';\nimport { a } from './a';\nexport function f() { return a(1); }\n\
+             const pages = import.meta.glob('./pages/*.ts', { eager: true });\n\
+             const locale = (l: string) => import(`./locales/${l}`);\n\
+             declare module 'vue' { interface X { y: number } }\n\
+             class Tree { appendChild() {} }\n",
+        );
+        let vue = extract_fixture(
+            &dir,
+            "App.vue",
+            "<script setup lang=\"ts\">\nimport { a } from './a';\na(1);\n</script>\n",
+        );
+        let markdown = extract_fixture(&dir, "guide.md", "<code src=\"./a.ts\"></code>\n");
+        let html = extract_fixture(
+            &dir,
+            "index.html",
+            "<script type=\"module\" src=\"./main.ts\"></script>\n",
+        );
+        assert!(!rust.mod_decls.is_empty() && !rust.rust_enums.is_empty());
+        assert!(ts.has_use_client && !ts.calls.is_empty() && !ts.dynamic_dirs.is_empty());
+        assert!(!ts.glob_imports.is_empty() && !ts.module_augmentations.is_empty());
+        assert_ne!(ts.dom_tree_methods, DomTreeMethods::default());
+        assert!(!vue.imports.is_empty() && !markdown.imports.is_empty());
+        assert!(!html.imports.is_empty());
+
+        for extract in [rust, ts, vue, markdown, html] {
+            let bytes = bincode::serialize(&extract).unwrap();
+            assert_eq!(
+                bincode::deserialize::<FileExtract>(&bytes).unwrap(),
+                extract
+            );
+        }
+    }
+
+    #[test]
+    fn rust_mod_probing_takes_the_first_known_candidate() {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        for rel in [
+            "src/lib.rs",
+            "src/foo.rs",
+            "src/bar/mod.rs",
+            "src/y.rs",
+            "src/qux.rs",
+            "src/qux/mod.rs",
+            "other/baz_real.rs",
+        ] {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "").unwrap();
+        }
+        fs::create_dir(root.join("src/x")).unwrap();
+        std::os::unix::fs::symlink(root.join("other/baz_real.rs"), root.join("src/baz.rs"))
+            .unwrap();
+        let lib = root.join("src/lib.rs");
+        let mod_decl = |name: &str, path: Option<&str>| ModDecl {
+            name: name.to_owned(),
+            path: path.map(str::to_owned),
+        };
+        let per_file = vec![(
+            lib.clone(),
+            FileExtract {
+                mod_decls: vec![
+                    mod_decl("foo", None),
+                    mod_decl("bar", None),
+                    mod_decl("q", Some("x/../y.rs")),
+                    mod_decl("baz", None),
+                    mod_decl("qux", None),
+                ],
+                ..FileExtract::default()
+            },
+        )];
+        // `src/qux.rs` exists but is not indexed: `qux/mod.rs` is next in line.
+        let known: FxHashSet<PathBuf> = [
+            "src/lib.rs",
+            "src/foo.rs",
+            "src/bar/mod.rs",
+            "src/y.rs",
+            "src/qux/mod.rs",
+            "other/baz_real.rs",
+        ]
+        .iter()
+        .map(|rel| root.join(rel))
+        .collect();
+
+        let graph = RustModuleGraph::build(&per_file, &known);
+
+        let child = |name: &str| graph.children.get(&(lib.clone(), name.to_owned())).cloned();
+        assert_eq!(child("foo"), Some(root.join("src/foo.rs")));
+        assert_eq!(child("bar"), Some(root.join("src/bar/mod.rs")));
+        assert_eq!(child("q"), Some(root.join("src/y.rs")));
+        assert_eq!(child("baz"), Some(root.join("other/baz_real.rs")));
+        assert_eq!(child("qux"), Some(root.join("src/qux/mod.rs")));
+        assert!(graph.unresolved_mod_names.is_empty());
+    }
+
+    #[test]
+    fn resolver_discovery_keeps_the_first_walked_same_name_package() {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+        };
+        write("a/package.json", r#"{"name":"dup"}"#);
+        write("a/tsconfig.json", "{}");
+        write("a/vite.config.ts", "");
+        write("a/src/x.ts", "");
+        write(
+            "b/package.json",
+            r##"{"name":"dup","imports":{"#lib/*":"./lib/*"}}"##,
+        );
+        write("b/nuxt.config.ts", "");
+        write("b/src/y.ts", "");
+        let known: FxHashSet<PathBuf> = ["a/src/x.ts", "b/src/y.ts"]
+            .iter()
+            .map(|rel| root.join(rel))
+            .collect();
+        let first_walked = known.iter().next().unwrap().ancestors().nth(2).unwrap();
+
+        let resolver = OxcPathResolver::discover(&known);
+
+        assert_eq!(
+            resolver.workspace_packages,
+            [("dup".to_owned(), first_walked.to_path_buf())]
+        );
+        let mut resolver_dirs: Vec<&Path> =
+            resolver.resolvers.iter().map(|r| r.dir.as_path()).collect();
+        resolver_dirs.sort();
+        assert_eq!(resolver_dirs, [root.join("a"), root.join("b")]);
+        let alias_keys = |dir: &str| -> Vec<String> {
+            let dir = root.join(dir);
+            let resolver = resolver.resolvers.iter().find(|r| r.dir == dir).unwrap();
+            resolver
+                .aliases
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        assert!(
+            alias_keys("a").iter().any(|key| key.starts_with('@')),
+            "vite `@`"
+        );
+        assert!(
+            alias_keys("b").iter().any(|key| key.starts_with('~')),
+            "nuxt `~`"
+        );
+        assert!(
+            alias_keys("b").iter().any(|key| key.starts_with('#')),
+            "subpath imports"
+        );
+    }
 
     #[test]
     fn jsdoc_import_specifiers_extracts_all_forms() {

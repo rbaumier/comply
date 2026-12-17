@@ -189,6 +189,20 @@ mod tests {
     }
 
     #[test]
+    fn cross_file_cache_keys_on_the_partial_project_or_the_scanned_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_ts(&dir, "a.ts", "export const a = 1;\n");
+        let project = std::path::Path::new("project");
+        assert_eq!(
+            cross_file_cache_root(None, Some(dir.path())),
+            Some(dir.path())
+        );
+        assert_eq!(cross_file_cache_root(None, Some(&file.path)), None);
+        assert_eq!(cross_file_cache_root(Some(project), None), Some(project));
+        assert_eq!(cross_file_cache_root(None, None), None);
+    }
+
+    #[test]
     fn rules_subcommand_recognizes_all_rule_families() {
         // A real engine rule — whichever the registry lists first.
         assert!(is_known_rule_id(rules::all_rule_defs()[0].meta.id));
@@ -711,8 +725,7 @@ fn lint_with_rules(
     path: std::path::PathBuf,
     should_emit_json: bool,
 ) -> Result<bool> {
-    let mode = cli::ScanMode::All(path);
-    let discovered = files::discover(&mode)?;
+    let discovered = files::discover(&cli::ScanMode::All(path.clone()))?;
     if discovered.is_empty() {
         if should_emit_json {
             println!("[]");
@@ -732,7 +745,14 @@ fn lint_with_rules(
     let (diagnostics, clean_files) = if filter.iter().any(|id| rule_requires_subprocess(id)) {
         let type_aware = filter.iter().any(|id| rule_requires_type_aware(id));
         let mut timings = Timings::default();
-        collect_all_diagnostics(&discovered, &config, &mut timings, type_aware, None)?
+        collect_all_diagnostics(
+            &discovered,
+            &config,
+            &mut timings,
+            type_aware,
+            None,
+            Some(&path),
+        )?
     } else {
         let all_refs: Vec<&SourceFile> = discovered.iter().collect();
         let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&all_refs, &config));
@@ -821,6 +841,10 @@ fn lint_project(cli: &Cli) -> Result<bool> {
         &mut timings,
         type_aware_rules_active(&discovered, &config),
         partial_scan::PartialScan::new(&mode).as_ref(),
+        match &mode {
+            ScanMode::All(path) => Some(path.as_path()),
+            _ => None,
+        },
     )?;
 
     let t_post = Instant::now();
@@ -912,13 +936,26 @@ fn is_exempt_barrel_entry_point(
         || project.is_declared_entry_barrel(diagnostic.path.as_ref())
 }
 
+/// The dir whose cross-file cache a scan reads and writes: a partial scan's
+/// project root, else a scanned dir. A one-file scan has nothing to reuse. A
+/// full scan keys on its PATH, not on the enclosing project: a rewrite keeps
+/// only the scanned files, so `comply src/` and `comply .` must not share.
+fn cross_file_cache_root<'a>(
+    project_root: Option<&'a std::path::Path>,
+    scan_root: Option<&'a std::path::Path>,
+) -> Option<&'a std::path::Path> {
+    project_root.or(scan_root.filter(|path| path.is_dir()))
+}
+
 /// Apply every linter (oxlint + custom rules) and collect diagnostics.
+/// `scan_root` is the PATH of a full scan.
 fn collect_all_diagnostics(
     discovered: &[SourceFile],
     config: &Config,
     timings: &mut Timings,
     type_aware: bool,
     partial: Option<&partial_scan::PartialScan>,
+    scan_root: Option<&std::path::Path>,
 ) -> Result<(Vec<Diagnostic>, FxHashSet<std::path::PathBuf>)> {
     let by_lang = partition_by_language(discovered);
     let mut diagnostics = Vec::with_capacity(discovered.len());
@@ -974,9 +1011,7 @@ fn collect_all_diagnostics(
             })
             .collect();
 
-        // Only partial scans re-read the same unchanged files.
-        let cache_dir = project_root
-            .as_deref()
+        let cache_dir = cross_file_cache_root(project_root.as_deref(), scan_root)
             .and_then(cross_file_cache::CacheDir::for_project);
         let clones_enabled =
             index_refs.len() >= 2 && !config.is_rule_globally_disabled(clone_detection::RULE_ID);
@@ -986,26 +1021,49 @@ fn collect_all_diagnostics(
             && !config.is_rule_globally_disabled(function_duplicate_detection::RULE_ID);
 
         // Every project-wide pass reads and parses a file once, in one prepass.
-        let index_pass = crate::project::import_index::IndexPass::new(&index_refs);
-        let clones = clones_enabled.then(|| {
-            clone_detection::Pass::new(&discovered_refs, &reference, config, cache_dir.as_ref())
-        });
-        let dup_comments = dup_comments_enabled.then(|| {
-            comment_duplicate_detection::Pass::new(
-                &discovered_refs,
-                &reference,
-                config,
-                cache_dir.as_ref(),
-            )
-        });
-        let func_dups = func_dups_enabled.then(|| {
-            function_duplicate_detection::Pass::new(
-                &discovered_refs,
-                &reference,
-                config,
-                cache_dir.as_ref(),
-            )
-        });
+        // The passes load their caches side by side.
+        let cache_dir = cache_dir.as_ref();
+        let ((index_pass, clones), (dup_comments, func_dups)) = rayon::join(
+            || {
+                rayon::join(
+                    || crate::project::import_index::IndexPass::new(&index_refs, cache_dir),
+                    || {
+                        clones_enabled.then(|| {
+                            clone_detection::Pass::new(
+                                &discovered_refs,
+                                &reference,
+                                config,
+                                cache_dir,
+                            )
+                        })
+                    },
+                )
+            },
+            || {
+                rayon::join(
+                    || {
+                        dup_comments_enabled.then(|| {
+                            comment_duplicate_detection::Pass::new(
+                                &discovered_refs,
+                                &reference,
+                                config,
+                                cache_dir,
+                            )
+                        })
+                    },
+                    || {
+                        func_dups_enabled.then(|| {
+                            function_duplicate_detection::Pass::new(
+                                &discovered_refs,
+                                &reference,
+                                config,
+                                cache_dir,
+                            )
+                        })
+                    },
+                )
+            },
+        );
         let mut consumers: Vec<&dyn cross_file_cache::Consumer> = vec![&index_pass];
         if let Some(pass) = &clones {
             consumers.push(pass);
