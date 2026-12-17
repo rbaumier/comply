@@ -23,7 +23,6 @@
 //! manifest when many `.rs` files share a parent crate.
 
 use anyhow::{Context, Result};
-use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use std::fs;
 use std::path::Path;
@@ -53,13 +52,7 @@ pub fn lint_files(files: &[&SourceFile]) -> Result<Vec<Diagnostic>> {
         return Ok(vec![]);
     }
     let mut diagnostics = Vec::new();
-    let mut roots = FxHashSet::default();
-    for f in files {
-        if let Some(root) = runner_helpers::find_cargo_workspace_root(&f.path) {
-            roots.insert(root);
-        }
-    }
-    for workspace in roots {
+    for workspace in runner_helpers::group_by_workspace(files).members.into_keys() {
         diagnostics.extend(lint_workspace(&workspace)?);
     }
     Ok(diagnostics)

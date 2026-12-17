@@ -191,29 +191,23 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
 /// own them. Returns the successful invocation count.
 fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
     let mut runs = 0;
-    let workspaces = crate::clippy::group_by_workspace(files);
-    let mut skipped: Vec<String> = Vec::new();
+    let workspaces = crate::runner_helpers::group_by_workspace(files);
 
-    for (workspace, files_in_ws) in workspaces {
-        match workspace {
-            Some(root) => {
-                let Some(packages) = crate::runner_helpers::cargo_package_args(&root, &files_in_ws)
-                else {
-                    continue;
-                };
-                if let Err(e) = invoke_clippy_fix(&root, &packages, config) {
-                    eprintln!("comply: clippy --fix failed for {}: {e:#}", root.display());
-                } else {
-                    runs += 1;
-                }
-            }
-            None => {
-                for f in files_in_ws {
-                    skipped.push(f.path.display().to_string());
-                }
-            }
+    for (root, members) in workspaces.members {
+        let Some(packages) = crate::runner_helpers::cargo_package_args(&root, &members) else {
+            continue;
+        };
+        if let Err(e) = invoke_clippy_fix(&root, &packages, config) {
+            eprintln!("comply: clippy --fix failed for {}: {e:#}", root.display());
+        } else {
+            runs += 1;
         }
     }
+    let skipped: Vec<String> = workspaces
+        .loose
+        .iter()
+        .map(|f| f.path.display().to_string())
+        .collect();
 
     if !skipped.is_empty() {
         eprintln!(
