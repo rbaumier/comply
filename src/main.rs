@@ -977,8 +977,8 @@ fn collect_all_diagnostics(
     } else {
         discovered_refs.clone()
     };
-    // The subprocess backends read only their files and the config, so they
-    // run beside the prepass, the index and the engines.
+    // The subprocess backends read only their files and the config.
+    // They run beside the prepass, the index and the engines.
     std::thread::scope(|scope| {
         let rust_backends = (!by_lang.rs.is_empty())
             .then(|| RustBackends::spawn(scope, &by_lang.rs, config, is_partial));
@@ -1107,8 +1107,8 @@ fn collect_all_diagnostics(
                         return (Ok(Vec::new()), Duration::ZERO);
                     }
                     let t = Instant::now();
-                    let result = engine::lint_files_with_project(files, config, &project, None);
-                    (result, t.elapsed())
+                    let diagnostics = engine::lint_files_with_project(files, config, &project, None);
+                    (diagnostics, t.elapsed())
                 };
                 let (ts_res, engine_ts) = lint(&by_lang.ts);
                 let (rs_res, engine_rs) = lint(&by_lang.rs);
@@ -1154,9 +1154,9 @@ fn collect_all_diagnostics(
                     None => (Ok(Vec::new()), Ok(Vec::new())),
                 };
 
-                // This order is the output order and the error precedence:
-                // a missing oxlint is reported before a missing clippy, and a
-                // missing clippy before a missing cargo-shear.
+                // This order is the output order and the error precedence.
+                // A missing oxlint wins over a missing clippy.
+                // A missing clippy wins over a missing cargo-shear.
                 let mut diags = Vec::with_capacity(discovered.len());
                 diags.extend(oxlint_res?);
                 diags.extend(ts_res?);
@@ -1307,7 +1307,7 @@ fn join_backend<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
         .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
-/// oxlint's output, its busy time and the type-aware backend it ran with.
+/// oxlint's output, busy time and type-aware backend.
 struct OxlintRun<T> {
     output: T,
     elapsed: Duration,
@@ -1323,21 +1323,20 @@ struct TsBackends<'scope> {
 }
 
 impl<'scope> TsBackends<'scope> {
-    /// Start every oxlint group that needs no project, and the sidecar.
-    /// oxlint is not optional: it backs comply's TS/JS lints, so a missing
-    /// oxlint refuses the run rather than report a false "clean".
-    /// OS threads: a rayon worker blocked on a subprocess slows the prepass.
+    /// Start the project-free oxlint groups and the sidecar.
+    /// A missing oxlint refuses the run: it would under-report.
+    /// OS threads: a blocked rayon worker slows the prepass.
     fn spawn(
         scope: &'scope std::thread::Scope<'scope, '_>,
         ts_files: &'scope [&'scope SourceFile],
         project_root: std::path::PathBuf,
         config: &'scope Config,
-        type_aware: bool,
+        is_type_aware: bool,
     ) -> Self {
         let oxlint = scope.spawn(move || {
             let path_env = std::env::var_os("PATH");
             oxlint::check(path_env.as_deref())?;
-            let backend = type_aware
+            let backend = is_type_aware
                 .then(|| oxlint::resolve_backend(&project_root, path_env.as_deref()))
                 .transpose()?;
             let t = Instant::now();
@@ -1349,7 +1348,7 @@ impl<'scope> TsBackends<'scope> {
             })
         });
         // Only rules needing resolved types drive the typescript-go sidecar.
-        let sidecar = type_aware.then(|| {
+        let sidecar = is_type_aware.then(|| {
             scope.spawn(move || {
                 let t = Instant::now();
                 (typeaware::lint_files(ts_files, config), t.elapsed())
@@ -1363,7 +1362,7 @@ impl<'scope> TsBackends<'scope> {
         }
     }
 
-    /// Finish oxlint on its own thread once the project has loaded.
+    /// Finish oxlint on its own thread once the project loads.
     fn with_project(
         self,
         scope: &'scope std::thread::Scope<'scope, '_>,
@@ -1382,7 +1381,7 @@ impl<'scope> TsBackends<'scope> {
             let output = oxlint::finish_with_project(ts_files, config, &project, run.output)?;
             Ok(OxlintRun {
                 output,
-                elapsed: run.elapsed + t.elapsed(),
+                elapsed: run.elapsed.saturating_add(t.elapsed()),
                 backend: run.backend,
             })
         });
