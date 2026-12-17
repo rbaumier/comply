@@ -7462,7 +7462,7 @@ fn collect_non_debug_trait_names(root: tree_sitter::Node, source: &[u8]) -> FxHa
 }
 
 /// A workspace enum's flags; same-name enums of one crate merge.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EnumDecl {
     /// `#[non_exhaustive]`: another crate must keep a `_` arm.
     pub non_exhaustive: bool,

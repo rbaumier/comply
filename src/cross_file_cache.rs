@@ -4,11 +4,18 @@
 //!
 //! A cache hit needs the same file identity, content, binary and config.
 //! An unreadable or foreign cache counts as empty.
+//!
+//! Disk policy: each binary keeps its own file per pass, so binaries never
+//! evict each other; a write keeps the [`KEPT_FILES_PER_PASS`] most recently
+//! used files of its pass and, once per run, evicts other projects' dirs (see
+//! [`EVICTION`]). A cold measurement runs with `XDG_CACHE_HOME` set to an
+//! empty dir.
 
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use rayon::prelude::*;
@@ -26,9 +33,30 @@ use crate::parsing::SharedParse;
 /// A rewrite costs about a quarter of a full re-parse.
 const REWRITE_MISS_DIVISOR: usize = 8;
 
-/// A project cache dir unused for this long is deleted by the next write
-/// of any project's cache.
-const STALE_CACHE_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// Cache files kept per pass in a project dir: the running binary's and the
+/// last other binary's (a release build beside a dev build).
+const KEPT_FILES_PER_PASS: usize = 2;
+
+/// Names the canonical project root inside its cache dir, so a dir whose
+/// project is gone can be evicted.
+const ROOT_MARKER: &str = "root";
+
+const EVICTION: Eviction = Eviction {
+    age_max: Duration::from_secs(14 * 24 * 60 * 60),
+    idle_min: Duration::from_secs(60 * 60),
+    total_bytes_max: 2 * 1024 * 1024 * 1024,
+};
+
+/// When the first cache write of a run deletes other projects' cache dirs.
+struct Eviction {
+    /// A dir unused for longer is deleted.
+    age_max: Duration,
+    /// Over budget, only dirs unused for longer are deleted: a younger one
+    /// may belong to a concurrent run.
+    idle_min: Duration,
+    /// Every project's cache together, the current one included.
+    total_bytes_max: u64,
+}
 
 /// Spelled path → canonical path, for every file whose canonicalize succeeds.
 pub type CanonicalPaths = FxHashMap<PathBuf, PathBuf>;
@@ -45,11 +73,16 @@ pub fn canonicalize_all(files: &[&SourceFile]) -> CanonicalPaths {
 }
 
 /// Where the cached pass data of one project lives.
+#[derive(Clone)]
 pub struct CacheDir {
     dir: PathBuf,
     /// Canonical project root: cache keys are relative to it, so every cwd
     /// and every spelling of a project file shares one entry.
     root: PathBuf,
+    /// Identity of the running binary: its files never serve another binary.
+    stamp: u64,
+    /// Shared by every pass of the run: other projects' dirs are evicted once.
+    eviction: Arc<Once>,
 }
 
 impl CacheDir {
@@ -61,7 +94,23 @@ impl CacheDir {
             .join("comply/cross-file")
             .join(format!("{:016x}", fx_hash(&root)));
         std::fs::create_dir_all(&dir).ok()?;
-        Some(Self { dir, root })
+        // Written right away: an empty dir looks stale to a concurrent eviction.
+        let marker = dir.join(ROOT_MARKER);
+        if !marker.exists() {
+            // Best effort: a dir without its marker only ages out.
+            write_atomic(&marker, root.as_os_str().as_bytes()).ok();
+        }
+        Some(Self {
+            dir,
+            root,
+            stamp: binary_stamp()?,
+            eviction: Arc::new(Once::new()),
+        })
+    }
+
+    fn pass_file(&self, pass: &str, config_key: u64) -> PathBuf {
+        self.dir
+            .join(format!("{pass}-{config_key:016x}-{:016x}.bin", self.stamp))
     }
 }
 
@@ -144,10 +193,9 @@ struct Slot<T> {
 }
 
 struct Cache<T> {
+    cache_dir: CacheDir,
+    pass: String,
     path: PathBuf,
-    stamp: u64,
-    dir: PathBuf,
-    root: PathBuf,
     entries: FxHashMap<PathBuf, (u64, T)>,
 }
 
@@ -162,14 +210,13 @@ where
         config: impl Hash,
     ) -> Self {
         let config_key = fx_hash(config);
-        let cache = cache_dir.zip(binary_stamp()).map(|(cache_dir, stamp)| {
-            let path = cache_dir.dir.join(format!("{pass}-{config_key:016x}.bin"));
+        let cache = cache_dir.map(|cache_dir| {
+            let path = cache_dir.pass_file(pass, config_key);
             Cache {
-                entries: read_cache(&path, stamp),
+                entries: read_cache(&path, cache_dir.stamp),
+                cache_dir: cache_dir.clone(),
+                pass: pass.to_owned(),
                 path,
-                stamp,
-                dir: cache_dir.dir.clone(),
-                root: cache_dir.root.clone(),
             }
         });
         let slots = std::iter::repeat_with(OnceLock::new)
@@ -242,9 +289,13 @@ where
                         Some((key.as_path(), *hash, &slot.data))
                     })
                     .collect();
+                let cache_dir = &cache.cache_dir;
                 // A failed write only leaves the next run cold.
-                write_cache(&cache.path, &(cache.stamp, entries)).ok();
-                evict_stale_siblings(&cache.dir, SystemTime::now(), STALE_CACHE_AGE);
+                write_cache(&cache.path, &(cache_dir.stamp, entries)).ok();
+                prune_pass_files(&cache_dir.dir, &cache.pass);
+                cache_dir
+                    .eviction
+                    .call_once(|| evict_siblings(&cache_dir.dir, SystemTime::now(), &EVICTION));
             }
         }
         let empty: Arc<str> = Arc::from("");
@@ -264,7 +315,9 @@ impl<T> Cache<T> {
     /// checks), so a symlink with another name never reuses this entry.
     fn key(&self, spelled: &SourceFile, canonical: Option<&Path>) -> PathBuf {
         let identity = canonical.map_or(spelled.path.as_path(), |canonical| {
-            canonical.strip_prefix(&self.root).unwrap_or(canonical)
+            canonical
+                .strip_prefix(&self.cache_dir.root)
+                .unwrap_or(canonical)
         });
         match spelled.path.file_name() {
             Some(name) => identity.with_file_name(name),
@@ -346,42 +399,153 @@ fn read_cache<T: DeserializeOwned>(path: &Path, stamp: u64) -> FxHashMap<PathBuf
     }
 }
 
-/// Renamed into place: readers never see half a file.
 fn write_cache(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     let bytes = bincode::serialize(value).map_err(std::io::Error::other)?;
+    write_atomic(path, &bytes)
+}
+
+/// Renamed into place: readers never see half a file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut staging = tempfile::NamedTempFile::new_in(dir)?;
-    staging.write_all(&bytes)?;
+    staging.write_all(bytes)?;
     staging.persist(path)?;
     Ok(())
 }
 
-/// Best effort: delete the other project cache dirs whose newest file is
-/// older than `max_age`. A concurrent reader keeps its open file; a
-/// concurrent writer's rename fails and only leaves its next run cold.
-fn evict_stale_siblings(current: &Path, now: SystemTime, max_age: Duration) {
+/// The two shapes of a cache file name.
+#[derive(Debug, PartialEq, Eq)]
+enum CacheFileName<'a> {
+    /// `{pass}-{config:016x}-{stamp:016x}.bin`
+    Stamped { pass: &'a str },
+    /// `{pass}-{config:016x}.bin`: one file shared by every binary.
+    Legacy { pass: &'a str },
+}
+
+impl<'a> CacheFileName<'a> {
+    fn parse(name: &'a str) -> Option<Self> {
+        let is_key = |part: &str| part.len() == 16 && part.bytes().all(|b| b.is_ascii_hexdigit());
+        let (rest, last) = name.strip_suffix(".bin")?.rsplit_once('-')?;
+        if !is_key(last) {
+            return None;
+        }
+        Some(match rest.rsplit_once('-') {
+            Some((pass, config)) if is_key(config) => Self::Stamped { pass },
+            _ => Self::Legacy { pass: rest },
+        })
+    }
+}
+
+/// Best effort: keep the [`KEPT_FILES_PER_PASS`] most recently used stamped
+/// files of `pass` in `dir` (a read refreshes the mtime) and delete the rest,
+/// stale config keys and legacy names included. Unlinking a file another run
+/// is reading leaves its open handle valid.
+fn prune_pass_files(dir: &Path, pass: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut stamped: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        match name.to_str().and_then(CacheFileName::parse) {
+            Some(CacheFileName::Stamped { pass: p }) if p == pass => {
+                let modified = entry.metadata().and_then(|meta| meta.modified());
+                stamped.push((modified.unwrap_or(SystemTime::UNIX_EPOCH), entry.path()));
+            }
+            Some(CacheFileName::Legacy { pass: p }) if p == pass => {
+                std::fs::remove_file(entry.path()).ok();
+            }
+            _ => {}
+        }
+    }
+    stamped.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    for (_, path) in stamped.into_iter().skip(KEPT_FILES_PER_PASS) {
+        std::fs::remove_file(path).ok();
+    }
+}
+
+/// What eviction needs to know about one project cache dir.
+struct DirUsage {
+    dir: PathBuf,
+    /// `None` for an empty dir.
+    newest: Option<SystemTime>,
+    bytes: u64,
+    /// `None` for a dir written before the marker existed.
+    root: Option<PathBuf>,
+}
+
+impl DirUsage {
+    fn of(dir: PathBuf) -> Self {
+        let mut newest = None;
+        let mut bytes = 0;
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            bytes += meta.len();
+            newest = newest.max(meta.modified().ok());
+        }
+        let root = std::fs::read(dir.join(ROOT_MARKER))
+            .ok()
+            .map(|raw| PathBuf::from(std::ffi::OsString::from_vec(raw)));
+        Self {
+            dir,
+            newest,
+            bytes,
+            root,
+        }
+    }
+
+    fn idle(&self, now: SystemTime) -> Option<Duration> {
+        self.newest
+            .map(|modified| now.duration_since(modified).unwrap_or_default())
+    }
+}
+
+/// Best effort: delete the other project cache dirs unused for
+/// `policy.age_max` or whose project root is gone, then the least recently
+/// used ones idle for `policy.idle_min` while every dir together exceeds
+/// `policy.total_bytes_max`. `current` is never deleted. A concurrent reader
+/// keeps its open file; a concurrent writer's rename fails and only leaves its
+/// next run cold.
+fn evict_siblings(current: &Path, now: SystemTime, policy: &Eviction) {
     let Some(parent) = current.parent() else {
         return;
     };
     let Ok(siblings) = std::fs::read_dir(parent) else {
         return;
     };
+    let mut total_bytes = 0;
+    let mut kept: Vec<DirUsage> = Vec::new();
     for sibling in siblings.flatten() {
         let dir = sibling.path();
-        if dir == current || !dir.is_dir() {
+        if !dir.is_dir() {
             continue;
         }
-        let newest = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| entry.metadata().ok()?.modified().ok())
-            .max();
-        let is_stale = newest
-            .is_none_or(|modified| now.duration_since(modified).is_ok_and(|age| age > max_age));
+        let usage = DirUsage::of(dir);
+        if usage.dir == current {
+            total_bytes += usage.bytes;
+            continue;
+        }
+        let is_stale = usage.idle(now).is_none_or(|idle| idle > policy.age_max)
+            || usage.root.as_deref().is_some_and(|root| !root.exists());
         if is_stale {
             // Best effort: a dir that survives goes in a later run.
-            std::fs::remove_dir_all(&dir).ok();
+            std::fs::remove_dir_all(&usage.dir).ok();
+            continue;
+        }
+        total_bytes += usage.bytes;
+        kept.push(usage);
+    }
+    kept.sort_by_key(|usage| usage.newest);
+    for usage in kept {
+        if total_bytes <= policy.total_bytes_max
+            || usage.idle(now).is_none_or(|idle| idle < policy.idle_min)
+        {
+            break;
+        }
+        if std::fs::remove_dir_all(&usage.dir).is_ok() {
+            total_bytes -= usage.bytes;
         }
     }
 }
@@ -390,6 +554,27 @@ fn evict_stale_siblings(current: &Path, now: SystemTime, max_age: Duration) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A cache dir under `parent` for the project at `root`, as `binary` wrote it.
+    fn test_cache_dir(parent: &Path, root: &Path, binary: u64) -> CacheDir {
+        let dir = parent.join("project");
+        std::fs::create_dir_all(&dir).unwrap();
+        CacheDir {
+            dir,
+            root: std::fs::canonicalize(root).unwrap(),
+            stamp: binary,
+            eviction: Arc::new(Once::new()),
+        }
+    }
+
+    fn set_mtime(path: &Path, modified: SystemTime) {
+        std::fs::File::options()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
 
     fn source_file(path: impl Into<PathBuf>) -> SourceFile {
         let path = path.into();
@@ -415,6 +600,26 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((self.files[pos].path.clone(), root_id.unwrap_or_default()));
+        }
+    }
+
+    /// Records each file whose tree an earlier consumer of the prepass parsed.
+    struct ParseProbe<'f> {
+        files: Vec<&'f SourceFile>,
+        parsed: std::sync::Mutex<Vec<PathBuf>>,
+    }
+
+    impl Consumer for ParseProbe<'_> {
+        fn files(&self) -> &[&SourceFile] {
+            &self.files
+        }
+        fn visit(&self, pos: usize, file: &mut FileVisit<'_>) {
+            if file.shared.has_parsed() {
+                self.parsed
+                    .lock()
+                    .unwrap()
+                    .push(self.files[pos].path.clone());
+            }
         }
     }
 
@@ -485,11 +690,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/a.rs"), "fn a() {}").unwrap();
         let cache_root = tempfile::tempdir().unwrap();
-        let cache_dir = CacheDir {
-            dir: cache_root.path().join("project"),
-            root: std::fs::canonicalize(dir.path()).unwrap(),
-        };
-        std::fs::create_dir(&cache_dir.dir).unwrap();
+        let cache_dir = test_cache_dir(cache_root.path(), dir.path(), 1);
         let calls = AtomicUsize::new(0);
         let extract = |_: &SourceFile, shared: &mut SharedParse<'_>| {
             calls.fetch_add(1, Ordering::Relaxed);
@@ -517,6 +718,80 @@ mod tests {
     }
 
     #[test]
+    fn each_binary_keeps_its_own_cache_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}").unwrap();
+        let file = source_file(dir.path().join("a.rs"));
+        let cache_root = tempfile::tempdir().unwrap();
+        let calls = AtomicUsize::new(0);
+        let extract = |_: &SourceFile, shared: &mut SharedParse<'_>| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            shared.source().len()
+        };
+        let [first, second, third] =
+            [1, 2, 3].map(|binary| test_cache_dir(cache_root.path(), dir.path(), binary));
+        let cache_files = || {
+            let mut names: Vec<String> = std::fs::read_dir(&first.dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let config_key = fx_hash(());
+        let name = |binary: u64| format!("test-{config_key:016x}-{binary:016x}.bin");
+
+        extract_per_file(&[&file], Some(&first), extract);
+        extract_per_file(&[&file], Some(&second), extract);
+        extract_per_file(&[&file], Some(&first), extract);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "the first binary still hits"
+        );
+        assert_eq!(cache_files(), [name(1), name(2)]);
+
+        extract_per_file(&[&file], Some(&third), extract);
+        assert_eq!(
+            cache_files(),
+            [name(1), name(3)],
+            "the least recently used binary's file goes"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_the_newest_files_of_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let key = "00000000000000aa";
+        let names = [
+            (format!("a-{key}-0000000000000001.bin"), 3),
+            (format!("a-{key}-0000000000000002.bin"), 1),
+            (format!("a-{key}-0000000000000003.bin"), 2),
+            (format!("a-{key}.bin"), 0),
+            (format!("a-b-{key}-0000000000000001.bin"), 9),
+            (ROOT_MARKER.to_owned(), 9),
+        ];
+        for (name, age_hours) in &names {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            set_mtime(&path, now - Duration::from_secs(age_hours * 60 * 60));
+        }
+
+        prune_pass_files(dir.path(), "a");
+
+        let left: Vec<bool> = names
+            .iter()
+            .map(|(name, _)| dir.path().join(name).exists())
+            .collect();
+        assert_eq!(
+            left,
+            [false, true, true, false, true, true],
+            "two newest of `a` stay; legacy `a`, other passes and the marker untouched"
+        );
+    }
+
+    #[test]
     fn eviction_deletes_only_stale_siblings() {
         let parent = tempfile::tempdir().unwrap();
         let make = |name: &str| {
@@ -531,24 +806,70 @@ mod tests {
         let now = SystemTime::now() + Duration::from_secs(10 * 24 * 60 * 60);
         // `stale` was last written 20 days before `now`, the others 10.
         let stale_time = now - Duration::from_secs(20 * 24 * 60 * 60);
-        std::fs::File::options()
-            .append(true)
-            .open(stale.join("pass.bin"))
-            .unwrap()
-            .set_modified(stale_time)
-            .unwrap();
-        std::fs::File::options()
-            .append(true)
-            .open(current.join("pass.bin"))
-            .unwrap()
-            .set_modified(stale_time)
-            .unwrap();
+        set_mtime(&stale.join("pass.bin"), stale_time);
+        set_mtime(&current.join("pass.bin"), stale_time);
 
-        evict_stale_siblings(&current, now, STALE_CACHE_AGE);
+        evict_siblings(&current, now, &EVICTION);
 
         assert!(current.exists(), "never the current dir");
         assert!(fresh.exists());
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn eviction_deletes_siblings_whose_project_is_gone() {
+        let parent = tempfile::tempdir().unwrap();
+        let live_root = tempfile::tempdir().unwrap();
+        let gone_root = tempfile::tempdir().unwrap().path().to_path_buf();
+        let make = |name: &str, root: &Path| {
+            let dir = parent.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(ROOT_MARKER), root.as_os_str().as_bytes()).unwrap();
+            dir
+        };
+        let current = make("current", &gone_root);
+        let live = make("live", live_root.path());
+        let gone = make("gone", &gone_root);
+
+        evict_siblings(&current, SystemTime::now(), &EVICTION);
+
+        assert!(current.exists(), "never the current dir");
+        assert!(live.exists());
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn eviction_over_budget_deletes_least_recently_used_idle_siblings() {
+        let parent = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let make = |name: &str, idle_mins: u64| {
+            let dir = parent.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("pass.bin"), [0; 100]).unwrap();
+            set_mtime(
+                &dir.join("pass.bin"),
+                now - Duration::from_secs(idle_mins * 60),
+            );
+            dir
+        };
+        let current = make("current", 600);
+        let oldest = make("oldest", 180);
+        let older = make("older", 120);
+        let young = make("young", 10);
+        let policy = Eviction {
+            total_bytes_max: 150,
+            ..EVICTION
+        };
+
+        evict_siblings(&current, now, &policy);
+
+        assert!(current.exists(), "never the current dir");
+        assert!(!oldest.exists());
+        assert!(!older.exists());
+        assert!(
+            young.exists(),
+            "a dir used within the hour may be a live run's"
+        );
     }
 
     /// Shared by every fixture file so each detector has something to report.
@@ -622,6 +943,66 @@ pub fn cell_to_string(cell: Option<&str>, fallback: &str, width: usize) -> Strin
     }
 
     #[test]
+    fn import_index_reuses_cached_extracts_across_runs() {
+        use crate::project::import_index::{ImportIndex, IndexPass};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures = [
+            ("src/lib.rs", "mod a;\npub use a::run;\n"),
+            ("src/a.rs", "pub fn run() {}\npub enum Mode { A, B }\n"),
+            ("src/c.ts", "export const c = 1;\n"),
+            (
+                "src/d.ts",
+                "export { c } from './c';\nimport { c as cc } from './c';\nexport default cc;\n",
+            ),
+            (
+                "src/e.vue",
+                "<script setup lang=\"ts\">\nimport d from './d';\n</script>\n<template><p>{{ d }}</p></template>\n",
+            ),
+            ("docs/guide.md", "<code src=\"../src/c.ts\"></code>\n"),
+            ("src/broken.ts", "export const = ;\n"),
+        ];
+        let files: Vec<SourceFile> = fixtures
+            .iter()
+            .map(|(rel, content)| {
+                let path = dir.path().join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, content).unwrap();
+                source_file(path)
+            })
+            .collect();
+        let refs: Vec<&SourceFile> = files.iter().collect();
+        let canonical = canonicalize_all(&refs);
+        let cache_root = tempfile::tempdir().unwrap();
+        let cache_dir = test_cache_dir(cache_root.path(), dir.path(), 1);
+        let run = || {
+            let index = IndexPass::new(&refs, Some(&cache_dir));
+            let probe = ParseProbe {
+                files: refs.clone(),
+                parsed: std::sync::Mutex::default(),
+            };
+            prepass(&[&index, &probe], &canonical);
+            (
+                index_view(&index.finish(&canonical)),
+                probe.parsed.into_inner().unwrap(),
+            )
+        };
+
+        let (cold, cold_parsed) = run();
+        let (warm, warm_parsed) = run();
+
+        let uncached = index_view(&ImportIndex::build(&refs));
+        assert_eq!(cold, uncached);
+        assert_eq!(warm, uncached);
+        assert!(!cold_parsed.is_empty(), "a cold run parses Rust and Vue");
+        assert_eq!(
+            warm_parsed,
+            Vec::<PathBuf>::new(),
+            "a warm run parses nothing"
+        );
+    }
+
+    #[test]
     fn prepass_with_every_pass_matches_each_pass_alone() {
         use crate::project::import_index::{ImportIndex, IndexPass};
         use crate::{clone_detection, comment_duplicate_detection, function_duplicate_detection};
@@ -658,7 +1039,7 @@ pub fn cell_to_string(cell: Option<&str>, fallback: &str, width: usize) -> Strin
         let refs: Vec<&SourceFile> = files.iter().collect();
         let config = crate::config::Config::default();
 
-        let index = IndexPass::new(&refs);
+        let index = IndexPass::new(&refs, None);
         let clones = clone_detection::Pass::new(&refs, &[], &config, None);
         let comments = comment_duplicate_detection::Pass::new(&refs, &[], &config, None);
         let funcs = function_duplicate_detection::Pass::new(&refs, &[], &config, None);
@@ -671,6 +1052,17 @@ pub fn cell_to_string(cell: Option<&str>, fallback: &str, width: usize) -> Strin
             index_view(&ImportIndex::build(&refs))
         );
         assert!(!shared_index.is_empty());
+        let cache_root = tempfile::tempdir().unwrap();
+        let cache_dir = test_cache_dir(cache_root.path(), dir.path(), 1);
+        for run in ["cold", "warm"] {
+            let cached = IndexPass::new(&refs, Some(&cache_dir));
+            prepass(&[&cached], &canonical);
+            assert_eq!(
+                index_view(&cached.finish(&canonical)),
+                index_view(&shared_index),
+                "{run}"
+            );
+        }
         for (shared, alone) in [
             (
                 clones.finish(),
