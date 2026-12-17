@@ -268,8 +268,8 @@ fn jobs_caps_oxlint_fix_issue_8702() {
     }
 }
 
-/// oxlint pays its start-up per call: a scan within the argument budget
-/// gets one call per rule group, never a fixed-size file chunk.
+/// oxlint pays its start-up per call.
+/// Within the argument budget, each rule group runs once.
 #[cfg(unix)]
 #[test]
 fn oxlint_lints_600_files_in_one_call_per_group() {
@@ -390,7 +390,7 @@ fn mixed_ts_rust_fixture(ts_source: &str, rs_source: &str) -> TempDir {
     krate
 }
 
-/// With oxlint missing and clippy failing its probe, the oxlint refusal wins.
+/// A missing oxlint wins over a failed clippy probe.
 #[cfg(unix)]
 #[test]
 fn missing_oxlint_is_reported_before_missing_clippy() {
@@ -430,8 +430,9 @@ fn rust_only_scan_runs_without_oxlint() {
         .stderr(predicate::str::contains("oxlint").not());
 }
 
-/// Within a file, diagnostics come out in backend order: oxlint before the
-/// TS engine, clippy before the Rust engine.
+/// Within a file, diagnostics follow backend order.
+/// oxlint precedes the TS engine.
+/// clippy precedes the Rust engine.
 #[cfg(unix)]
 #[test]
 fn mixed_scan_orders_diagnostics_by_backend() {
@@ -439,8 +440,8 @@ fn mixed_scan_orders_diagnostics_by_backend() {
         "export function show(value: any) {\n  console.log(value);\n  return value == 1;\n}\n",
         "pub fn show(value: u8) {\n    println!(\"{}\", value);\n}\n",
     );
-    // Canonical paths: the output groups a file's diagnostics by the path
-    // they were reported with, and clippy reports canonical paths.
+    // clippy reports canonical paths.
+    // The output groups a file's findings by reported path.
     let root = krate.path().canonicalize().unwrap();
     let (_oxlint_bin, _oxlint_log, oxlint_path) = path_shim(
         "oxlint",
@@ -475,7 +476,7 @@ fn mixed_scan_orders_diagnostics_by_backend() {
             .map(|d| d["ruleId"].as_str().unwrap())
             .collect()
     };
-    // The ESM oxlint group reports the code unmapped: it is oxlint output too.
+    // The ESM oxlint group reports the code unmapped.
     let backend_first = |rules: &[&str], is_backend: fn(&str) -> bool| {
         let backend_count = rules.iter().filter(|rule| is_backend(rule)).count();
         assert!(backend_count > 0, "no backend finding: {rules:?}");

@@ -203,12 +203,11 @@ pub struct Projectless {
     module_aware: Vec<(&'static str, &'static RuleMeta, Severity)>,
 }
 
-/// Run the syntactic and type-aware oxlint groups on the given TS/JS files.
-/// Neither group reads the project, so this runs before it loads.
+/// Run the syntactic and type-aware oxlint groups.
+/// Neither reads the project, so this runs before it loads.
 ///
-/// `backend` gates the tsgolint rule set and the `--type-aware` flag.
+/// `backend` gates the tsgolint rules and `--type-aware`.
 /// oxlint receives it through `OXLINT_TSGOLINT_PATH`.
-/// Without one, the pass stays syntactic and fast.
 #[must_use = "diagnostics from oxlint must be reported"]
 pub fn lint_files_projectless(
     files: &[&SourceFile],
@@ -236,7 +235,8 @@ pub fn lint_files_projectless(
         .partition(|(key, _, _)| is_require_import_rule(key));
 
     let type_aware_ts = type_aware_files(files);
-    // The type-aware group is the long pole: it runs beside the syntactic one.
+    // The type-aware group is the long pole.
+    // It runs beside the syntactic group.
     let (standard, type_aware) = std::thread::scope(|scope| {
         let type_aware = scope.spawn(|| {
             if type_aware_ts.is_empty() || tsgolint_bindings.is_empty() {
@@ -262,9 +262,9 @@ pub fn lint_files_projectless(
     })
 }
 
-/// Run the module-aware oxlint group, which needs the project's ES-module
-/// context, then drop every delegated diagnostic the project or the
-/// generated/minified gate exempts.
+/// Run the module-aware oxlint group, which needs the project.
+/// Then drop the delegated diagnostics the project exempts.
+/// Generated and minified files are exempt too.
 #[must_use = "diagnostics from oxlint must be reported"]
 pub fn finish_with_project(
     files: &[&SourceFile],
@@ -439,8 +439,8 @@ fn lint_files_with_bindings(
     let oxlint_config = crate::oxlint_config::generate(&rule_entries)?;
     let remap = remap::build_table(bindings);
 
-    // Each call pays oxlint's start-up and each type-aware call rebuilds the
-    // TS program, so split at ARG_MAX only. No delegated rule is cross-file.
+    // Each call pays oxlint's start-up. Split at ARG_MAX only.
+    // No delegated rule is cross-file.
     let mut all = Vec::with_capacity(files.len());
     for batch in arg_batches(files) {
         let output = invoke_oxlint(batch, Some(oxlint_config.path()), backend)?;
