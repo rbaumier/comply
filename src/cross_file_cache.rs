@@ -13,7 +13,6 @@
 
 use std::hash::{Hash, Hasher};
 use std::io::Write;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -98,7 +97,7 @@ impl CacheDir {
         let marker = dir.join(ROOT_MARKER);
         if !marker.exists() {
             // Best effort: a dir without its marker only ages out.
-            write_atomic(&marker, root.as_os_str().as_bytes()).ok();
+            write_atomic(&marker, root.as_os_str().as_encoded_bytes()).ok();
         }
         Some(Self {
             dir,
@@ -470,24 +469,26 @@ struct DirUsage {
     /// `None` for an empty dir.
     newest: Option<SystemTime>,
     bytes: u64,
-    /// `None` for a dir written before the marker existed.
+    /// `None` for a dir written before the marker existed or whose root is
+    /// not UTF-8: such a dir only ages out.
     root: Option<PathBuf>,
 }
 
 impl DirUsage {
     fn of(dir: PathBuf) -> Self {
         let mut newest = None;
-        let mut bytes = 0;
+        let mut bytes = 0_u64;
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            bytes += meta.len();
+            bytes = bytes.saturating_add(meta.len());
             newest = newest.max(meta.modified().ok());
         }
         let root = std::fs::read(dir.join(ROOT_MARKER))
             .ok()
-            .map(|raw| PathBuf::from(std::ffi::OsString::from_vec(raw)));
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .map(PathBuf::from);
         Self {
             dir,
             newest,
@@ -503,7 +504,8 @@ impl DirUsage {
 }
 
 /// Best effort: delete the other project cache dirs unused for
-/// `policy.age_max` or whose project root is gone, then the least recently
+/// `policy.age_max` or whose project root is provably gone (a root that cannot
+/// be stat'ed, e.g. outside a sandbox, is kept), then the least recently
 /// used ones idle for `policy.idle_min` while every dir together exceeds
 /// `policy.total_bytes_max`. `current` is never deleted. A concurrent reader
 /// keeps its open file; a concurrent writer's rename fails and only leaves its
@@ -515,7 +517,7 @@ fn evict_siblings(current: &Path, now: SystemTime, policy: &Eviction) {
     let Ok(siblings) = std::fs::read_dir(parent) else {
         return;
     };
-    let mut total_bytes = 0;
+    let mut total_bytes = 0_u64;
     let mut kept: Vec<DirUsage> = Vec::new();
     for sibling in siblings.flatten() {
         let dir = sibling.path();
@@ -524,17 +526,20 @@ fn evict_siblings(current: &Path, now: SystemTime, policy: &Eviction) {
         }
         let usage = DirUsage::of(dir);
         if usage.dir == current {
-            total_bytes += usage.bytes;
+            total_bytes = total_bytes.saturating_add(usage.bytes);
             continue;
         }
         let is_stale = usage.idle(now).is_none_or(|idle| idle > policy.age_max)
-            || usage.root.as_deref().is_some_and(|root| !root.exists());
+            || usage
+                .root
+                .as_deref()
+                .is_some_and(|root| matches!(root.try_exists(), Ok(false)));
         if is_stale {
             // Best effort: a dir that survives goes in a later run.
             std::fs::remove_dir_all(&usage.dir).ok();
             continue;
         }
-        total_bytes += usage.bytes;
+        total_bytes = total_bytes.saturating_add(usage.bytes);
         kept.push(usage);
     }
     kept.sort_by_key(|usage| usage.newest);
@@ -545,7 +550,7 @@ fn evict_siblings(current: &Path, now: SystemTime, policy: &Eviction) {
             break;
         }
         if std::fs::remove_dir_all(&usage.dir).is_ok() {
-            total_bytes -= usage.bytes;
+            total_bytes = total_bytes.saturating_sub(usage.bytes);
         }
     }
 }
@@ -824,7 +829,7 @@ mod tests {
         let make = |name: &str, root: &Path| {
             let dir = parent.path().join(name);
             std::fs::create_dir(&dir).unwrap();
-            std::fs::write(dir.join(ROOT_MARKER), root.as_os_str().as_bytes()).unwrap();
+            std::fs::write(dir.join(ROOT_MARKER), root.as_os_str().as_encoded_bytes()).unwrap();
             dir
         };
         let current = make("current", &gone_root);
@@ -836,6 +841,35 @@ mod tests {
         assert!(current.exists(), "never the current dir");
         assert!(live.exists());
         assert!(!gone.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eviction_keeps_siblings_whose_project_cannot_be_stated() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let locked = tempfile::tempdir().unwrap();
+        let hidden_root = locked.path().join("project");
+        std::fs::create_dir(&hidden_root).unwrap();
+        let make = |name: &str, root: &Path| {
+            let dir = parent.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(ROOT_MARKER), root.as_os_str().as_encoded_bytes()).unwrap();
+            dir
+        };
+        let current = make("current", &hidden_root);
+        let hidden = make("hidden", &hidden_root);
+        let set_mode = |mode| {
+            std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o000);
+        let is_unreadable = hidden_root.try_exists().is_err();
+
+        evict_siblings(&current, SystemTime::now(), &EVICTION);
+
+        set_mode(0o700);
+        assert!(is_unreadable, "the sandboxed root must fail to stat");
+        assert!(hidden.exists(), "a root that cannot be stat'ed is not gone");
     }
 
     #[test]
