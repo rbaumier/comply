@@ -36,9 +36,7 @@ use crate::rules::meta::RuleMeta;
 use crate::toolchain::ToolchainError;
 use schema::{OxlintDiag, OxlintOutput};
 
-/// Max files per syntactic oxlint invocation. Conservative chunk size to avoid ARG_MAX.
-const FILES_PER_BATCH: usize = 500;
-/// Path bytes per type-aware call. A quarter of macOS `ARG_MAX`, leaving room for env.
+/// Path bytes per oxlint call. A quarter of macOS `ARG_MAX`, leaving room for env.
 const ARGS_BYTES_MAX: usize = 256 * 1024;
 const OXLINT_BATCH_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -441,14 +439,10 @@ fn lint_files_with_bindings(
     let oxlint_config = crate::oxlint_config::generate(&rule_entries)?;
     let remap = remap::build_table(bindings);
 
-    // Each type-aware call rebuilds the TS program. Split at ARG_MAX only.
-    let batches: Vec<&[&SourceFile]> = if backend.is_some() {
-        arg_batches(files)
-    } else {
-        files.chunks(FILES_PER_BATCH).collect()
-    };
+    // Each call pays oxlint's start-up and each type-aware call rebuilds the
+    // TS program, so split at ARG_MAX only. No delegated rule is cross-file.
     let mut all = Vec::with_capacity(files.len());
-    for batch in batches {
+    for batch in arg_batches(files) {
         let output = invoke_oxlint(batch, Some(oxlint_config.path()), backend)?;
         all.extend(parse_json_bytes(&output.stdout, &output.stderr, &remap)?);
     }

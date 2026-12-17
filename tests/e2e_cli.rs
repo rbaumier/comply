@@ -268,6 +268,35 @@ fn jobs_caps_oxlint_fix_issue_8702() {
     }
 }
 
+/// oxlint pays its start-up per call: a scan within the argument budget
+/// gets one call per rule group, never a fixed-size file chunk.
+#[cfg(unix)]
+#[test]
+fn oxlint_lints_600_files_in_one_call_per_group() {
+    let dir = TempDir::new().unwrap();
+    for index in 0..600 {
+        std::fs::write(
+            dir.path().join(format!("f{index:03}.ts")),
+            format!("export const value{index} = {index};\n"),
+        )
+        .unwrap();
+    }
+    let (_bin, log, path) = oxlint_shim();
+
+    common::comply()
+        .env("PATH", path)
+        .arg(dir.path())
+        .assert()
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+
+    let argv = std::fs::read_to_string(&log).expect("no oxlint lint call");
+    assert!(!argv.is_empty(), "no oxlint lint call");
+    for call in argv.lines() {
+        let files = call.split_whitespace().filter(|arg| arg.ends_with(".ts")).count();
+        assert_eq!(files, 600, "{call}");
+    }
+}
+
 /// A one-crate Cargo project with a single `src/lib.rs`.
 #[cfg(unix)]
 fn one_crate_fixture() -> TempDir {
