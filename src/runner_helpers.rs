@@ -1,7 +1,7 @@
 //! Shared helpers for the external-tool subprocess runners.
 //!
 //! Every runner (clippy, cargo-shear, …) needs a binary probe ("is this CLI
-//! tool installed?") and the cargo workspace root of a source file.
+//! tool installed?") and the cargo workspace root of its source files.
 //!
 //! Before this module existed each runner reimplemented all three.
 //! Five runners × ~36 lines each was the dominant clone-detection
@@ -12,6 +12,7 @@
 //! now `runner_helpers::probe_binary("cargo", &["shear", "--version"])`,
 //! which is one line.
 
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -28,43 +29,100 @@ pub fn probe_binary(cmd: &str, args: &[&str]) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-/// Walk parents of `path` to the root of the *cargo workspace* it
-/// belongs to: the nearest ancestor `Cargo.toml` that declares a
-/// `[workspace]` table. Falls back to the nearest ancestor `Cargo.toml`
-/// (a standalone crate) when none declares a workspace. Returns the
-/// directory, not the manifest path.
+/// Files grouped by cargo workspace root, see [`group_by_workspace`].
+pub struct WorkspaceGroups<'a> {
+    pub members: FxHashMap<PathBuf, Vec<WorkspaceMember<'a>>>,
+    /// Files without a `Cargo.toml` ancestor or a resolvable path.
+    pub loose: Vec<&'a SourceFile>,
+}
+
+pub struct WorkspaceMember<'a> {
+    pub file: &'a SourceFile,
+    /// `realpath` of `file.path`, shared by every later lookup.
+    pub canonical: PathBuf,
+}
+
+/// Group `files` by cargo workspace root, probing each directory once.
 ///
-/// The first `Cargo.toml` of a workspace member is the member's own —
-/// grouping by it makes a runner compile each member separately instead of
-/// once per workspace. Resolving to the workspace root lets one `cargo`
-/// invocation cover every member with a shared build.
-///
-/// Detection is a textual `[workspace]` probe, so it does not honor
-/// `workspace.exclude`: a file under an excluded member is still
-/// attributed to the parent workspace.
-///
-/// Pick this resolver for runners that accept `--workspace` and benefit
-/// from a shared build (clippy lint, cargo-shear).
+/// The nearest `[workspace]` manifest wins, else the nearest `Cargo.toml`.
+/// The textual probe ignores `workspace.exclude`.
 #[must_use]
-pub fn find_cargo_workspace_root(path: &Path) -> Option<PathBuf> {
-    let canonical = path.canonicalize().ok()?;
-    let mut current = canonical.parent();
-    let mut nearest = None;
-    while let Some(dir) = current {
-        let cargo_toml = dir.join("Cargo.toml");
-        if cargo_toml.is_file() {
-            if nearest.is_none() {
-                nearest = Some(dir.to_path_buf());
-            }
-            if std::fs::read_to_string(&cargo_toml)
-                .is_ok_and(|content| content.contains("[workspace]"))
-            {
-                return Some(dir.to_path_buf());
-            }
+pub fn group_by_workspace<'a>(files: &[&'a SourceFile]) -> WorkspaceGroups<'a> {
+    let mut roots = WorkspaceRoots::default();
+    let mut groups = WorkspaceGroups {
+        members: FxHashMap::default(),
+        loose: Vec::new(),
+    };
+    for &file in files {
+        let Ok(canonical) = file.path.canonicalize() else {
+            groups.loose.push(file);
+            continue;
+        };
+        match canonical.parent().and_then(|dir| roots.root_of(dir)) {
+            Some(root) => groups
+                .members
+                .entry(root)
+                .or_default()
+                .push(WorkspaceMember { file, canonical }),
+            None => groups.loose.push(file),
         }
-        current = dir.parent();
     }
-    nearest
+    groups
+}
+
+/// Memo of [`ManifestAncestry`] per canonical directory.
+#[derive(Default)]
+struct WorkspaceRoots {
+    by_dir: FxHashMap<PathBuf, ManifestAncestry>,
+}
+
+/// The manifests seen from a directory upward, that directory included.
+#[derive(Clone, Default)]
+struct ManifestAncestry {
+    /// Nearest directory holding a `Cargo.toml`.
+    nearest: Option<PathBuf>,
+    /// Nearest directory whose `Cargo.toml` declares `[workspace]`.
+    workspace: Option<PathBuf>,
+}
+
+impl WorkspaceRoots {
+    fn root_of(&mut self, dir: &Path) -> Option<PathBuf> {
+        let ancestry = self.ancestry(dir);
+        ancestry.workspace.as_ref().or(ancestry.nearest.as_ref()).cloned()
+    }
+
+    /// Fills uncached ancestors of `dir` top-down, each from its parent.
+    fn ancestry(&mut self, dir: &Path) -> &ManifestAncestry {
+        let uncached: Vec<&Path> = dir
+            .ancestors()
+            .take_while(|d| !self.by_dir.contains_key(*d))
+            .collect();
+        for d in uncached.into_iter().rev() {
+            let parent = d
+                .parent()
+                .and_then(|p| self.by_dir.get(p))
+                .cloned()
+                .unwrap_or_default();
+            let manifest = d.join("Cargo.toml");
+            let ancestry = if manifest.is_file() {
+                // An unreadable manifest still counts as the nearest crate.
+                let is_workspace = std::fs::read_to_string(&manifest)
+                    .is_ok_and(|content| content.contains("[workspace]"));
+                ManifestAncestry {
+                    nearest: Some(d.to_path_buf()),
+                    workspace: if is_workspace {
+                        Some(d.to_path_buf())
+                    } else {
+                        parent.workspace
+                    },
+                }
+            } else {
+                parent
+            };
+            self.by_dir.insert(d.to_path_buf(), ancestry);
+        }
+        &self.by_dir[dir]
+    }
 }
 
 /// Cargo's package selection for a clippy run over `files` in `workspace`:
@@ -73,15 +131,15 @@ pub fn find_cargo_workspace_root(path: &Path) -> Option<PathBuf> {
 /// out. `None` when no file has one: an empty selection on a virtual
 /// manifest would lint every member, so the caller skips the run.
 #[must_use]
-pub fn cargo_package_args(workspace: &Path, files: &[&SourceFile]) -> Option<Vec<String>> {
+pub fn cargo_package_args(workspace: &Path, members: &[WorkspaceMember]) -> Option<Vec<String>> {
     let mut names = std::collections::BTreeSet::new();
     let mut orphans = Vec::new();
-    for f in files {
-        match owning_package(workspace, &f.path) {
+    for member in members {
+        match owning_package(workspace, &member.canonical) {
             Some(name) => {
                 names.insert(name);
             }
-            None => orphans.push(f.path.display().to_string()),
+            None => orphans.push(member.file.path.display().to_string()),
         }
     }
     if !orphans.is_empty() {
@@ -102,11 +160,10 @@ pub fn cargo_package_args(workspace: &Path, files: &[&SourceFile]) -> Option<Vec
     )
 }
 
-/// Name of the nearest `[package]` manifest above `file`, searched up to
-/// `workspace` (canonical) inclusive.
+/// Package name of the nearest manifest above the canonical `file`.
+/// The search stops at `workspace` (canonical), inclusive.
 fn owning_package(workspace: &Path, file: &Path) -> Option<String> {
-    let canonical = file.canonicalize().ok()?;
-    canonical
+    file
         .ancestors()
         .skip(1)
         .take_while(|dir| dir.starts_with(workspace))
@@ -131,88 +188,193 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn workspace_root_resolves_member_to_root_with_workspace_table() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path();
-        std::fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"member\"]\n",
-        )
-        .unwrap();
-        let member_src = root.join("member").join("src");
-        std::fs::create_dir_all(&member_src).unwrap();
-        std::fs::write(
-            root.join("member").join("Cargo.toml"),
-            "[package]\nname = \"member\"\n",
-        )
-        .unwrap();
-        let file = member_src.join("lib.rs");
-        std::fs::write(&file, "").unwrap();
-
-        // Resolves to the workspace root, NOT the member manifest, so one
-        // clippy run covers every member.
-        assert_eq!(
-            find_cargo_workspace_root(&file),
-            Some(std::fs::canonicalize(root).unwrap())
-        );
-    }
-
-    #[test]
-    fn workspace_root_is_none_when_no_ancestor_manifest() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let file = tmp.path().join("loose.rs");
-        std::fs::write(&file, "").unwrap();
-        // No Cargo.toml in this branch (TempDir lives under the system temp
-        // dir, which has no manifest) → neither a workspace nor a crate.
-        assert_eq!(find_cargo_workspace_root(&file), None);
-    }
-
-    #[test]
-    fn workspace_root_is_noop_for_standalone_crate() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path();
-        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"solo\"\n").unwrap();
-        let src = root.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        let file = src.join("main.rs");
-        std::fs::write(&file, "").unwrap();
-
-        // No `[workspace]` anywhere: falls back to the crate's own dir,
-        // matching the previous nearest-Cargo.toml behavior.
-        assert_eq!(
-            find_cargo_workspace_root(&file),
-            Some(std::fs::canonicalize(root).unwrap())
-        );
+    fn rust_file(path: PathBuf) -> SourceFile {
+        SourceFile {
+            path,
+            language: crate::files::Language::Rust,
+        }
     }
 
     /// Writes `files` (path, content) under a fresh temp dir.
     fn fixture(files: &[(&str, &str)]) -> tempfile::TempDir {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tempfile::TempDir::new().unwrap();
         for (path, content) in files {
-            let full = tmp.path().join(path);
+            let full = project.path().join(path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(full, content).unwrap();
         }
-        tmp
+        project
     }
 
-    fn package_args_for(tmp: &tempfile::TempDir, paths: &[&str]) -> Option<Vec<String>> {
+    /// Canonical `project/<rel>`, the form roots are reported in.
+    fn canonical(project: &tempfile::TempDir, rel: &str) -> PathBuf {
+        project.path().canonicalize().unwrap().join(rel)
+    }
+
+    /// Root of each of `paths`, in order. `None` marks a loose file.
+    fn roots_of(project: &tempfile::TempDir, paths: &[&str]) -> Vec<Option<PathBuf>> {
         let files: Vec<SourceFile> = paths
             .iter()
-            .map(|p| SourceFile {
-                path: tmp.path().join(p),
-                language: crate::files::Language::Rust,
-            })
+            .map(|p| rust_file(project.path().join(p)))
             .collect();
         let refs: Vec<&SourceFile> = files.iter().collect();
-        let root = find_cargo_workspace_root(&refs[0].path).unwrap();
-        cargo_package_args(&root, &refs)
+        let groups = group_by_workspace(&refs);
+        files
+            .iter()
+            .map(|f| {
+                groups
+                    .members
+                    .iter()
+                    .find(|(_, members)| members.iter().any(|m| std::ptr::eq(m.file, f)))
+                    .map(|(root, _)| root.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn group_by_workspace_resolves_member_to_root_with_workspace_table() {
+        let project = fixture(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"member\"]\n"),
+            ("member/Cargo.toml", "[package]\nname = \"member\"\n"),
+            ("member/src/lib.rs", ""),
+        ]);
+        // The workspace root wins over the member manifest.
+        assert_eq!(
+            roots_of(&project, &["member/src/lib.rs"]),
+            [Some(canonical(&project, ""))]
+        );
+    }
+
+    #[test]
+    fn group_by_workspace_puts_manifestless_files_in_loose() {
+        // No Cargo.toml in this branch (TempDir lives under the system temp
+        // dir, which has no manifest) → neither a workspace nor a crate. A
+        // path that does not resolve is loose too.
+        let project = fixture(&[("loose.rs", "")]);
+        assert_eq!(roots_of(&project, &["loose.rs", "missing.rs"]), [None, None]);
+    }
+
+    #[test]
+    fn group_by_workspace_is_noop_for_standalone_crate() {
+        let project = fixture(&[
+            ("Cargo.toml", "[package]\nname = \"solo\"\n"),
+            ("src/main.rs", ""),
+        ]);
+        // No `[workspace]` anywhere: falls back to the crate's own dir.
+        assert_eq!(
+            roots_of(&project, &["src/main.rs"]),
+            [Some(canonical(&project, ""))]
+        );
+    }
+
+    #[test]
+    fn group_by_workspace_resolves_every_file_under_one_root() {
+        let project = fixture(&[
+            ("ws/Cargo.toml", "[workspace]\nmembers = [\"member\"]\n"),
+            ("ws/member/Cargo.toml", "[package]\nname = \"member\"\n"),
+            ("ws/member/src/lib.rs", ""),
+            ("ws/member/src/nested/mod.rs", ""),
+            ("ws/tools/x.rs", ""),
+            ("solo/Cargo.toml", "[package]\nname = \"solo\"\n"),
+            ("solo/src/main.rs", ""),
+        ]);
+        let ws = Some(canonical(&project, "ws"));
+        let solo = Some(canonical(&project, "solo"));
+        assert_eq!(
+            roots_of(
+                &project,
+                &[
+                    "ws/member/src/lib.rs",
+                    "solo/src/main.rs",
+                    "ws/member/src/nested/mod.rs",
+                    "ws/tools/x.rs",
+                ]
+            ),
+            [ws.clone(), solo, ws.clone(), ws]
+        );
+    }
+
+    #[test]
+    fn group_by_workspace_picks_the_nearest_of_nested_workspaces() {
+        let project = fixture(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("a/src/lib.rs", ""),
+            (
+                "a/inner/Cargo.toml",
+                "[workspace]\n\n[package]\nname = \"inner\"\n",
+            ),
+            ("a/inner/src/lib.rs", ""),
+        ]);
+        // The outer file fills the cache first.
+        // The inner file must still pick its own workspace.
+        assert_eq!(
+            roots_of(&project, &["a/src/lib.rs", "a/inner/src/lib.rs"]),
+            [Some(canonical(&project, "")), Some(canonical(&project, "a/inner"))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_by_workspace_follows_a_symlinked_file_to_its_target_crate() {
+        let project = fixture(&[
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("a/src/lib.rs", ""),
+            ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            ("b/src/real.rs", ""),
+        ]);
+        std::os::unix::fs::symlink(
+            project.path().join("b/src/real.rs"),
+            project.path().join("a/src/link.rs"),
+        )
+        .unwrap();
+        let file = rust_file(project.path().join("a/src/link.rs"));
+        let groups = group_by_workspace(&[&file]);
+        let members = &groups.members[&canonical(&project, "b")];
+        assert_eq!(members[0].canonical, canonical(&project, "b/src/real.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_by_workspace_counts_an_unreadable_manifest_as_nearest_not_workspace() {
+        use std::os::unix::fs::PermissionsExt;
+        // A readable `outer` workspace sits above the unreadable `inner`.
+        // Nothing sits above the unreadable `solo`.
+        let project = fixture(&[
+            ("outer/Cargo.toml", "[workspace]\n"),
+            ("outer/inner/Cargo.toml", "[workspace]\n"),
+            ("outer/inner/src/lib.rs", ""),
+            ("solo/Cargo.toml", "[workspace]\n"),
+            ("solo/src/lib.rs", ""),
+        ]);
+        for manifest in ["outer/inner/Cargo.toml", "solo/Cargo.toml"] {
+            let path = project.path().join(manifest);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read_to_string(&path).is_ok() {
+                return; // Running as root: permissions cannot hide a file.
+            }
+        }
+        assert_eq!(
+            roots_of(&project, &["outer/inner/src/lib.rs", "solo/src/lib.rs"]),
+            [Some(canonical(&project, "outer")), Some(canonical(&project, "solo"))]
+        );
+    }
+
+    fn package_args_for(project: &tempfile::TempDir, paths: &[&str]) -> Option<Vec<String>> {
+        let files: Vec<SourceFile> = paths
+            .iter()
+            .map(|p| rust_file(project.path().join(p)))
+            .collect();
+        let refs: Vec<&SourceFile> = files.iter().collect();
+        let groups = group_by_workspace(&refs);
+        assert_eq!(groups.members.len(), 1);
+        let (root, members) = groups.members.iter().next().unwrap();
+        cargo_package_args(root, members)
     }
 
     #[test]
     fn package_args_select_only_the_members_owning_the_files() {
-        let tmp = fixture(&[
+        let project = fixture(&[
             ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n"),
             ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
             ("a/src/lib.rs", ""),
@@ -221,18 +383,18 @@ mod tests {
             ("b/src/lib.rs", ""),
         ]);
         assert_eq!(
-            package_args_for(&tmp, &["a/src/lib.rs", "a/tests/it.rs"]).unwrap(),
+            package_args_for(&project, &["a/src/lib.rs", "a/tests/it.rs"]).unwrap(),
             ["-p", "a"]
         );
         assert_eq!(
-            package_args_for(&tmp, &["b/src/lib.rs", "a/src/lib.rs"]).unwrap(),
+            package_args_for(&project, &["b/src/lib.rs", "a/src/lib.rs"]).unwrap(),
             ["-p", "a", "-p", "b"]
         );
     }
 
     #[test]
     fn package_args_select_a_root_package() {
-        let tmp = fixture(&[
+        let project = fixture(&[
             (
                 "Cargo.toml",
                 "[workspace]\nmembers = [\"a\"]\n\n[package]\nname = \"root\"\n",
@@ -241,32 +403,32 @@ mod tests {
             ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
         ]);
         assert_eq!(
-            package_args_for(&tmp, &["src/main.rs"]).unwrap(),
+            package_args_for(&project, &["src/main.rs"]).unwrap(),
             ["-p", "root"]
         );
     }
 
     #[test]
     fn package_args_leave_out_a_file_outside_any_package() {
-        let tmp = fixture(&[
+        let project = fixture(&[
             ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
             ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
             ("a/src/lib.rs", ""),
             ("scripts/loose.rs", ""),
         ]);
         assert_eq!(
-            package_args_for(&tmp, &["a/src/lib.rs", "scripts/loose.rs"]).unwrap(),
+            package_args_for(&project, &["a/src/lib.rs", "scripts/loose.rs"]).unwrap(),
             ["-p", "a"]
         );
     }
 
     #[test]
     fn package_args_are_none_when_no_file_has_a_package() {
-        let tmp = fixture(&[
+        let project = fixture(&[
             ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
             ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
             ("scripts/loose.rs", ""),
         ]);
-        assert_eq!(package_args_for(&tmp, &["scripts/loose.rs"]), None);
+        assert_eq!(package_args_for(&project, &["scripts/loose.rs"]), None);
     }
 }
