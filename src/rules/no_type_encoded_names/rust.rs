@@ -15,10 +15,31 @@ use crate::diagnostic::{Diagnostic, Severity};
 // so every `prom_*` binding is a domain name (`prom_query: PromQuery`).
 const RUST_DOMAIN_PREFIXES: &[&str] = &["str", "arr", "bool", "prom"];
 
-crate::ast_check! { on ["identifier"] => |node, source, ctx, diagnostics|
-    if !is_declaration_site(node) {
-        return;
+// Declarations that bind a *value*. Hungarian notation encodes the type of a
+// value (variable, parameter, const, static). A function name is an operation
+// verb, not a value, so a type-abbreviation prefix on a function name is the
+// operation it performs (`dbl_in_place` = the doubling operation, `str_split`
+// = split a string), not a type encoding. Leaving out `function_item` keeps
+// the Rust backend in step with the TypeScript one, which only inspects value
+// bindings.
+//
+// The rule visits the declaration and reads its `identifier` children:
+// asking an identifier for its `parent()` makes tree-sitter re-descend from
+// the root on every identifier.
+crate::ast_check! { on ["let_declaration", "parameter", "const_item", "static_item"] => |decl, source, ctx, diagnostics|
+    let mut cursor = decl.walk();
+    for node in decl.named_children(&mut cursor).filter(|child| child.kind() == "identifier") {
+        check_identifier(node, decl, source, ctx, diagnostics);
     }
+}
+
+fn check_identifier(
+    node: tree_sitter::Node,
+    decl: tree_sitter::Node,
+    source: &[u8],
+    ctx: &crate::rules::backend::CheckCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let Ok(name) = node.utf8_text(source) else {
         return;
     };
@@ -35,7 +56,7 @@ crate::ast_check! { on ["identifier"] => |node, source, ctx, diagnostics|
     // names a domain concept (`flt_id: &T` = VCF/BCF *filter* id), not the
     // type, so it is not type-encoding. Bindings with no annotation keep
     // firing on the prefix alone.
-    if let Some(ty) = explicit_type_annotation(node, source)
+    if let Some(ty) = explicit_type_annotation(decl, source)
         && !prefix_matches_type(prefix, ty)
     {
         return;
@@ -55,28 +76,11 @@ crate::ast_check! { on ["identifier"] => |node, source, ctx, diagnostics|
     });
 }
 
-/// Hungarian notation encodes the type of a *value* (variable, parameter,
-/// const, static). A function name is an operation verb, not a value, so a
-/// type-abbreviation prefix on a function name is the operation it performs
-/// (`dbl_in_place` = the doubling operation, `str_split` = split a string),
-/// not a type encoding. Excluding `function_item` keeps the Rust backend in
-/// step with the TypeScript one, which only inspects value bindings.
-fn is_declaration_site(node: tree_sitter::Node) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    matches!(
-        parent.kind(),
-        "let_declaration" | "parameter" | "const_item" | "static_item"
-    )
-}
-
 /// The text of the binding's explicit type annotation, if any. All four
 /// declaration sites expose it as the `type` field (`let x: T`, `p: T`,
 /// `const C: T`, `static S: T`); a `let` written without `: T` yields `None`.
-fn explicit_type_annotation<'a>(node: tree_sitter::Node, source: &'a [u8]) -> Option<&'a str> {
-    node.parent()?
-        .child_by_field_name("type")?
+fn explicit_type_annotation<'a>(decl: tree_sitter::Node, source: &'a [u8]) -> Option<&'a str> {
+    decl.child_by_field_name("type")?
         .utf8_text(source)
         .ok()
 }
@@ -244,5 +248,19 @@ mod tests {
         assert!(run_on("fn f() { let prom_query = PromQuery { query: q }; }").is_empty());
         assert!(run_on("fn f() { let prom_expr = parser::parse(input); }").is_empty());
         assert!(run_on("fn f() { let prom_param = param.as_deref(); }").is_empty());
+    }
+
+    #[test]
+    fn reads_the_type_annotation_from_the_declaration() {
+        assert_eq!(run_on("fn f() { let flt_b: f32 = 0.0; }").len(), 1);
+        assert!(run_on("fn f() { let flt_c: u8 = 0; }").is_empty());
+    }
+
+    #[test]
+    fn flags_only_typed_closure_params() {
+        // An untyped closure param is not a `parameter` node.
+        let diags = run_on("fn f() { let g = |dbl_j: f64, dbl_k| dbl_j + dbl_k; }");
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("dbl_j"));
     }
 }

@@ -26,10 +26,13 @@ pub(super) const EXTRA_BANNED_WORDS: &[&str] = &["data"];
 /// backend's `PARAM_ALLOWED_WORDS`.
 const PARAM_ALLOWED_WORDS: &[&str] = &["value", "item"];
 
-/// Parent node kinds whose child `identifier` is a binding site the rule owns.
+/// Declaration kinds whose child `identifier`s are binding sites the rule owns.
 /// Matches `no_abbreviated_names`: `let`, function/closure parameters, function
 /// names, and module-level constants. Struct fields (`field_identifier`) and
 /// type names (`type_identifier`) are a different node kind and out of scope.
+/// The rule visits the declaration and reads its `identifier` children: asking
+/// an identifier for its `parent()` makes tree-sitter re-descend from the root
+/// on every identifier.
 const BINDING_PARENTS: &[&str] = &[
     "let_declaration",
     "parameter",
@@ -43,55 +46,61 @@ pub struct Check;
 
 impl AstCheck for Check {
     fn interested_kinds(&self) -> Option<&'static [&'static str]> {
-        Some(&["identifier"])
+        Some(BINDING_PARENTS)
     }
 
     fn visit_node(
         &self,
-        node: tree_sitter::Node,
+        decl: tree_sitter::Node,
         ctx: &CheckCtx,
         _state: Option<&mut dyn std::any::Any>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let Some(parent) = node.parent() else {
-            return;
-        };
-        if !BINDING_PARENTS.contains(&parent.kind()) {
-            return;
+        let mut cursor = decl.walk();
+        for node in decl.named_children(&mut cursor).filter(|child| child.kind() == "identifier") {
+            check_identifier(node, decl, ctx, diagnostics);
         }
-        let Ok(name) = node.utf8_text(ctx.source.as_bytes()) else {
-            return;
-        };
-        let lower = name.to_ascii_lowercase();
-
-        let allowed = ctx.config.string_list("no-generic-names", "allowed", ctx.lang);
-        if allowed.iter().any(|a| a.eq_ignore_ascii_case(&lower)) {
-            return;
-        }
-        // A trait-prescribed parameter name (`from(value)`, `next() -> item`) is
-        // conventional, not lazy.
-        if parent.kind() == "parameter" && PARAM_ALLOWED_WORDS.contains(&lower.as_str()) {
-            return;
-        }
-        if !is_generic_word(&lower, ctx) {
-            return;
-        }
-
-        let pos = node.start_position();
-        diagnostics.push(Diagnostic {
-            path: std::sync::Arc::clone(&ctx.path_arc),
-            line: pos.row + 1,
-            column: pos.column + 1,
-            rule_id: super::META.id.into(),
-            message: format!(
-                "Identifier '{name}' carries no meaning — rename to describe \
-                 what the value IS (`parsed_order`, `user_profile`, \
-                 `payment_receipt`)."
-            ),
-            severity: Severity::Error,
-            span: None,
-        });
     }
+}
+
+fn check_identifier(
+    node: tree_sitter::Node,
+    decl: tree_sitter::Node,
+    ctx: &CheckCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Ok(name) = node.utf8_text(ctx.source.as_bytes()) else {
+        return;
+    };
+    let lower = name.to_ascii_lowercase();
+
+    let allowed = ctx.config.string_list("no-generic-names", "allowed", ctx.lang);
+    if allowed.iter().any(|a| a.eq_ignore_ascii_case(&lower)) {
+        return;
+    }
+    // A trait-prescribed parameter name (`from(value)`, `next() -> item`) is
+    // conventional, not lazy.
+    if decl.kind() == "parameter" && PARAM_ALLOWED_WORDS.contains(&lower.as_str()) {
+        return;
+    }
+    if !is_generic_word(&lower, ctx) {
+        return;
+    }
+
+    let pos = node.start_position();
+    diagnostics.push(Diagnostic {
+        path: std::sync::Arc::clone(&ctx.path_arc),
+        line: pos.row + 1,
+        column: pos.column + 1,
+        rule_id: super::META.id.into(),
+        message: format!(
+            "Identifier '{name}' carries no meaning — rename to describe \
+             what the value IS (`parsed_order`, `user_profile`, \
+             `payment_receipt`)."
+        ),
+        severity: Severity::Error,
+        span: None,
+    });
 }
 
 /// True when `lower` (already lowercased) is a banned generic word — the shared
@@ -183,5 +192,16 @@ mod tests {
         // word used as an expression (method receiver) is not a binding.
         assert!(run_on("struct S { data: i32 }").is_empty());
         assert!(run_on("fn f(conn: Conn) { let count = conn.rows(); }").is_empty());
+    }
+
+    #[test]
+    fn flags_nested_let_and_direct_value_identifier() {
+        // Every direct `identifier` child of a declaration is checked: the
+        // param `tmp`, the nested `let tmp`, and the value `tmp` in
+        // `let named = tmp;`. The block's tail `tmp` is a child of the block,
+        // not of a declaration.
+        let diags = run_on("fn a(tmp: u8) { let outer = { let tmp = 1; tmp }; let named = tmp; }");
+        let columns: Vec<usize> = diags.iter().map(|d| d.column).collect();
+        assert_eq!(columns, vec![6, 35, 63]);
     }
 }

@@ -9,8 +9,8 @@ use crate::rules::backend::{AstCheck, CheckCtx};
 
 use super::abbreviations::{build_banned_list, matches_banned};
 
-/// Parent node kinds that introduce a name, each paired with the field holding
-/// it. The field is what separates a declaration from a mention: in
+/// Declaration node kinds that introduce a name, each paired with the field
+/// holding it. The field is what separates a declaration from a mention: in
 /// `fn handle(user: UsrProfile)` the parameter's `pattern` is the declaration
 /// and its `type` is a mention of a name declared elsewhere.
 const DECLARATION_NAME_FIELDS: &[(&str, &str)] = &[
@@ -28,24 +28,42 @@ const DECLARATION_NAME_FIELDS: &[(&str, &str)] = &[
     ("enum_variant", "name"),
 ];
 
+/// The kinds of `DECLARATION_NAME_FIELDS`, in the same order. The rule visits
+/// the declaration and reads its name child: asking an identifier for its
+/// `parent()` makes tree-sitter re-descend from the root on every identifier.
+const DECLARATION_KINDS: &[&str] = &[
+    "let_declaration",
+    "parameter",
+    "function_item",
+    "const_item",
+    "static_item",
+    "struct_item",
+    "enum_item",
+    "union_item",
+    "trait_item",
+    "type_item",
+    "field_declaration",
+    "enum_variant",
+];
+
 #[derive(Debug)]
 pub struct Check;
 
 impl AstCheck for Check {
     fn interested_kinds(&self) -> Option<&'static [&'static str]> {
-        Some(&["identifier", "type_identifier", "field_identifier"])
+        Some(DECLARATION_KINDS)
     }
 
     fn visit_node(
         &self,
-        node: tree_sitter::Node,
+        decl: tree_sitter::Node,
         ctx: &CheckCtx,
         _state: Option<&mut dyn std::any::Any>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !is_declared_name(node) {
+        let Some(node) = declared_name(decl) else {
             return;
-        }
+        };
         let Ok(name) = node.utf8_text(ctx.source.as_bytes()) else {
             return;
         };
@@ -74,18 +92,12 @@ impl AstCheck for Check {
     }
 }
 
-/// True when `node` is the identifier a declaration introduces, rather than a
-/// mention of a name declared elsewhere.
-fn is_declared_name(node: tree_sitter::Node) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    let Some((_, field)) =
-        DECLARATION_NAME_FIELDS.iter().find(|(kind, _)| *kind == parent.kind())
-    else {
-        return false;
-    };
-    parent.child_by_field_name(field).map(|name| name.id()) == Some(node.id())
+/// The identifier `decl` introduces, or `None` when its name field holds a
+/// pattern (`let (a, b)`, `mut x`) rather than a bare identifier.
+fn declared_name(decl: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let (_, field) = DECLARATION_NAME_FIELDS.iter().find(|(kind, _)| *kind == decl.kind())?;
+    let name = decl.child_by_field_name(field)?;
+    matches!(name.kind(), "identifier" | "type_identifier" | "field_identifier").then_some(name)
 }
 
 #[cfg(test)]
@@ -249,5 +261,22 @@ mod tests {
         // letters of an abbreviation stays clean.
         assert!(run_on("struct Accountant { counter: usize }").is_empty());
         assert!(run_on("struct OrganDonor { story: String }").is_empty());
+    }
+
+    #[test]
+    fn subscribes_to_exactly_the_declaration_kinds_with_a_name_field() {
+        let subscribed = Check.interested_kinds().expect("rule subscribes to kinds");
+        let table: Vec<&str> = DECLARATION_NAME_FIELDS.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(subscribed, table.as_slice());
+    }
+
+    #[test]
+    fn checks_only_an_identifier_name_field() {
+        // A tuple pattern is not an identifier: its elements are not the
+        // declaration's name field.
+        assert!(run_on("fn f() { let (usr_a, b) = pair(); }").is_empty());
+        let diags = run_on("fn f() { let mut cnt_x = 0; }");
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("cnt_x"));
     }
 }
