@@ -84,9 +84,11 @@ impl<'a> LangDispatch<'a> {
         let applicable_prefilters: Vec<Option<PrefilterFinders>> = applicable
             .iter()
             .map(|(_, backend)| match backend {
-                Backend::TreeSitter(c) => c.prefilter().map(build_finders),
-                Backend::Text(c) => c.prefilter().map(build_finders),
-                Backend::Oxc(c) => c.prefilter().map(build_finders),
+                Backend::TreeSitter(c) => {
+                    build_finders(c.prefilter(), c.prefilter_ascii_case_insensitive())
+                }
+                Backend::Text(c) => build_finders(c.prefilter(), None),
+                Backend::Oxc(c) => build_finders(c.prefilter(), None),
                 _ => None,
             })
             .collect();
@@ -97,7 +99,7 @@ impl<'a> LangDispatch<'a> {
         for &(meta, ref backend) in &applicable {
             if let Backend::TreeSitter(check) = backend {
                 let check: &dyn AstCheck = &**check;
-                let pf = check.prefilter().map(build_finders);
+                let pf = build_finders(check.prefilter(), check.prefilter_ascii_case_insensitive());
                 if check.interested_kinds().is_some() {
                     multiplexed.push((meta, check));
                     multiplexed_prefilters.push(pf);
@@ -112,7 +114,7 @@ impl<'a> LangDispatch<'a> {
         for &(meta, ref backend) in &applicable {
             if let Backend::Oxc(check) = backend {
                 let check: &dyn OxcCheck = &**check;
-                let pf = check.prefilter().map(build_finders);
+                let pf = build_finders(check.prefilter(), None);
                 oxc_rules.push((meta, check));
                 oxc_prefilters.push(pf);
             }
