@@ -42,6 +42,12 @@ impl AstCheck for Check {
         Some(KINDS)
     }
 
+    /// A finding needs an ancestor callee whose text equals a hook name
+    /// exactly, so a file without any hook name cannot produce one.
+    fn prefilter(&self) -> Option<&'static [&'static str]> {
+        Some(QUERY_HOOKS)
+    }
+
     fn visit_node(
         &self,
         node: tree_sitter::Node,
@@ -50,9 +56,6 @@ impl AstCheck for Check {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let source_bytes = ctx.source.as_bytes();
-        if !inside_query_hook(node, source_bytes) {
-            return;
-        }
         let Some(key) = node.child_by_field_name("key") else {
             return;
         };
@@ -62,6 +65,10 @@ impl AstCheck for Check {
         let Some((_, reason)) = DEPRECATED.iter().find(|(k, _)| *k == key_text) else {
             return;
         };
+        // The ancestor walk runs only for deprecated keys: most pairs miss above.
+        if !inside_query_hook(node, source_bytes) {
+            return;
+        }
         let pos = node.start_position();
         diagnostics.push(Diagnostic {
             path: std::sync::Arc::clone(&ctx.path_arc),
@@ -140,5 +147,42 @@ mod tests {
     fn does_not_flag_on_success_in_mutation() {
         // useMutation still supports onSuccess — don't flag it.
         assert!(run_on("useMutation({ onSuccess: () => {} });").is_empty());
+    }
+
+    #[test]
+    fn flags_deprecated_key_nested_inside_hook_options() {
+        assert_eq!(
+            run_on("useInfiniteQuery({ nested: { deep: { onError: 1 } } });").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn ignores_deprecated_key_outside_any_hook() {
+        assert!(run_on("const o = { cacheTime: 1 }; foo({ onSuccess: f });").is_empty());
+    }
+
+    #[test]
+    fn member_callee_not_matched_current_behaviour() {
+        assert!(run_on("RQ.useQuery({ cacheTime: 1 });").is_empty());
+    }
+
+    #[test]
+    fn fires_through_the_engine_with_the_prefilter_active() {
+        let mut project = crate::project::ProjectCtx::empty();
+        project.detected_frameworks = crate::frameworks::all();
+        let diagnostics = crate::engine::lint_in_memory(
+            std::path::Path::new("src/hooks.ts"),
+            crate::files::Language::TypeScript,
+            "useSuspenseInfiniteQuery({ cacheTime: 1 });\n",
+            crate::config::default_static_config(),
+            Some(&project),
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.rule_id.as_ref() == "tanstack-query-no-deprecated-props"),
+            "expected `cacheTime` to be flagged, got: {diagnostics:?}",
+        );
     }
 }

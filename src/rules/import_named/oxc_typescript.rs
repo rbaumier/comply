@@ -16,8 +16,8 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::project::import_index::{ExportKind, ImportKind};
 use crate::rules::backend::{AstType, CheckCtx, OxcCheck};
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::path::PathBuf;
+use rustc_hash::FxHashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub struct Check;
@@ -39,7 +39,6 @@ impl OxcCheck for Check {
         }
 
         let canon = index.canonical(ctx.path);
-        let mut exports_cache: FxHashMap<PathBuf, Option<FxHashSet<String>>> = FxHashMap::default();
 
         // Names of every local workspace member (pnpm/yarn/npm monorepo). A
         // cross-package import addresses a sibling by its scoped package name
@@ -65,72 +64,10 @@ impl OxcCheck for Check {
                 continue;
             };
 
-            let entry = exports_cache.entry(src.clone()).or_insert_with(|| {
-                // `.d.ts` declaration files are valid import targets but are
-                // intentionally excluded from the scan set, so the index has no
-                // export data for them. Without a reliable export set we cannot
-                // verify named imports against a declaration file — skip rather
-                // than emit false positives (type-fest et al. export only types
-                // from `.d.ts`).
-                if is_declaration_file(src) {
-                    return None;
-                }
-                // Framework entry points (route trees, generated manifests) and
-                // @generated files may have synthesised exports not tracked by
-                // the index — skip verification so tests importing from them
-                // don't produce false positives.
-                if crate::rules::path_utils::is_framework_entry_point(src, ctx.project) {
-                    return None;
-                }
-                if is_generated_file(src) {
-                    return None;
-                }
-                // A Flow-annotated source (`// @flow`, `/* @flow strict */`, …) is
-                // type-checked by Flow, not TypeScript. Its `.js` carries Flow-only
-                // syntax (variance sigils `<+T>`, `export type {X}`, etc.) the oxc
-                // TS/TSX parser cannot parse, so the extracted export set is empty
-                // or unreliable. Verifying a named import against it produces false
-                // positives for both value and type imports (Flow erases type
-                // exports entirely) — skip rather than report names as missing.
-                if is_flow_source(src) {
-                    return None;
-                }
-                let exports = index.get_exports(src);
-                // `export *` re-exports and a non-enumerable CJS
-                // `module.exports = <expr>` both leave the export set
-                // unknowable from this file alone — skip rather than report a
-                // name as missing.
-                if exports
-                    .iter()
-                    .any(|e| matches!(e.kind, ExportKind::StarReExport | ExportKind::OpaqueCjs))
-                {
-                    return None;
-                }
-                let mut names: FxHashSet<String> =
-                    exports.iter().map(|e| e.name.clone()).collect();
-                // A package's type-only named exports (`export type Foo`) live in
-                // a companion `.d.ts` declaration, not the runtime JS the
-                // specifier resolves to. Fold those names in so a valid
-                // type-only import isn't reported as missing.
-                match companion_declaration_exports(src) {
-                    CompanionExports::Names(decl_names) => names.extend(decl_names),
-                    // The companion declaration has an unenumerable `export *` —
-                    // skip rather than risk a false positive.
-                    CompanionExports::Unenumerable => return None,
-                    CompanionExports::None => {}
-                }
-                // Members a project `declare module '<spec>' { … }` block merges
-                // into this module's namespace are importable by name even though
-                // the source file never declares them. Fold them in so the
-                // standard augmentation pattern (a file that augments a module
-                // and imports the augmented member) isn't reported as missing.
-                if let Some(aug) = index.augmented_exports(src) {
-                    names.extend(aug.iter().cloned());
-                }
-                Some(names)
-            });
-
-            let Some(export_names) = entry.as_ref() else {
+            let Some(export_names) = ctx
+                .project
+                .memoized_import_named_exports(src, || verifiable_export_names(src, ctx))
+            else {
                 continue;
             };
 
@@ -152,6 +89,75 @@ impl OxcCheck for Check {
 
         diagnostics
     }
+}
+
+/// Export names an import of `src` is verified against, or `None` when the
+/// target's export set is unknowable (declaration file, framework entry point,
+/// generated or Flow source, `export *`, opaque CJS). Depends only on
+/// `(ctx.project, src)`, never on the importer.
+fn verifiable_export_names(src: &Path, ctx: &CheckCtx) -> Option<Arc<FxHashSet<String>>> {
+    let index = ctx.project.import_index();
+    // `.d.ts` declaration files are valid import targets but are
+    // intentionally excluded from the scan set, so the index has no
+    // export data for them. Without a reliable export set we cannot
+    // verify named imports against a declaration file — skip rather
+    // than emit false positives (type-fest et al. export only types
+    // from `.d.ts`).
+    if is_declaration_file(src) {
+        return None;
+    }
+    // Framework entry points (route trees, generated manifests) and
+    // @generated files may have synthesised exports not tracked by
+    // the index — skip verification so tests importing from them
+    // don't produce false positives.
+    if crate::rules::path_utils::is_framework_entry_point(src, ctx.project) {
+        return None;
+    }
+    if is_generated_file(src) {
+        return None;
+    }
+    // A Flow-annotated source (`// @flow`, `/* @flow strict */`, …) is
+    // type-checked by Flow, not TypeScript. Its `.js` carries Flow-only
+    // syntax (variance sigils `<+T>`, `export type {X}`, etc.) the oxc
+    // TS/TSX parser cannot parse, so the extracted export set is empty
+    // or unreliable. Verifying a named import against it produces false
+    // positives for both value and type imports (Flow erases type
+    // exports entirely) — skip rather than report names as missing.
+    if is_flow_source(src) {
+        return None;
+    }
+    let exports = index.get_exports(src);
+    // `export *` re-exports and a non-enumerable CJS
+    // `module.exports = <expr>` both leave the export set
+    // unknowable from this file alone — skip rather than report a
+    // name as missing.
+    if exports
+        .iter()
+        .any(|e| matches!(e.kind, ExportKind::StarReExport | ExportKind::OpaqueCjs))
+    {
+        return None;
+    }
+    let mut names: FxHashSet<String> = exports.iter().map(|e| e.name.clone()).collect();
+    // A package's type-only named exports (`export type Foo`) live in
+    // a companion `.d.ts` declaration, not the runtime JS the
+    // specifier resolves to. Fold those names in so a valid
+    // type-only import isn't reported as missing.
+    match companion_declaration_exports(src) {
+        CompanionExports::Names(decl_names) => names.extend(decl_names),
+        // The companion declaration has an unenumerable `export *` —
+        // skip rather than risk a false positive.
+        CompanionExports::Unenumerable => return None,
+        CompanionExports::None => {}
+    }
+    // Members a project `declare module '<spec>' { … }` block merges
+    // into this module's namespace are importable by name even though
+    // the source file never declares them. Fold them in so the
+    // standard augmentation pattern (a file that augments a module
+    // and imports the augmented member) isn't reported as missing.
+    if let Some(aug) = index.augmented_exports(src) {
+        names.extend(aug.iter().cloned());
+    }
+    Some(Arc::new(names))
 }
 
 /// Root package name of a bare specifier: `@scope/pkg/deep` → `@scope/pkg`,
@@ -1179,5 +1185,93 @@ mod tests {
             "absent TS type import must still be flagged: {diags:?}"
         );
         assert!(diags[0].message.contains("Missing"));
+    }
+
+    /// Writes `files` into `dir`, loads a `ProjectCtx` over them and runs the
+    /// check on each of `importers` against that one project, so the
+    /// export-set memo filled by the first importer serves the others.
+    fn run_importers_on_one_project(
+        dir: &std::path::Path,
+        files: &[(&str, &str)],
+        importers: &[&str],
+    ) -> Vec<Vec<Diagnostic>> {
+        let mut source_files: Vec<SourceFile> = Vec::new();
+        for (rel, content) in files {
+            let p = dir.join(rel);
+            fs::write(&p, content).unwrap();
+            source_files.push(SourceFile {
+                language: Language::from_path(&p).unwrap(),
+                path: p,
+            });
+        }
+        let refs: Vec<&SourceFile> = source_files.iter().collect();
+        let project = ProjectCtx::load(&refs, &Config::default());
+        importers
+            .iter()
+            .map(|rel| {
+                let path = dir.join(rel);
+                let source = fs::read_to_string(&path).unwrap();
+                let canon = fs::canonicalize(&path).unwrap();
+                let allocator = Allocator::default();
+                let parse_ret = OxcParser::new(&allocator, &source, SourceType::tsx()).parse();
+                let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
+                let ctx = CheckCtx::for_test_with_project(&canon, &source, &project);
+                Check.run_on_semantic(&semantic, &ctx)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn memo_reports_missing_name_for_every_importer() {
+        let dir = TempDir::new().unwrap();
+        let per_importer = run_importers_on_one_project(
+            dir.path(),
+            &[
+                ("lib.ts", "export const Present = 1;\n"),
+                ("a.ts", "import { Missing } from './lib';\n"),
+                ("b.ts", "import { Present, Missing } from './lib';\n"),
+            ],
+            &["a.ts", "b.ts"],
+        );
+        for diags in &per_importer {
+            assert_eq!(diags.len(), 1, "{diags:?}");
+            assert!(diags[0].message.contains("`Missing`"), "{diags:?}");
+        }
+    }
+
+    #[test]
+    fn memo_skips_generated_target_for_every_importer() {
+        let dir = TempDir::new().unwrap();
+        let per_importer = run_importers_on_one_project(
+            dir.path(),
+            &[
+                ("lib.ts", "// @generated\nexport const Present = 1;\n"),
+                ("a.ts", "import { Missing } from './lib';\n"),
+                ("b.ts", "import { Missing } from './lib';\n"),
+            ],
+            &["a.ts", "b.ts"],
+        );
+        assert!(per_importer.iter().all(Vec::is_empty), "{per_importer:?}");
+    }
+
+    /// A long-lived process (`comply lsp`) builds a new `ProjectCtx` after an
+    /// edit; the export set of the edited target must not survive from the
+    /// previous one.
+    #[test]
+    fn memo_is_project_scoped() {
+        let dir = TempDir::new().unwrap();
+        let importer = ("a.ts", "import { Alpha } from './lib';\n");
+        let before = run_importers_on_one_project(
+            dir.path(),
+            &[("lib.ts", "export const Alpha = 1;\n"), importer],
+            &["a.ts"],
+        );
+        let after = run_importers_on_one_project(
+            dir.path(),
+            &[("lib.ts", "export const Beta = 1;\n"), importer],
+            &["a.ts"],
+        );
+        assert!(before[0].is_empty(), "{before:?}");
+        assert_eq!(after[0].len(), 1, "{after:?}");
     }
 }
