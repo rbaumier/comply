@@ -505,6 +505,9 @@ fn run_config_action(action: &ConfigAction) -> Result<()> {
 /// in-process phase dominates a given run before touching optimization.
 /// All fields default to `Duration::ZERO` so unused phases (e.g. no Rust
 /// files → clippy unused) render as `0ms`.
+/// Phases overlap, so the breakdown is not additive.
+/// `clippy` and `cargo_shear` start before the prepass.
+/// Their durations include the `--version` probe.
 #[derive(Default, Debug)]
 struct Timings {
     discovery: Duration,
@@ -912,199 +915,200 @@ fn collect_all_diagnostics(
     } else {
         discovered_refs.clone()
     };
-    let t_prepass = Instant::now();
-    // One canonicalize per spelled path, shared by the linted/reference split,
-    // the import index and the cache keys.
-    let canonical = if is_partial {
-        let union: Vec<&SourceFile> = index_refs.iter().chain(&discovered_refs).copied().collect();
-        cross_file_cache::canonicalize_all(&union)
-    } else {
-        cross_file_cache::canonicalize_all(&index_refs)
-    };
-    let linted: Vec<std::path::PathBuf> = if is_partial {
-        discovered
+    // clippy and cargo-shear read only the `.rs` files and config.
+    // They run beside the prepass, the index and the engines.
+    std::thread::scope(|scope| {
+        let rust_backends = (!by_lang.rs.is_empty())
+            .then(|| RustBackends::spawn(scope, &by_lang.rs, config, is_partial));
+        let t_prepass = Instant::now();
+        // One canonicalize per spelled path, shared by the linted/reference split,
+        // the import index and the cache keys.
+        let canonical = if is_partial {
+            let union: Vec<&SourceFile> =
+                index_refs.iter().chain(&discovered_refs).copied().collect();
+            cross_file_cache::canonicalize_all(&union)
+        } else {
+            cross_file_cache::canonicalize_all(&index_refs)
+        };
+        let linted: Vec<std::path::PathBuf> = if is_partial {
+            discovered
+                .iter()
+                .filter_map(|f| canonical.get(&f.path).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Unscanned project files: cross-file rules compare scanned code against them.
+        let linted_set: FxHashSet<&std::path::Path> = linted.iter().map(|p| p.as_path()).collect();
+        let reference: Vec<&SourceFile> = full_project_files
             .iter()
-            .filter_map(|f| canonical.get(&f.path).cloned())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    // Unscanned project files: cross-file rules compare scanned code against them.
-    let linted_set: FxHashSet<&std::path::Path> = linted.iter().map(|p| p.as_path()).collect();
-    let reference: Vec<&SourceFile> = full_project_files
-        .iter()
-        .filter(|f| {
-            canonical
-                .get(&f.path)
-                .is_none_or(|p| !linted_set.contains(p.as_path()))
-        })
-        .collect();
+            .filter(|f| {
+                canonical
+                    .get(&f.path)
+                    .is_none_or(|p| !linted_set.contains(p.as_path()))
+            })
+            .collect();
 
-    // Only partial scans re-read the same unchanged files.
-    let cache_dir = project_root
-        .as_deref()
-        .and_then(cross_file_cache::CacheDir::for_project);
-    let clones_enabled =
-        index_refs.len() >= 2 && !config.is_rule_globally_disabled(clone_detection::RULE_ID);
-    let dup_comments_enabled = index_refs.len() >= 2
-        && !config.is_rule_globally_disabled(comment_duplicate_detection::RULE_ID);
-    let func_dups_enabled = index_refs.len() >= 2
-        && !config.is_rule_globally_disabled(function_duplicate_detection::RULE_ID);
+        // Only partial scans re-read the same unchanged files.
+        let cache_dir = project_root
+            .as_deref()
+            .and_then(cross_file_cache::CacheDir::for_project);
+        let clones_enabled =
+            index_refs.len() >= 2 && !config.is_rule_globally_disabled(clone_detection::RULE_ID);
+        let dup_comments_enabled = index_refs.len() >= 2
+            && !config.is_rule_globally_disabled(comment_duplicate_detection::RULE_ID);
+        let func_dups_enabled = index_refs.len() >= 2
+            && !config.is_rule_globally_disabled(function_duplicate_detection::RULE_ID);
 
-    // Every project-wide pass reads and parses a file once, in one prepass.
-    let index_pass = crate::project::import_index::IndexPass::new(&index_refs);
-    let clones = clones_enabled.then(|| {
-        clone_detection::Pass::new(&discovered_refs, &reference, config, cache_dir.as_ref())
-    });
-    let dup_comments = dup_comments_enabled.then(|| {
-        comment_duplicate_detection::Pass::new(
-            &discovered_refs,
-            &reference,
-            config,
-            cache_dir.as_ref(),
-        )
-    });
-    let func_dups = func_dups_enabled.then(|| {
-        function_duplicate_detection::Pass::new(
-            &discovered_refs,
-            &reference,
-            config,
-            cache_dir.as_ref(),
-        )
-    });
-    let mut consumers: Vec<&dyn cross_file_cache::Consumer> = vec![&index_pass];
-    if let Some(pass) = &clones {
-        consumers.push(pass);
-    }
-    if let Some(pass) = &dup_comments {
-        consumers.push(pass);
-    }
-    if let Some(pass) = &func_dups {
-        consumers.push(pass);
-    }
-    cross_file_cache::prepass(&consumers, &canonical);
-    timings.prepass = t_prepass.elapsed();
-
-    // The duplicate passes need no import index: their tails run beside the
-    // index build and the language engines. The engine arm owns the project
-    // and returns it so it escapes for the post-filtering passes below.
-    let engine_work =
-        || -> Result<(std::sync::Arc<crate::project::ProjectCtx>, Vec<Diagnostic>)> {
-            let t_index = Instant::now();
-            let index = index_pass.finish(&canonical);
-            let project = std::sync::Arc::new(crate::project::ProjectCtx::load_with_index(
-                &index_refs,
+        // Every project-wide pass reads and parses a file once, in one prepass.
+        let index_pass = crate::project::import_index::IndexPass::new(&index_refs);
+        let clones = clones_enabled.then(|| {
+            clone_detection::Pass::new(&discovered_refs, &reference, config, cache_dir.as_ref())
+        });
+        let dup_comments = dup_comments_enabled.then(|| {
+            comment_duplicate_detection::Pass::new(
+                &discovered_refs,
+                &reference,
                 config,
-                index,
-            ));
-            timings.project_index = t_index.elapsed();
+                cache_dir.as_ref(),
+            )
+        });
+        let func_dups = func_dups_enabled.then(|| {
+            function_duplicate_detection::Pass::new(
+                &discovered_refs,
+                &reference,
+                config,
+                cache_dir.as_ref(),
+            )
+        });
+        let mut consumers: Vec<&dyn cross_file_cache::Consumer> = vec![&index_pass];
+        if let Some(pass) = &clones {
+            consumers.push(pass);
+        }
+        if let Some(pass) = &dup_comments {
+            consumers.push(pass);
+        }
+        if let Some(pass) = &func_dups {
+            consumers.push(pass);
+        }
+        cross_file_cache::prepass(&consumers, &canonical);
+        timings.prepass = t_prepass.elapsed();
 
-            if is_partial {
-                project.set_linted_paths(linted.clone());
-            }
+        // The duplicate passes need no import index: their tails run beside the
+        // index build and the language engines. The engine arm owns the project
+        // and returns it so it escapes for the post-filtering passes below.
+        let engine_work =
+            || -> Result<(std::sync::Arc<crate::project::ProjectCtx>, Vec<Diagnostic>)> {
+                let t_index = Instant::now();
+                let index = index_pass.finish(&canonical);
+                let project = std::sync::Arc::new(crate::project::ProjectCtx::load_with_index(
+                    &index_refs,
+                    config,
+                    index,
+                ));
+                timings.project_index = t_index.elapsed();
 
-            let mut diags = Vec::with_capacity(discovered.len());
-            if !by_lang.ts.is_empty() {
-                diags.extend(lint_typescript(
-                    &by_lang.ts,
-                    config,
-                    &project,
-                    timings,
-                    type_aware,
-                )?);
-            }
-            if !by_lang.rs.is_empty() {
-                diags.extend(lint_rust(
-                    &by_lang.rs,
-                    config,
-                    &project,
-                    timings,
-                    is_partial,
-                )?);
-            }
-            if !by_lang.vue.is_empty() {
-                let t = Instant::now();
-                let vue_diags =
-                    engine::lint_files_with_project(&by_lang.vue, config, &project, None)?;
-                timings.engine_vue = t.elapsed();
-                diags.extend(vue_diags);
-            }
-            if !by_lang.json.is_empty() {
-                diags.extend(engine::lint_files_with_project(
-                    &by_lang.json,
-                    config,
-                    &project,
-                    None,
-                )?);
-            }
-            // Text/tree-sitter-only languages share the same engine entry point as
-            // vue/json; the engine picks each rule by its declared `Language`. Each
-            // bucket stays behind `is_empty()` so a project without these file types
-            // pays nothing.
-            for bucket in [
-                &by_lang.toml,
-                &by_lang.css,
-                &by_lang.yaml,
-                &by_lang.dockerfile,
-                &by_lang.sql,
-                &by_lang.nginx,
-            ] {
-                if !bucket.is_empty() {
-                    diags.extend(engine::lint_files_with_project(
-                        bucket, config, &project, None,
+                if is_partial {
+                    project.set_linted_paths(linted.clone());
+                }
+
+                let mut diags = Vec::with_capacity(discovered.len());
+                if !by_lang.ts.is_empty() {
+                    diags.extend(lint_typescript(
+                        &by_lang.ts,
+                        config,
+                        &project,
+                        timings,
+                        type_aware,
                     )?);
                 }
-            }
-            Ok((project, diags))
+                if let Some(backends) = rust_backends {
+                    diags.extend(lint_rust(&by_lang.rs, config, &project, timings, backends)?);
+                }
+                if !by_lang.vue.is_empty() {
+                    let t = Instant::now();
+                    let vue_diags =
+                        engine::lint_files_with_project(&by_lang.vue, config, &project, None)?;
+                    timings.engine_vue = t.elapsed();
+                    diags.extend(vue_diags);
+                }
+                if !by_lang.json.is_empty() {
+                    diags.extend(engine::lint_files_with_project(
+                        &by_lang.json,
+                        config,
+                        &project,
+                        None,
+                    )?);
+                }
+                // Text/tree-sitter-only languages share the same engine entry point as
+                // vue/json; the engine picks each rule by its declared `Language`. Each
+                // bucket stays behind `is_empty()` so a project without these file types
+                // pays nothing.
+                for bucket in [
+                    &by_lang.toml,
+                    &by_lang.css,
+                    &by_lang.yaml,
+                    &by_lang.dockerfile,
+                    &by_lang.sql,
+                    &by_lang.nginx,
+                ] {
+                    if !bucket.is_empty() {
+                        diags.extend(engine::lint_files_with_project(
+                            bucket, config, &project, None,
+                        )?);
+                    }
+                }
+                Ok((project, diags))
+            };
+        let clones_work = || -> (Vec<Diagnostic>, std::time::Duration) {
+            let t = Instant::now();
+            let diags = clones
+                .map(clone_detection::Pass::finish)
+                .unwrap_or_default();
+            (diags, t.elapsed())
         };
-    let clones_work = || -> (Vec<Diagnostic>, std::time::Duration) {
-        let t = Instant::now();
-        let diags = clones
-            .map(clone_detection::Pass::finish)
-            .unwrap_or_default();
-        (diags, t.elapsed())
-    };
-    let dup_comments_work = || -> Vec<Diagnostic> {
-        dup_comments
-            .map(comment_duplicate_detection::Pass::finish)
-            .unwrap_or_default()
-    };
-    let func_dups_work = || -> Vec<Diagnostic> {
-        func_dups
-            .map(function_duplicate_detection::Pass::finish)
-            .unwrap_or_default()
-    };
+        let dup_comments_work = || -> Vec<Diagnostic> {
+            dup_comments
+                .map(comment_duplicate_detection::Pass::finish)
+                .unwrap_or_default()
+        };
+        let func_dups_work = || -> Vec<Diagnostic> {
+            func_dups
+                .map(function_duplicate_detection::Pass::finish)
+                .unwrap_or_default()
+        };
 
-    let (engine_res, ((clone_diags, clones_elapsed), (dup_diags, func_dup_diags))) =
-        rayon::join(engine_work, || {
-            rayon::join(clones_work, || {
-                rayon::join(dup_comments_work, func_dups_work)
-            })
-        });
-    let (project, engine_diags) = engine_res?;
-    diagnostics.extend(engine_diags);
-    let scanned: FxHashSet<&std::path::Path> =
-        discovered.iter().map(|f| f.path.as_path()).collect();
-    diagnostics.extend(
-        clone_diags
-            .into_iter()
-            .chain(dup_diags)
-            .chain(func_dup_diags)
-            .filter(|d| scanned.contains(&*d.path)),
-    );
-    timings.clones = clones_elapsed;
+        let (engine_res, ((clone_diags, clones_elapsed), (dup_diags, func_dup_diags))) =
+            rayon::join(engine_work, || {
+                rayon::join(clones_work, || {
+                    rayon::join(dup_comments_work, func_dups_work)
+                })
+            });
+        let (project, engine_diags) = engine_res?;
+        diagnostics.extend(engine_diags);
+        let scanned: FxHashSet<&std::path::Path> =
+            discovered.iter().map(|f| f.path.as_path()).collect();
+        diagnostics.extend(
+            clone_diags
+                .into_iter()
+                .chain(dup_diags)
+                .chain(func_dup_diags)
+                .filter(|d| scanned.contains(&*d.path)),
+        );
+        timings.clones = clones_elapsed;
 
-    if project.has_framework("drizzle") {
-        diagnostics.retain(|d| {
-            !(d.rule_id.as_ref() == "oxc/no-barrel-file"
-                && d.path.file_name().is_some_and(|n| n == "schema.ts"))
-        });
-    }
+        if project.has_framework("drizzle") {
+            diagnostics.retain(|d| {
+                !(d.rule_id.as_ref() == "oxc/no-barrel-file"
+                    && d.path.file_name().is_some_and(|n| n == "schema.ts"))
+            });
+        }
 
-    diagnostics.retain(|d| !is_exempt_barrel_entry_point(d, &project));
+        diagnostics.retain(|d| !is_exempt_barrel_entry_point(d, &project));
 
-    let clean_files = project.clean_files_snapshot();
-    Ok((diagnostics, clean_files))
+        let clean_files = project.clean_files_snapshot();
+        Ok((diagnostics, clean_files))
+    })
 }
 
 /// Drop subprocess diagnostics (oxlint, clippy) the user disabled: the
@@ -1133,6 +1137,63 @@ fn require_linter(
     })
 }
 
+/// One backend's diagnostics and the wall-clock it took.
+type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
+
+/// clippy and cargo-shear, each on its own thread.
+struct RustBackends<'scope> {
+    clippy: std::thread::ScopedJoinHandle<'scope, PhaseOut>,
+    shear: std::thread::ScopedJoinHandle<'scope, PhaseOut>,
+}
+
+impl<'scope> RustBackends<'scope> {
+    /// Start both subprocess backends.
+    /// A missing linter refuses the run: it would under-report.
+    /// OS threads: a rayon worker blocked on `cargo` slows the prepass.
+    fn spawn(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        rs_files: &'scope [&'scope SourceFile],
+        config: &'scope Config,
+        is_partial: bool,
+    ) -> Self {
+        let clippy = scope.spawn(move || {
+            let t = Instant::now();
+            let run = || -> Result<Vec<Diagnostic>> {
+                require_linter(
+                    clippy::is_available(),
+                    "cargo clippy is required to lint Rust but was not found",
+                    "rustup component add clippy",
+                )?;
+                clippy::lint_files(rs_files, config, is_partial)
+            };
+            (run(), t.elapsed())
+        });
+        let shear = scope.spawn(move || {
+            let t = Instant::now();
+            let run = || -> Result<Vec<Diagnostic>> {
+                require_linter(
+                    cargo_shear::is_available(),
+                    "cargo shear is required to lint Rust but was not found",
+                    "cargo install cargo-shear",
+                )?;
+                cargo_shear::lint_files(rs_files)
+            };
+            (run(), t.elapsed())
+        });
+        Self { clippy, shear }
+    }
+
+    /// Wait for both backends, re-raising a backend thread's panic.
+    fn join(self) -> (PhaseOut, PhaseOut) {
+        let wait = |handle: std::thread::ScopedJoinHandle<'scope, PhaseOut>| {
+            handle
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+        };
+        (wait(self.clippy), wait(self.shear))
+    }
+}
+
 /// Lint Rust files via clippy subprocess + custom tree-sitter rules.
 /// The two passes are complementary: clippy catches type-aware lints
 /// and the standard library footguns; custom rules catch the architecture
@@ -1142,76 +1203,21 @@ fn lint_rust(
     config: &Config,
     project: &std::sync::Arc<crate::project::ProjectCtx>,
     timings: &mut Timings,
-    is_partial: bool,
+    backends: RustBackends<'_>,
 ) -> Result<Vec<Diagnostic>> {
-    // clippy and cargo-shear each back Rust rules; neither is
-    // optional, since a missing one would silently under-report. Refuse to run
-    // rather than report a false "clean".
-    require_linter(
-        clippy::is_available(),
-        "cargo clippy is required to lint Rust but was not found",
-        "rustup component add clippy",
-    )?;
-    require_linter(
-        cargo_shear::is_available(),
-        "cargo shear is required to lint Rust but was not found",
-        "cargo install cargo-shear",
-    )?;
+    let t = Instant::now();
+    let engine_res = engine::lint_files_with_project(rs_files, config, project, None);
+    timings.engine_rs = t.elapsed();
 
-    // All three phases below are independent: they read the same input
-    // slice but never mutate shared state and each spawns its own
-    // subprocess (clippy/shear) or runs a pure in-process AST
-    // walk (engine). Running them in parallel is a straightforward win.
-    //
-    // Caveat: clippy and shear both shell out to `cargo`, which grabs
-    // a file-based lock on `target/`. Under contention they partially
-    // serialize on that lock — benchmarks still show a meaningful gain
-    // because cargo-metadata parsing and I/O overlap between the two.
-    //
-    // Each closure measures its own wall-clock via `Instant::now()` and
-    // returns `(Result<Vec<Diagnostic>>, Duration)` so the main thread
-    // can feed phase durations back into `Timings` after the join.
-    type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
-
-    let clippy_phase = || -> PhaseOut {
-        let t = Instant::now();
-        (
-            clippy::lint_files(rs_files, config, is_partial),
-            t.elapsed(),
-        )
-    };
-    let shear_phase = || -> PhaseOut {
-        let t = Instant::now();
-        (cargo_shear::lint_files(rs_files), t.elapsed())
-    };
-    let project2 = std::sync::Arc::clone(project);
-    let engine_phase = || -> PhaseOut {
-        let t = Instant::now();
-        (
-            engine::lint_files_with_project(rs_files, config, &project2, None),
-            t.elapsed(),
-        )
-    };
-
-    // rayon::join(|| join(a, b), c) runs all three closures on rayon's
-    // worker pool in parallel when workers are available.
-    let ((clippy_out, shear_out), engine_out) =
-        rayon::join(|| rayon::join(clippy_phase, shear_phase), engine_phase);
-
-    let mut diagnostics = Vec::new();
-
-    let (clippy_res, clippy_dur) = clippy_out;
+    // The backends started before the prepass.
+    let ((clippy_res, clippy_dur), (shear_res, shear_dur)) = backends.join();
     timings.clippy = clippy_dur;
-    diagnostics.extend(clippy_res?);
-
-    let (shear_res, shear_dur) = shear_out;
     timings.cargo_shear = shear_dur;
+
+    // A missing clippy is reported before a missing cargo-shear.
+    let mut diagnostics = clippy_res?;
     diagnostics.extend(shear_res?);
-
-    let (engine_res, engine_dur) = engine_out;
-    timings.engine_rs = engine_dur;
     diagnostics.extend(engine_res?);
-
     Ok(diagnostics)
 }
 
@@ -1270,8 +1276,6 @@ fn lint_typescript(
     let backend = type_aware
         .then(|| oxlint::resolve_backend(&start, path_env.as_deref()))
         .transpose()?;
-
-    type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
 
     let project2 = std::sync::Arc::clone(project);
     let oxlint_phase = || -> PhaseOut {

@@ -268,9 +268,9 @@ fn jobs_caps_oxlint_fix_issue_8702() {
     }
 }
 
+/// A one-crate Cargo project with a single `src/lib.rs`.
 #[cfg(unix)]
-#[test]
-fn jobs_caps_cargo_clippy_issue_8702() {
+fn one_crate_fixture() -> TempDir {
     let krate = TempDir::new().unwrap();
     std::fs::write(
         krate.path().join("Cargo.toml"),
@@ -283,6 +283,13 @@ fn jobs_caps_cargo_clippy_issue_8702() {
         "pub fn one() -> u8 {\n    1\n}\n",
     )
     .unwrap();
+    krate
+}
+
+#[cfg(unix)]
+#[test]
+fn jobs_caps_cargo_clippy_issue_8702() {
+    let krate = one_crate_fixture();
 
     let (_bin, log, path) = path_shim(
         "cargo",
@@ -303,6 +310,46 @@ fn jobs_caps_cargo_clippy_issue_8702() {
         .find(|l| l.starts_with("clippy "))
         .unwrap_or_else(|| panic!("no cargo clippy call:\n{argv}"));
     assert!(clippy.ends_with("CARGO_BUILD_JOBS=2"), "{clippy}");
+}
+
+/// A failed clippy probe refuses the run.
+/// No diagnostic reaches stdout.
+#[cfg(unix)]
+#[test]
+fn missing_clippy_refuses_the_run() {
+    let krate = one_crate_fixture();
+    let (_bin, _log, path) = path_shim(
+        "cargo",
+        "case \" $* \" in *' clippy --version '*) exit 1;; *' --version '*) echo 'cargo 1.90.0'; exit 0;; esac\n",
+    );
+
+    common::comply()
+        .env("PATH", path)
+        .arg(krate.path())
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("rustup component add clippy"));
+}
+
+/// With both clippy and cargo-shear missing, the clippy error wins.
+#[cfg(unix)]
+#[test]
+fn missing_clippy_and_shear_reports_clippy() {
+    let krate = one_crate_fixture();
+    let (_bin, _log, path) = path_shim(
+        "cargo",
+        "case \" $* \" in *' clippy --version '*|*' shear --version '*) exit 1;; esac\n",
+    );
+
+    common::comply()
+        .env("PATH", path)
+        .arg(krate.path())
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("rustup component add clippy"))
+        .stderr(predicate::str::contains("cargo-shear").not());
 }
 
 /// A TS project linking a local `tsrs-lint` 7.1.0-rc.4.
