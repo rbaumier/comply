@@ -1,94 +1,36 @@
 //! cyclomatic-complexity OXC backend — flag functions with complexity > threshold.
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::oxc_helpers::byte_offset_to_line_col;
-use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
+use crate::oxc_helpers::{CyclomaticComplexity, byte_offset_to_line_col};
+use crate::rules::backend::{AstKind, CheckCtx, OxcCheck};
 use std::sync::Arc;
 
 pub struct Check;
 
 impl OxcCheck for Check {
-    fn interested_kinds(&self) -> &'static [AstType] {
-        &[AstType::Function, AstType::ArrowFunctionExpression]
-    }
-
-    fn run<'a>(
+    fn run_on_semantic<'a>(
         &self,
-        node: &oxc_semantic::AstNode<'a>,
-        ctx: &CheckCtx,
         semantic: &'a oxc_semantic::Semantic<'a>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        let (span_start, func_span, name) = match node.kind() {
-            AstKind::Function(func) => {
-                let name = func
-                    .id
-                    .as_ref()
-                    .map(|id| id.name.as_str())
-                    .unwrap_or("<anonymous>");
-                if func.body.is_none() {
-                    return;
-                }
-                (func.span.start, func.span, name)
-            }
-            AstKind::ArrowFunctionExpression(arrow) => {
-                if arrow.expression {
-                    return;
-                }
-                (arrow.span.start, arrow.span, "<anonymous>")
-            }
-            _ => return,
-        };
-
+        ctx: &CheckCtx,
+    ) -> Vec<Diagnostic> {
+        let complexity_of = CyclomaticComplexity::of_file(semantic);
         let threshold = ctx.config.threshold("cyclomatic-complexity", "max", ctx.lang);
-
-        // Count branching nodes that belong directly to this function
-        // (not to nested functions). Walk all semantic nodes whose span is
-        // within ours and check ancestry.
-        let mut complexity = 1usize;
-        let nodes = semantic.nodes();
-        for snode in nodes.iter() {
-            // Quick span containment check
-            let kind = snode.kind();
-            let child_span = match kind {
-                AstKind::IfStatement(s) => s.span,
-                AstKind::ForStatement(s) => s.span,
-                AstKind::ForInStatement(s) => s.span,
-                AstKind::ForOfStatement(s) => s.span,
-                AstKind::WhileStatement(s) => s.span,
-                AstKind::DoWhileStatement(s) => s.span,
-                AstKind::CatchClause(s) => s.span,
-                AstKind::SwitchStatement(s) => s.span,
-                AstKind::ConditionalExpression(s) => s.span,
-                AstKind::LogicalExpression(s) => s.span,
+        let mut diagnostics = Vec::new();
+        for node in semantic.nodes().iter() {
+            let (span_start, name) = match node.kind() {
+                AstKind::Function(func) if func.body.is_some() => (
+                    func.span.start,
+                    func.id.as_ref().map_or("<anonymous>", |id| id.name.as_str()),
+                ),
+                AstKind::ArrowFunctionExpression(arrow) if !arrow.expression => {
+                    (arrow.span.start, "<anonymous>")
+                }
                 _ => continue,
             };
-
-            // Must be inside our function
-            if child_span.start < func_span.start || child_span.end > func_span.end {
+            let complexity = complexity_of.of(node.id());
+            if complexity <= threshold {
                 continue;
             }
-
-            // For LogicalExpression, only count &&, ||, ??
-            if let AstKind::LogicalExpression(log) = kind {
-                use oxc_ast::ast::LogicalOperator;
-                if !matches!(
-                    log.operator,
-                    LogicalOperator::And | LogicalOperator::Or | LogicalOperator::Coalesce
-                ) {
-                    continue;
-                }
-            }
-
-            // Check this node's nearest enclosing function is our node
-            if nearest_function_span(snode.id(), nodes) != Some(func_span) {
-                continue;
-            }
-
-            complexity += 1;
-        }
-
-        if complexity > threshold {
             let (line, column) = byte_offset_to_line_col(ctx.source, span_start as usize);
             diagnostics.push(Diagnostic {
                 path: Arc::clone(&ctx.path_arc),
@@ -102,22 +44,8 @@ impl OxcCheck for Check {
                 span: None,
             });
         }
+        diagnostics
     }
-}
-
-/// Walk up ancestors to find the nearest enclosing function's span.
-fn nearest_function_span(
-    node_id: oxc_semantic::NodeId,
-    nodes: &oxc_semantic::AstNodes,
-) -> Option<oxc_span::Span> {
-    for kind in nodes.ancestor_kinds(node_id).skip(1) {
-        match kind {
-            AstKind::Function(f) => return Some(f.span),
-            AstKind::ArrowFunctionExpression(a) => return Some(a.span),
-            _ => {}
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -139,10 +67,68 @@ impl crate::rules::test_helpers::RunRule for Check {
 mod tests {
     use super::*;
     
-    // The cyclomatic-complexity behaviour itself is exercised by the
-    // tree-sitter test module (see `typescript.rs`). The OXC-backend tests
-    // below focus on the diagnostic line landing on the actual function
-    // declaration, since comply-ignore suppression is keyed by line.
+    // Behaviour tests (nesting, arrows, methods, `??`, threshold) come
+    // first; the comply-ignore tests check that the diagnostic line lands on
+    // the function declaration, since suppression is keyed by line.
+
+    /// `n` sequential `if (x > k) {}` lines.
+    fn ifs(n: usize) -> String {
+        (0..n).map(|k| format!("  if (x > {k}) {{}}\n")).collect()
+    }
+
+    fn run_on(src: &str) -> Vec<Diagnostic> {
+        crate::rules::test_helpers::run_rule(&Check, src, "t.ts")
+    }
+
+    #[test]
+    fn nested_function_counted_separately() {
+        let src = format!(
+            "function outer(x) {{\n{}  function inner(x) {{\n{}  }}\n}}\n",
+            ifs(3),
+            ifs(15)
+        );
+        let diags = run_on(&src);
+        assert_eq!(diags.len(), 1, "{diags:#?}");
+        assert!(diags[0].message.contains("`inner`") && diags[0].message.contains("16"));
+    }
+
+    #[test]
+    fn expression_arrow_decisions_do_not_count_for_parent() {
+        let arrows: String =
+            (0..15).map(|k| format!("  const f{k} = (y) => y ? {k} : 0;\n")).collect();
+        assert!(run_on(&format!("function host(x) {{\n{arrows}}}\n")).is_empty());
+    }
+
+    #[test]
+    fn methods_are_reported_anonymous() {
+        let src = format!(
+            "class C {{\n  m(x) {{\n{0}  }}\n}}\nconst o = {{\n  m(x) {{\n{0}  }},\n}};\n",
+            ifs(15)
+        );
+        let diags = run_on(&src);
+        assert_eq!(diags.len(), 2, "{diags:#?}");
+        assert!(diags.iter().all(|d| d.message.contains("`<anonymous>`")));
+    }
+
+    #[test]
+    fn nullish_coalescing_counts() {
+        let chain: String = (0..15).map(|k| format!("a{k} ?? ")).collect();
+        let diags = run_on(&format!("function f() {{\n  return {chain}0;\n}}\n"));
+        assert_eq!(diags.len(), 1, "{diags:#?}");
+        assert!(diags[0].message.contains("16"));
+    }
+
+    #[test]
+    fn max_zero_flags_branchless_function() {
+        let diags = crate::rules::test_helpers::run_oxc_rule_with_toml(
+            &Check,
+            "function f() {\n  return 1;\n}\n",
+            "t.ts",
+            "[rules.cyclomatic-complexity]\nmax = 0\n",
+        );
+        assert_eq!(diags.len(), 1, "{diags:#?}");
+        assert!(diags[0].message.contains("of 1 (max: 0)"));
+    }
 
     // 16 if-branches → cyclomatic complexity 17 (threshold 15)
     const SIXTEEN_IF_BODY: &str = "    if (intent.kind === 'a') return 1;\n    \
