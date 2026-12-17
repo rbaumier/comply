@@ -14,34 +14,43 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
 use crate::rules::rust_helpers::doc_section_heading_span;
-use crate::rules::walker::collect_nodes_of_kinds;
 
 #[derive(Debug)]
 pub struct Check;
 
 impl AstCheck for Check {
-    fn check(&self, ctx: &CheckCtx, tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
-        let source = ctx.source.as_bytes();
-        let mut diagnostics = Vec::new();
-        for node in collect_nodes_of_kinds(tree, &["line_comment", "block_comment"]) {
-            let Ok(text) = node.utf8_text(source) else {
-                continue;
-            };
-            let Some((offset, length)) = doc_section_heading_span(text, "Errors") else {
-                continue;
-            };
-            diagnostics.push(Diagnostic::at_offset(
-                ctx.path,
-                ctx.source,
-                (node.start_byte() + offset, length),
-                super::META.id,
-                "`# Errors` restates the signature. The `Result` says the call can \
-                 fail and the error type says how — delete the section."
-                    .into(),
-                Severity::Error,
-            ));
-        }
-        diagnostics
+    fn interested_kinds(&self) -> Option<&'static [&'static str]> {
+        Some(&["line_comment", "block_comment"])
+    }
+
+    /// A heading is the literal word `Errors`, so a file without it has none.
+    fn prefilter(&self) -> Option<&'static [&'static str]> {
+        Some(&["Errors"])
+    }
+
+    fn visit_node(
+        &self,
+        node: tree_sitter::Node,
+        ctx: &CheckCtx,
+        _state: Option<&mut dyn std::any::Any>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let Ok(text) = node.utf8_text(ctx.source.as_bytes()) else {
+            return;
+        };
+        let Some((offset, length)) = doc_section_heading_span(text, "Errors") else {
+            return;
+        };
+        diagnostics.push(Diagnostic::at_offset(
+            ctx.path,
+            ctx.source,
+            (node.start_byte() + offset, length),
+            super::META.id,
+            "`# Errors` restates the signature. The `Result` says the call can \
+             fail and the error type says how — delete the section."
+                .into(),
+            Severity::Error,
+        ));
     }
 }
 
@@ -133,6 +142,27 @@ pub unsafe fn drive() {}
     fn allows_a_plain_comment_shaped_like_a_heading() {
         let src = "// # Errors\nfn f() {}";
         assert!(run(src).is_empty());
+    }
+
+    #[test]
+    fn flags_an_errors_section_on_an_item_nested_in_modules() {
+        let src = "\
+mod outer {
+    mod inner {
+        impl Driver {
+            /// Drive the call.
+            ///
+            /// # Errors
+            ///
+            /// Anything.
+            pub fn drive(&self) -> Result<(), CoreError> { Ok(()) }
+        }
+    }
+}
+";
+        let diags = run(src);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].line, 6);
     }
 
     #[test]

@@ -20,6 +20,12 @@ thread_local! {
     /// output-identical to calling `canonicalize` directly.
     static CANON_CACHE: RefCell<FxHashMap<PathBuf, PathBuf>> =
         RefCell::new(FxHashMap::default());
+
+    /// Per-thread memo of compiled globs, keyed by pattern. Compiling a glob
+    /// builds a regex DFA (tens of microseconds); callers pass the same
+    /// configured patterns for every file of a run. `None` = malformed pattern.
+    static GLOB_CACHE: RefCell<FxHashMap<String, Option<globset::GlobMatcher>>> =
+        RefCell::new(FxHashMap::default());
 }
 
 /// `std::fs::canonicalize(p)` with a per-thread memo, falling back to `p`
@@ -44,10 +50,14 @@ fn canonicalize_cached(p: &Path) -> PathBuf {
 /// list matches nothing, which is what turns a glob-configured rule off.
 pub fn matches_any_glob(candidate: impl AsRef<Path>, patterns: &[String]) -> bool {
     let candidate = candidate.as_ref();
-    patterns.iter().any(|pattern| {
-        globset::Glob::new(pattern)
-            .ok()
-            .is_some_and(|glob| glob.compile_matcher().is_match(candidate))
+    GLOB_CACHE.with_borrow_mut(|cache| {
+        patterns.iter().any(|pattern| {
+            if !cache.contains_key(pattern) {
+                let matcher = globset::Glob::new(pattern).ok().map(|glob| glob.compile_matcher());
+                cache.insert(pattern.clone(), matcher);
+            }
+            cache[pattern].as_ref().is_some_and(|matcher| matcher.is_match(candidate))
+        })
     })
 }
 
@@ -1818,6 +1828,40 @@ pub fn is_framework_entry_point(path: &Path, project: &ProjectCtx) -> bool {
 mod aux_path_tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn globs(patterns: &[&str]) -> Vec<String> {
+        patterns.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[test]
+    fn glob_match_is_stable_across_repeated_calls() {
+        let domain = globs(&["**/domain/**"]);
+        for _ in 0..2 {
+            assert!(matches_any_glob("src/domain/order.rs", &domain));
+            assert!(!matches_any_glob("src/adapters/order.rs", &domain));
+        }
+    }
+
+    #[test]
+    fn malformed_glob_matches_nothing_on_every_call() {
+        let broken = globs(&["src/[unclosed"]);
+        for _ in 0..2 {
+            assert!(!matches_any_glob("src/[unclosed", &broken));
+        }
+        // A valid pattern after the malformed one in the same list still works.
+        assert!(matches_any_glob(
+            "src/main.rs",
+            &globs(&["src/[unclosed", "src/**"])
+        ));
+    }
+
+    #[test]
+    fn glob_lists_on_one_thread_do_not_leak_into_each_other() {
+        assert!(!matches_any_glob("src/main.rs", &globs(&["**/domain/**"])));
+        assert!(matches_any_glob("src/main.rs", &globs(&["src/**"])));
+        assert!(!matches_any_glob("src/main.rs", &globs(&["**/domain/**"])));
+        assert!(!matches_any_glob("src/main.rs", &[]));
+    }
 
     #[test]
     fn exact_config_basename_is_config_file() {
