@@ -300,7 +300,7 @@ const PRAGMA_LITERALS: &[&str] = &["use no memo", "use client", "use server", "u
 /// 2. the comment *trails* a string-literal pragma statement on the same line
 ///    (`"use no memo"; // …`): the source before its column is exactly such a
 ///    statement and nothing else.
-fn is_directive_or_pragma_comment(group: &CommentGroup, source: &str) -> bool {
+fn is_directive_or_pragma_comment(group: &CommentGroup<'_>, source: &str) -> bool {
     if crate::rules::comment_blocks::is_tool_directive(&group.stripped) {
         return true;
     }
@@ -555,117 +555,58 @@ struct CommentEntry {
 
 /// A logical comment block: either one `/* */` node or a run of consecutive
 /// `//` lines that share a start column.
-struct CommentGroup {
+struct CommentGroup<'t> {
     line: usize,
     column: usize,
     start_byte: usize,
     end_byte: usize,
     stripped: String,
-    /// Name of the declaration immediately documented by this block.
-    decl_name: Option<String>,
-    /// Name of the type owning the variant or member this block documents, if any.
-    decl_owner: Option<String>,
-    /// The API surface this declaration is a member of (see `ApiSurface`).
-    decl_surface: Option<ApiSurface>,
-    /// Name of the function/method whose body encloses this block, if any.
-    enclosing_decl_name: Option<String>,
+    /// The last line's comment node paired with the sibling it documents (see
+    /// `RawComment::documents`); the last line sits directly above the
+    /// declaration. Resolved to names by `documented_decl_name` only for a
+    /// group that survives the text filters.
+    documents: Option<(tree_sitter::Node<'t>, tree_sitter::Node<'t>)>,
+    /// The first line's enclosing function (see `RawComment::enclosing_fn`).
+    enclosing_fn: Option<tree_sitter::Node<'t>>,
     /// Any line of the block has its repetition forced by its enclosing
     /// construct (see `RawComment::cfg_conditional`).
     cfg_conditional: bool,
 }
 
-struct RawComment {
+struct RawComment<'t> {
+    node: tree_sitter::Node<'t>,
     start_byte: usize,
     end_byte: usize,
     row: usize,
     col: usize,
     is_line: bool,
-    /// Name of the declaration this comment immediately precedes, captured when
-    /// the comment is an outer doc-comment whose next sibling (skipping
-    /// attributes) is a named declaration.
-    decl_name: Option<String>,
-    /// Name of the type owning the variant or member this comment documents, if any.
-    decl_owner: Option<String>,
-    /// The API surface this declaration is a member of (see `ApiSurface`).
-    decl_surface: Option<ApiSurface>,
-    /// Name of the function/method whose body encloses this comment, captured by
-    /// walking up to the nearest `function_item` / `function_declaration` /
-    /// `method_definition` ancestor (see `enclosing_decl_name`).
-    enclosing_decl_name: Option<String>,
+    /// The comment's next named sibling, skipping attributes, decorators and
+    /// non-doc comments (see `is_skipped_before_decl`): the node a leading
+    /// comment may document. `None` when the comment is the last relevant node
+    /// of its block.
+    documents: Option<tree_sitter::Node<'t>>,
+    /// The nearest `function_item` / `function_declaration` /
+    /// `method_definition` ancestor (see `fn_name`).
+    enclosing_fn: Option<tree_sitter::Node<'t>>,
     /// The comment's repetition is forced by its enclosing construct, so it is
     /// skipped from duplicate detection. Two shapes:
     ///
-    /// 1. the documented item compiles only under a `#[cfg(...)]` predicate — the
-    ///    comment sits inside a `cfg_if!` macro arm or directly precedes a
-    ///    `#[cfg(...)]`-gated item, so the doc is necessarily identical across the
-    ///    mutually-exclusive branches that define the same item
-    ///    (see `is_cfg_conditional_comment`);
-    /// 2. the comment sits inside a `macro_rules!` body — a doc *template* stamped
-    ///    onto every item the macro expands, identical by construction and unable
-    ///    to be lifted into a canonical doc (see `is_in_macro_definition`).
+    /// 1. the documented item compiles only under a `#[cfg(...)]` predicate:
+    ///    the comment sits inside a `cfg_if!` macro arm (every arm is gated and
+    ///    at most one compiles), or its next non-comment named sibling is a
+    ///    `#[cfg(...)]` / `#[cfg_attr(...)]` attribute item (the doc belongs to
+    ///    a standalone cfg-gated item repeated across parallel gated
+    ///    definitions). An ordinary attribute (`#[derive]`, `#[inline]`) is not
+    ///    a conditional-compilation signal;
+    /// 2. the comment sits inside a `macro_rules!` body: a doc *template*
+    ///    stamped onto every item the macro expands, identical by construction
+    ///    across expansions and across an identical macro in a parallel module
+    ///    (nom's `character/streaming.rs` and `complete.rs` each define the same
+    ///    `ints!` macro). It must live inline in the macro arm, so the "keep
+    ///    one, cite the rest" remedy cannot apply.
     ///
     /// Either way the repetition is boilerplate, not copy-paste drift.
     cfg_conditional: bool,
-}
-
-/// True when a comment node documents an item that only compiles under a
-/// `#[cfg(...)]` predicate. Two mutually-exclusive shapes:
-///
-/// 1. an ancestor is a `cfg_if!` macro invocation — every arm is gated and at
-///    most one compiles, so an item's doc is repeated verbatim across arms;
-/// 2. the next sibling is a `#[cfg(...)]` attribute item — the doc belongs to a
-///    standalone cfg-gated item, repeated across the parallel gated definitions.
-///
-/// Only `cfg`/`cfg_attr` attributes count; an ordinary attribute (`#[derive]`,
-/// `#[inline]`) after a comment is not a conditional-compilation signal.
-fn is_cfg_conditional_comment(node: tree_sitter::Node, source: &[u8]) -> bool {
-    let mut ancestor = node.parent();
-    while let Some(n) = ancestor {
-        if n.kind() == "macro_invocation"
-            && n.child(0)
-                .filter(|c| c.kind() == "identifier")
-                .and_then(|c| c.utf8_text(source).ok())
-                == Some("cfg_if")
-        {
-            return true;
-        }
-        ancestor = n.parent();
-    }
-    next_named_sibling_is_cfg_attr(node, source)
-}
-
-/// True when a comment sits inside a `macro_rules!` definition body — any
-/// ancestor is a `macro_definition`. A doc-comment there is a documentation
-/// *template* stamped onto every item the macro expands, so it is necessarily
-/// identical across every expansion and across an identical macro in a parallel
-/// module (nom's `character/streaming.rs` and `complete.rs` each define the same
-/// `ints!` macro). It cannot be lifted into a canonical doc or pointed at from
-/// elsewhere — it must live inline in the macro arm — so the "keep one, cite the
-/// rest" remedy is structurally inapplicable and the repetition is not a smell.
-fn is_in_macro_definition(node: tree_sitter::Node) -> bool {
-    let mut ancestor = node.parent();
-    while let Some(n) = ancestor {
-        if n.kind() == "macro_definition" {
-            return true;
-        }
-        ancestor = n.parent();
-    }
-    false
-}
-
-/// The next named sibling, skipping further comments, is a `#[cfg(...)]` /
-/// `#[cfg_attr(...)]` attribute item. Walks past intervening comment lines so a
-/// multi-line doc run still sees the attribute that follows it.
-fn next_named_sibling_is_cfg_attr(node: tree_sitter::Node, source: &[u8]) -> bool {
-    let mut sib = node.next_named_sibling();
-    while let Some(n) = sib {
-        if is_comment_kind(n.kind()) {
-            sib = n.next_named_sibling();
-            continue;
-        }
-        return n.kind() == "attribute_item" && attribute_item_is_cfg(n, source);
-    }
-    false
 }
 
 /// An `attribute_item` whose attribute path is `cfg` or `cfg_attr`.
@@ -1251,6 +1192,11 @@ fn extract_entries(
             continue;
         }
         let prefix_key = prefix.join("\u{1}");
+        let documented = group
+            .documents
+            .map_or(DocumentedDecl::NOTHING, |(comment, sibling)| {
+                documented_decl_name(comment, sibling, source.as_bytes())
+            });
         let references = group
             .stripped
             .split_whitespace()
@@ -1265,10 +1211,12 @@ fn extract_entries(
             words,
             references,
             prefix_key,
-            decl_name: group.decl_name,
-            decl_owner: group.decl_owner,
-            decl_surface: group.decl_surface,
-            enclosing_decl_name: group.enclosing_decl_name,
+            decl_name: documented.name,
+            decl_owner: documented.owner,
+            decl_surface: documented.surface,
+            enclosing_decl_name: group
+                .enclosing_fn
+                .and_then(|f| fn_name(f, source.as_bytes())),
         });
     }
     entries
@@ -1394,14 +1342,9 @@ impl DocumentedDecl {
 /// the owning type's name when that declaration is an enum variant, a
 /// type/interface member, a Rust struct field, or a Rust trait-body item (an
 /// associated type or trait method, owned by its enclosing `trait`), plus the
-/// member block it belongs to. Looks at the
-/// comment's next named sibling, skipping attributes, decorators, and intervening
-/// non-doc comments (a `// @ts-expect-error` directive, or any plain `//` note) — such a
-/// line between a doc block and its declaration must not drop the attribution. A
-/// following *doc*-comment block is not skipped: it, not the block above it,
-/// documents the declaration.
-/// `DocumentedDecl::NOTHING` for free-floating comments (no following
-/// declaration) or declarations without a recognizable name.
+/// member block it belongs to. `sibling` is the comment's
+/// `RawComment::documents` node. `DocumentedDecl::NOTHING` when that node is
+/// not a declaration or has no recognizable name.
 ///
 /// A top-level declaration or enum variant is only documented by a *doc*-comment
 /// (`///`, `/**`, …) — a plain `//` above it is incidental prose, so a
@@ -1413,19 +1356,11 @@ impl DocumentedDecl {
 /// declaration); it lets the caller treat same-named members of *different* owners
 /// as parallel API surfaces while a botched copy-paste within one owner
 /// (impossible — member names are unique per owner) cannot slip through.
-fn documented_decl_name(comment: tree_sitter::Node, source: &[u8]) -> DocumentedDecl {
-    let Some(mut sibling) = comment.next_named_sibling() else {
-        return DocumentedDecl::NOTHING;
-    };
-    while matches!(sibling.kind(), "attribute_item" | "decorator")
-        || (is_comment_kind(sibling.kind())
-            && !is_doc_comment(&source[sibling.start_byte()..sibling.end_byte()]))
-    {
-        let Some(next) = sibling.next_named_sibling() else {
-            return DocumentedDecl::NOTHING;
-        };
-        sibling = next;
-    }
+fn documented_decl_name(
+    comment: tree_sitter::Node,
+    mut sibling: tree_sitter::Node,
+    source: &[u8],
+) -> DocumentedDecl {
     // A TS/JS `export function parse() {}` nests the `function_declaration` under
     // an `export_statement`, and `export declare function parse(): void` nests it
     // one level deeper still, under an `ambient_declaration`. Descend through both
@@ -1597,12 +1532,21 @@ fn enclosing_named_type(member: tree_sitter::Node, source: &[u8]) -> Option<Stri
     None
 }
 
-/// The name of the nearest function/method whose body encloses `comment`, found
-/// by walking up the ancestor chain to the first `function_item` (Rust),
-/// `function_declaration`, or `method_definition` (TS/JS) and reading its `name`
-/// field. `None` when no such ancestor exists — e.g. a top-level comment, or one
-/// inside a closure or class body with no named-function ancestor above it (a
-/// closure nested inside a named method still resolves to that method's name).
+/// Declaration kinds whose body makes them the `RawComment::enclosing_fn` of
+/// the comments inside it: `function_item` (Rust), `function_declaration` and
+/// `method_definition` (TS/JS).
+fn is_fn_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_item" | "function_declaration" | "method_definition"
+    )
+}
+
+/// The name of the function/method whose body encloses a comment, read from the
+/// `name` field of its `RawComment::enclosing_fn`. `None` for an unnamed one —
+/// the nearest function ancestor decides, even when it has no name. A closure
+/// nested inside a named method has no `is_fn_kind` node of its own, so it
+/// resolves to that method's name.
 ///
 /// A doc-comment that *precedes* a declaration is its sibling, not its
 /// descendant, so it is never enclosed by that declaration; this captures only
@@ -1611,66 +1555,148 @@ fn enclosing_named_type(member: tree_sitter::Node, source: &[u8]) -> Option<Stri
 /// per dialect package) describe the same algorithm step, so their identical
 /// wording is parallel documentation — the same parallelism the same-named
 /// declaration exemption grants doc-comments.
-fn enclosing_decl_name(comment: tree_sitter::Node, source: &[u8]) -> Option<String> {
-    let mut ancestor = comment.parent();
-    while let Some(n) = ancestor {
-        if matches!(
-            n.kind(),
-            "function_item" | "function_declaration" | "method_definition"
-        ) {
-            return n
-                .child_by_field_name("name")
-                .and_then(|name| name.utf8_text(source).ok())
-                .map(str::to_owned);
-        }
-        ancestor = n.parent();
-    }
-    None
+fn fn_name(f: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    f.child_by_field_name("name")
+        .and_then(|name| name.utf8_text(source).ok())
+        .map(str::to_owned)
 }
 
-fn collect_raw_comments(tree: &tree_sitter::Tree, source: &[u8]) -> Vec<RawComment> {
-    let mut out = Vec::new();
+/// A named node a leading comment looks past to find what it documents:
+/// attributes, decorators, and non-doc comments (a `// @ts-expect-error`
+/// directive, or any plain `//` note) — such a line between a doc block and its
+/// declaration must not drop the attribution. A *doc*-comment is not skipped:
+/// it, not the block above it, documents the declaration.
+fn is_skipped_before_decl(node: tree_sitter::Node, source: &[u8]) -> bool {
+    matches!(node.kind(), "attribute_item" | "decorator")
+        || (is_comment_kind(node.kind())
+            && !is_doc_comment(&source[node.start_byte()..node.end_byte()]))
+}
+
+/// A `cfg_if! { … }` macro invocation: every arm is `#[cfg]`-gated.
+fn is_cfg_if_invocation(node: tree_sitter::Node, source: &[u8]) -> bool {
+    node.kind() == "macro_invocation"
+        && node
+            .child(0)
+            .filter(|c| c.kind() == "identifier")
+            .and_then(|c| c.utf8_text(source).ok())
+            == Some("cfg_if")
+}
+
+/// Facts every node at one depth of the cursor walk inherits from its
+/// ancestors, pushed when the walk descends and popped when it climbs back.
+#[derive(Clone, Copy)]
+struct AncestorFacts<'t> {
+    /// The nearest `is_fn_kind` ancestor (see `RawComment::enclosing_fn`).
+    enclosing_fn: Option<tree_sitter::Node<'t>>,
+    /// An ancestor is a `macro_rules!` definition or a `cfg_if!` invocation,
+    /// so every comment below is `RawComment::cfg_conditional`.
+    in_template: bool,
+}
+
+/// Removes and returns the raw-comment index on top of a pending stack when it
+/// waits for a sibling at `depth`.
+fn pop_pending_at(pending: &mut Vec<(usize, usize)>, depth: usize) -> Option<usize> {
+    let &(d, raw_idx) = pending.last()?;
+    if d != depth {
+        return None;
+    }
+    pending.pop();
+    Some(raw_idx)
+}
+
+/// Every comment node of the tree in source order, with its ancestor and
+/// following-sibling facts.
+///
+/// One `TreeCursor` walk computes them all: `Node::parent` and
+/// `Node::next_named_sibling` re-descend from the root on every call, which a
+/// per-comment lookup pays several times over (quadratically on long `//`
+/// runs). Ancestor facts ride an `AncestorFacts` stack, one entry per depth.
+/// Sibling facts resolve when the walk reaches the sibling: each comment waits
+/// on two pending stacks keyed by depth, resolved by the next qualifying named
+/// node at the same depth and dropped, unresolved, when the walk leaves that
+/// depth (the comment is the last relevant node of its block). Both stacks stay
+/// depth-sorted because the walk leaves a deeper level before a shallower one.
+fn collect_raw_comments<'t>(tree: &'t tree_sitter::Tree, source: &[u8]) -> Vec<RawComment<'t>> {
+    let mut out: Vec<RawComment<'t>> = Vec::new();
     let mut cursor = tree.walk();
+    // `facts[depth - 1]` holds what every node at `depth` inherits.
+    let mut facts = vec![AncestorFacts {
+        enclosing_fn: None,
+        in_template: false,
+    }];
+    // Comments waiting for their next non-comment named sibling (cfg check).
+    let mut pending_cfg: Vec<(usize, usize)> = Vec::new();
+    // Comments waiting for their `RawComment::documents` sibling.
+    let mut pending_documents: Vec<(usize, usize)> = Vec::new();
     loop {
         let node = cursor.node();
-        if is_comment_kind(node.kind()) {
-            let start = node.start_byte();
-            let end = node.end_byte();
-            let is_line = source[start..end].starts_with(b"//");
-            let documented = documented_decl_name(node, source);
-            out.push(RawComment {
-                start_byte: start,
-                end_byte: end,
-                row: node.start_position().row,
-                col: node.start_position().column,
-                is_line,
-                decl_name: documented.name,
-                decl_owner: documented.owner,
-                decl_surface: documented.surface,
-                enclosing_decl_name: enclosing_decl_name(node, source),
-                // A doc-comment inside a `macro_rules!` body is a template that
-                // cannot be lifted out, so it is skipped through the same guard
-                // as conditionally-compiled docs (see `cfg_conditional`).
-                cfg_conditional: is_cfg_conditional_comment(node, source)
-                    || is_in_macro_definition(node),
-            });
+        let depth = facts.len();
+        let inherited = facts[depth - 1];
+        if node.is_named() {
+            let is_comment = is_comment_kind(node.kind());
+            if !is_comment && pending_cfg.last().is_some_and(|&(d, _)| d == depth) {
+                let is_cfg = node.kind() == "attribute_item" && attribute_item_is_cfg(node, source);
+                while let Some(raw_idx) = pop_pending_at(&mut pending_cfg, depth) {
+                    out[raw_idx].cfg_conditional |= is_cfg;
+                }
+            }
+            if pending_documents.last().is_some_and(|&(d, _)| d == depth)
+                && !is_skipped_before_decl(node, source)
+            {
+                while let Some(raw_idx) = pop_pending_at(&mut pending_documents, depth) {
+                    out[raw_idx].documents = Some(node);
+                }
+            }
+            if is_comment {
+                let start = node.start_byte();
+                let end = node.end_byte();
+                let position = node.start_position();
+                pending_cfg.push((depth, out.len()));
+                pending_documents.push((depth, out.len()));
+                out.push(RawComment {
+                    node,
+                    start_byte: start,
+                    end_byte: end,
+                    row: position.row,
+                    col: position.column,
+                    is_line: source[start..end].starts_with(b"//"),
+                    documents: None,
+                    enclosing_fn: inherited.enclosing_fn,
+                    cfg_conditional: inherited.in_template,
+                });
+            }
         }
         if cursor.goto_first_child() {
+            let kind = node.kind();
+            facts.push(AncestorFacts {
+                enclosing_fn: if is_fn_kind(kind) {
+                    Some(node)
+                } else {
+                    inherited.enclosing_fn
+                },
+                in_template: inherited.in_template
+                    || kind == "macro_definition"
+                    || is_cfg_if_invocation(node, source),
+            });
             continue;
         }
         loop {
             if cursor.goto_next_sibling() {
                 break;
             }
+            let depth = facts.len();
+            pending_cfg.truncate(pending_cfg.partition_point(|&(d, _)| d < depth));
+            pending_documents.truncate(pending_documents.partition_point(|&(d, _)| d < depth));
             if !cursor.goto_parent() {
                 out.sort_by_key(|c| c.start_byte);
                 return out;
             }
+            facts.pop();
         }
     }
 }
 
-fn merge_groups(raws: &[RawComment], source: &str) -> Vec<CommentGroup> {
+fn merge_groups<'t>(raws: &[RawComment<'t>], source: &str) -> Vec<CommentGroup<'t>> {
     let mut groups = Vec::new();
     let mut i = 0;
     while i < raws.len() {
@@ -1683,9 +1709,7 @@ fn merge_groups(raws: &[RawComment], source: &str) -> Vec<CommentGroup> {
             let mut end_byte = c.end_byte;
             // The documented declaration is attached to the last line of the
             // run (the one directly above the declaration).
-            let mut decl_name = c.decl_name.clone();
-            let mut decl_owner = c.decl_owner.clone();
-            let mut decl_surface = c.decl_surface.clone();
+            let mut documents = c.documents.map(|sibling| (c.node, sibling));
             let mut texts = vec![first_text.to_string()];
             let mut cfg_conditional = c.cfg_conditional;
             let mut j = i + 1;
@@ -1713,9 +1737,7 @@ fn merge_groups(raws: &[RawComment], source: &str) -> Vec<CommentGroup> {
                 cfg_conditional |= n.cfg_conditional;
                 last_row = n.row;
                 end_byte = n.end_byte;
-                decl_name = n.decl_name.clone();
-                decl_owner = n.decl_owner.clone();
-                decl_surface = n.decl_surface.clone();
+                documents = n.documents.map(|sibling| (n.node, sibling));
                 j += 1;
             }
             groups.push(CommentGroup {
@@ -1724,12 +1746,10 @@ fn merge_groups(raws: &[RawComment], source: &str) -> Vec<CommentGroup> {
                 start_byte: c.start_byte,
                 end_byte,
                 stripped: texts.join(" "),
-                decl_name,
-                decl_owner,
-                decl_surface,
+                documents,
                 // Every line of a contiguous `//` run shares one enclosing scope,
                 // so the first line's enclosing function names the whole block.
-                enclosing_decl_name: c.enclosing_decl_name.clone(),
+                enclosing_fn: c.enclosing_fn,
                 cfg_conditional,
             });
             i = j;
@@ -1740,10 +1760,8 @@ fn merge_groups(raws: &[RawComment], source: &str) -> Vec<CommentGroup> {
                 start_byte: c.start_byte,
                 end_byte: c.end_byte,
                 stripped: strip_block(&source[c.start_byte..c.end_byte]),
-                decl_name: c.decl_name.clone(),
-                decl_owner: c.decl_owner.clone(),
-                decl_surface: c.decl_surface.clone(),
-                enclosing_decl_name: c.enclosing_decl_name.clone(),
+                documents: c.documents.map(|sibling| (c.node, sibling)),
+                enclosing_fn: c.enclosing_fn,
                 cfg_conditional: c.cfg_conditional,
             });
             i += 1;
@@ -2319,19 +2337,145 @@ pub trait Input {
         );
     }
 
-    /// `documented_decl_name` of the first comment node in a parsed TypeScript
-    /// snippet — the direct seam the directive-comment skip lives on.
-    fn first_comment_decl_name(source: &str) -> Option<String> {
+    /// What each comment of a parsed snippet documents, in source order: the
+    /// `collect_raw_comments` walk followed by `documented_decl_name`, the
+    /// direct seam the sibling resolution and the directive-comment skip live on.
+    fn comment_facts(language: Language, source: &str) -> Vec<RawFacts> {
         let mut parser = Parser::new();
-        let tree = parse_with_grammar(&mut parser, Language::TypeScript, source.as_bytes())
-            .expect("typescript grammar parses");
-        let root = tree.root_node();
-        let mut cursor = root.walk();
-        let comment = root
-            .children(&mut cursor)
-            .find(|n| is_comment_kind(n.kind()))
-            .expect("snippet has a leading comment");
-        documented_decl_name(comment, source.as_bytes()).name
+        let tree = parse_with_grammar(&mut parser, language, source.as_bytes())
+            .expect("snippet grammar parses");
+        collect_raw_comments(&tree, source.as_bytes())
+            .into_iter()
+            .map(|raw| {
+                let documented = raw.documents.map_or(DocumentedDecl::NOTHING, |sibling| {
+                    documented_decl_name(raw.node, sibling, source.as_bytes())
+                });
+                RawFacts {
+                    decl_name: documented.name,
+                    decl_owner: documented.owner,
+                    enclosing_fn: raw.enclosing_fn.and_then(|f| fn_name(f, source.as_bytes())),
+                    cfg_conditional: raw.cfg_conditional,
+                }
+            })
+            .collect()
+    }
+
+    #[derive(Debug)]
+    struct RawFacts {
+        decl_name: Option<String>,
+        decl_owner: Option<String>,
+        enclosing_fn: Option<String>,
+        cfg_conditional: bool,
+    }
+
+    /// `documented_decl_name` of the first comment of a TypeScript snippet.
+    fn first_comment_decl_name(source: &str) -> Option<String> {
+        comment_facts(Language::TypeScript, source)
+            .into_iter()
+            .next()
+            .expect("snippet has a leading comment")
+            .decl_name
+    }
+
+    #[test]
+    fn trailing_doc_at_block_end_documents_nothing_outside_the_block() {
+        // The doc ending `a`'s body has no next sibling inside the block; it must
+        // not resolve to `b`, the next node the walk meets at the outer depth.
+        let facts = comment_facts(
+            Language::Rust,
+            "fn a() {\n    let x = 1;\n    /// trailing doc about the value above\n}\n/// doc for b\nfn b() {}\n",
+        );
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0].decl_name, None);
+        assert_eq!(facts[0].enclosing_fn.as_deref(), Some("a"));
+        assert_eq!(facts[1].decl_name.as_deref(), Some("b"));
+        assert_eq!(facts[1].enclosing_fn, None);
+    }
+
+    #[test]
+    fn jsdoc_resolves_through_a_decorator_to_the_method() {
+        let facts = comment_facts(
+            Language::TypeScript,
+            "class A {\n  /** Finds every record. */\n  @Get()\n  find() {}\n}\n",
+        );
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].decl_name.as_deref(), Some("find"));
+    }
+
+    #[test]
+    fn jsdoc_resolves_through_export_declare_wrappers() {
+        let name = first_comment_decl_name(
+            "/** Parses the input. */\nexport declare function parse(): void;\n",
+        );
+        assert_eq!(name.as_deref(), Some("parse"));
+    }
+
+    #[test]
+    fn comment_in_a_closure_inside_a_method_names_the_method() {
+        let facts = comment_facts(
+            Language::TypeScript,
+            "class S {\n  queryWithCache() {\n    return () => {\n      // step\n      return 1;\n    };\n  }\n}\n",
+        );
+        assert_eq!(facts[0].enclosing_fn.as_deref(), Some("queryWithCache"));
+    }
+
+    #[test]
+    fn same_comment_in_closures_of_same_named_methods_does_not_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = "export class S {\n  queryWithCache() {\n    return () => {\n      // Serve from the cache when the key is warm, otherwise run the query and store its rows for later.\n      return 1;\n    };\n  }\n}\n";
+        let a = write(&dir, "pg/session.ts", content);
+        let b = write(&dir, "mysql/session.ts", content);
+        assert!(run(&[&a, &b]).is_empty());
+    }
+
+    #[test]
+    fn doc_run_above_a_cfg_attribute_is_cfg_conditional_on_every_line() {
+        let facts = comment_facts(
+            Language::Rust,
+            "/// first line\n/// second line\n/// third line\n#[cfg(unix)]\npub fn f() {}\n",
+        );
+        assert_eq!(facts.len(), 3);
+        assert!(facts.iter().all(|f| f.cfg_conditional), "{facts:?}");
+    }
+
+    #[test]
+    fn doc_above_a_non_cfg_attribute_then_cfg_is_not_cfg_conditional() {
+        // Only the first non-comment sibling counts: `#[derive]` comes first.
+        let facts = comment_facts(
+            Language::Rust,
+            "/// doc\n#[derive(Debug)]\n#[cfg(unix)]\npub struct S;\n",
+        );
+        assert!(!facts[0].cfg_conditional);
+    }
+
+    #[test]
+    fn cfg_attribute_closing_an_inner_block_does_not_gate_an_outer_doc() {
+        // The doc ends `m`'s body; the `#[cfg]` after the block sits one depth
+        // up, where it gates only the outer comment.
+        let facts = comment_facts(
+            Language::Rust,
+            "mod m {\n    pub fn g() {}\n    /// trailing\n}\n// outer note\n#[cfg(unix)]\npub fn f() {}\n",
+        );
+        assert_eq!(facts.len(), 2);
+        assert!(!facts[0].cfg_conditional);
+        assert!(facts[1].cfg_conditional);
+    }
+
+    #[test]
+    fn plain_comment_run_above_a_member_documents_it_from_the_last_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let rust = "pub struct A {\n    // The retry budget shared with the upstream gateway so both sides\n    // stay aligned when one of them changes its own window size.\n    pub budget: u32,\n}\n";
+        let facts = comment_facts(Language::Rust, rust);
+        assert_eq!(facts[1].decl_name.as_deref(), Some("budget"));
+        assert_eq!(facts[1].decl_owner.as_deref(), Some("A"));
+        let ts = "interface A {\n  // The retry budget shared with the upstream gateway so both sides\n  // stay aligned when one of them changes its own window size.\n  budget: number;\n}\n";
+        let facts = comment_facts(Language::TypeScript, ts);
+        assert_eq!(facts[1].decl_name.as_deref(), Some("budget"));
+        assert_eq!(facts[1].decl_owner.as_deref(), Some("A"));
+        // Same member name under different owners: parallel API, not a copy.
+        let a = write(&dir, "a.ts", ts);
+        let b = write(&dir, "b.ts", &ts.replace("interface A", "interface B"));
+        assert!(run(&[&a, &b]).is_empty());
     }
 
     #[test]
