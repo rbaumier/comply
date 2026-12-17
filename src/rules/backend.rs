@@ -223,6 +223,13 @@ pub trait AstCheck: Send + Sync {
         None
     }
 
+    /// Same as `prefilter`, matched ASCII-case-insensitively — for keywords
+    /// the rule itself matches case-insensitively (SQL). A file passes when it
+    /// contains any literal of either list.
+    fn prefilter_ascii_case_insensitive(&self) -> Option<&'static [&'static str]> {
+        None
+    }
+
     // State must be 'static owned data — no Node<'tree> or &str into source.
     fn create_state(&self) -> Option<Box<dyn std::any::Any>> {
         None
@@ -403,6 +410,11 @@ mod backend_tests {
     #[test]
     fn ast_check_default_prefilter_is_none() {
         assert!(DefaultAst.prefilter().is_none());
+    }
+
+    #[test]
+    fn ast_check_default_prefilter_ascii_case_insensitive_is_none() {
+        assert!(DefaultAst.prefilter_ascii_case_insensitive().is_none());
     }
 
     #[test]

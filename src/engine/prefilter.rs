@@ -1,37 +1,76 @@
 //! Cheap pre-pass that checks whether a source file mentions any of the
 //! literal substrings a rule cares about.
 //!
-//! Rules opt in by overriding `prefilter()` on `AstCheck` / `TextCheck`.
-//! When the function returns `Some(&[...])`, the engine calls
+//! Rules opt in by overriding `prefilter()` on `AstCheck` / `TextCheck` /
+//! `OxcCheck`, or `prefilter_ascii_case_insensitive()` on `AstCheck` for
+//! keywords the rule matches case-insensitively (SQL). When either returns
+//! `Some(&[...])`, the engine calls
 //! [`source_matches_prefilter`] before invoking the rule's full traversal
 //! and skips the rule entirely on files where none of the literals appear.
 
 use memchr::memmem;
 
-/// Pre-built SIMD-accelerated searchers for a rule's prefilter literals.
-pub(super) type PrefilterFinders = Vec<memmem::Finder<'static>>;
+/// Pre-built searchers for a rule's prefilter literals: exact literals use
+/// SIMD `memmem` finders, ASCII-case-insensitive ones a `memchr2` scan.
+pub(super) struct PrefilterFinders {
+    exact: Vec<memmem::Finder<'static>>,
+    ascii_case_insensitive: &'static [&'static str],
+}
 
-/// Build `Finder` objects once from static literal slices.
-pub(super) fn build_finders(literals: &'static [&'static str]) -> PrefilterFinders {
-    literals
-        .iter()
-        .map(|lit| memmem::Finder::new(lit.as_bytes()))
-        .collect()
+/// Build the searchers once from a backend's static literal slices. `None`
+/// when the backend declares neither list (the rule always runs).
+pub(super) fn build_finders(
+    exact: Option<&'static [&'static str]>,
+    ascii_case_insensitive: Option<&'static [&'static str]>,
+) -> Option<PrefilterFinders> {
+    if exact.is_none() && ascii_case_insensitive.is_none() {
+        return None;
+    }
+    Some(PrefilterFinders {
+        exact: exact
+            .unwrap_or_default()
+            .iter()
+            .map(|lit| memmem::Finder::new(lit.as_bytes()))
+            .collect(),
+        ascii_case_insensitive: ascii_case_insensitive.unwrap_or_default(),
+    })
 }
 
 /// True if `source` contains at least one of the pre-built patterns.
 #[inline]
-pub(super) fn source_matches_prefilter(source: &str, finders: &[memmem::Finder]) -> bool {
+pub(super) fn source_matches_prefilter(source: &str, finders: &PrefilterFinders) -> bool {
     let haystack = source.as_bytes();
-    finders.iter().any(|f| f.find(haystack).is_some())
+    finders.exact.iter().any(|f| f.find(haystack).is_some())
+        || finders
+            .ascii_case_insensitive
+            .iter()
+            .any(|lit| contains_ascii_case_insensitive(haystack, lit.as_bytes()))
+}
+
+/// ASCII-case-insensitive substring search: `memchr2` on both cases of the
+/// needle's first byte, then a case-folded compare of the window.
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    memchr::memchr2_iter(
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        haystack,
+    )
+    .any(|i| {
+        haystack
+            .get(i + 1..i + 1 + rest.len())
+            .is_some_and(|window| window.eq_ignore_ascii_case(rest))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{build_finders, source_matches_prefilter};
 
-    fn finders(lits: &'static [&'static str]) -> Vec<memchr::memmem::Finder<'static>> {
-        build_finders(lits)
+    fn finders(lits: &'static [&'static str]) -> super::PrefilterFinders {
+        build_finders(Some(lits), None).unwrap()
     }
 
     #[test]
@@ -66,6 +105,54 @@ mod tests {
     fn case_sensitive() {
         assert!(!source_matches_prefilter("foo", &finders(&["Foo"])));
     }
+
+    fn ascii_ci_finders(lits: &'static [&'static str]) -> super::PrefilterFinders {
+        build_finders(None, Some(lits)).unwrap()
+    }
+
+    #[test]
+    fn no_literal_list_means_no_prefilter() {
+        assert!(build_finders(None, None).is_none());
+    }
+
+    #[test]
+    fn ascii_case_insensitive_literal_matches_any_case() {
+        assert!(source_matches_prefilter(
+            "alter table t Drop CoLuMn x",
+            &ascii_ci_finders(&["drop column"])
+        ));
+    }
+
+    #[test]
+    fn ascii_case_insensitive_literal_absent() {
+        let finders = ascii_ci_finders(&["drop column"]);
+        assert!(!source_matches_prefilter("drop_column", &finders));
+        assert!(!source_matches_prefilter("dropcolumn", &finders));
+        assert!(!source_matches_prefilter("drop colum", &finders));
+    }
+
+    #[test]
+    fn ascii_case_insensitive_needle_at_end_of_haystack() {
+        assert!(source_matches_prefilter(
+            "x DROP COLUMN",
+            &ascii_ci_finders(&["drop column"])
+        ));
+    }
+
+    #[test]
+    fn ascii_case_insensitive_non_letter_first_byte() {
+        let finders = ascii_ci_finders(&["_id"]);
+        assert!(source_matches_prefilter("user_ID", &finders));
+        assert!(!source_matches_prefilter("user-id", &finders));
+    }
+
+    #[test]
+    fn exact_and_ascii_case_insensitive_lists_are_a_union() {
+        let finders = build_finders(Some(&["Foo"]), Some(&["bar"])).unwrap();
+        assert!(source_matches_prefilter("Foo", &finders));
+        assert!(source_matches_prefilter("BAR", &finders));
+        assert!(!source_matches_prefilter("foo", &finders));
+    }
 }
 
 #[cfg(test)]
@@ -94,6 +181,34 @@ mod prefilter_is_file_scoped_tests {
                 .any(|d| d.rule_id.as_ref() == "rust-secret-type-derives-debug"),
             "expected the derived `Debug` to be flagged, got: {diagnostics:?}",
         );
+    }
+
+    fn fires_drop_column_rule(source: &str) -> bool {
+        lint_in_memory(
+            Path::new("src/migrate.rs"),
+            Language::Rust,
+            source,
+            default_static_config(),
+            None,
+        )
+        .iter()
+        .any(|d| d.rule_id.as_ref() == "sql-no-drop-column-without-expand")
+    }
+
+    /// `sql-no-drop-column-without-expand` declares an ASCII-case-insensitive
+    /// prefilter: a lowercase SQL literal still reaches the rule.
+    #[test]
+    fn ascii_case_insensitive_prefilter_lets_lowercase_sql_through() {
+        assert!(fires_drop_column_rule(
+            "fn f() { let m = \"alter table account drop column legacy_flag;\"; }\n"
+        ));
+    }
+
+    #[test]
+    fn ascii_case_insensitive_prefilter_skips_file_without_literal() {
+        assert!(!fires_drop_column_rule(
+            "fn f() { let m = \"ALTER TABLE account ADD COLUMN flag bool;\"; }\n"
+        ));
     }
 }
 
