@@ -71,7 +71,32 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const RAYON_WORKER_STACK_SIZE_BYTES: usize = 32 * 1024 * 1024;
 
+// mimalloc's C entry points, linked in by the `mimalloc` crate.
+unsafe extern "C" {
+    fn mi_malloc(size: usize) -> *mut std::ffi::c_void;
+    fn mi_calloc(count: usize, size: usize) -> *mut std::ffi::c_void;
+    fn mi_realloc(ptr: *mut std::ffi::c_void, size: usize) -> *mut std::ffi::c_void;
+    fn mi_free(ptr: *mut std::ffi::c_void);
+}
+
+/// Routes tree-sitter's C allocations to mimalloc.
+/// The Rust side already allocates through mimalloc.
+fn use_mimalloc_for_tree_sitter() {
+    // SAFETY: called first in `main`, before any thread starts.
+    // No tree-sitter allocation exists yet to cross allocators.
+    // Keep it ahead of the rayon pool and every `Parser`.
+    unsafe {
+        tree_sitter::set_allocator(
+            Some(mi_malloc),
+            Some(mi_calloc),
+            Some(mi_realloc),
+            Some(mi_free),
+        );
+    }
+}
+
 fn main() -> ExitCode {
+    use_mimalloc_for_tree_sitter();
     match run() {
         Ok(true) => ExitCode::from(1),  // violations found
         Ok(false) => ExitCode::from(0), // clean
