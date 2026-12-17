@@ -27,10 +27,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         // A run scoped to a few files indexes no crate root to declare them.
-        let indexes_a_crate_root = index
-            .indexed_paths()
-            .any(|p| p.starts_with(&src) && is_conventional_rust_crate_root(p));
-        if !indexes_a_crate_root {
+        if !index.indexes_rust_crate_root_under(&src) {
             return Vec::new();
         }
         let name = module_name(&path);
@@ -185,6 +182,40 @@ mod tests {
         assert!(in_macro.is_empty());
         let unrelated_macro = orphans(&[("src/lib.rs", "thread_local! { static X: u8 = 0; }"), ("src/a.rs", "")]);
         assert_eq!(unrelated_macro, ["src/a.rs"]);
+    }
+
+    #[test]
+    fn judges_files_against_a_root_in_the_bin_dir() {
+        assert_eq!(orphans(&[("src/bin/tool.rs", ""), ("src/a.rs", "")]), ["src/a.rs"]);
+    }
+
+    /// Root crate: `src/main.rs`. Crate `sub`: `sub_files`.
+    /// Returns whether `sub/src/a.rs` is flagged.
+    fn flags_sub_crate_module(sub_files: &[&str]) -> bool {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), CARGO_TOML).unwrap();
+        std::fs::create_dir_all(dir.path().join("sub/src")).unwrap();
+        std::fs::write(dir.path().join("sub/Cargo.toml"), CARGO_TOML.replace("\"c\"", "\"sub\"")).unwrap();
+        let files: Vec<SourceFile> = std::iter::once("src/main.rs")
+            .chain(sub_files.iter().copied())
+            .map(|rel| {
+                let path = dir.path().join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, "").unwrap();
+                SourceFile { path, language: Language::Rust }
+            })
+            .collect();
+        let refs: Vec<&SourceFile> = files.iter().collect();
+        let project = ProjectCtx::for_test_with_files(&refs);
+        let target = dir.path().join("sub/src/a.rs");
+        let ctx = CheckCtx::for_test_full(&target, "", &project, default_static_file_ctx());
+        !Check.check(&ctx).is_empty()
+    }
+
+    #[test]
+    fn a_root_in_another_crate_does_not_count() {
+        assert!(!flags_sub_crate_module(&["sub/src/a.rs"]));
+        assert!(flags_sub_crate_module(&["sub/src/a.rs", "sub/src/lib.rs"]));
     }
 
     #[test]
