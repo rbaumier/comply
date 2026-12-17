@@ -5,9 +5,9 @@
 //! The grammar does NOT parse script contents as TypeScript, so this
 //! backend:
 //!
-//! 1. Walks the Vue tree for `<script>` blocks via `vue_sfc::extract_scripts`.
-//! 2. For each block, re-parses the raw text with the TypeScript
-//!    grammar — same grammar the TS backend uses.
+//! 1. Reads every `<script>` block from `CheckCtx::vue_ts_scripts`.
+//! 2. Uses the block's TypeScript parse — same grammar the TS backend
+//!    uses, parsed once per file and shared with the other Vue backends.
 //! 3. Collects comment nodes from the inner TS tree, groups adjacent
 //!    ones, runs the same mini-parse-as-code check as `typescript.rs`.
 //! 4. Translates the diagnostic's (row, column) back to Vue file
@@ -19,39 +19,32 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
-use crate::rules::vue_sfc::{self, ScriptBlock};
+use crate::rules::vue_sfc::ScriptBlock;
 
 #[derive(Debug)]
 pub struct Check;
 
 impl AstCheck for Check {
-    fn check(&self, ctx: &CheckCtx, tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
-        let blocks = vue_sfc::extract_scripts(tree, ctx.source);
+    fn check(&self, ctx: &CheckCtx, _tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
-        for block in blocks {
-            lint_script_block(&block, ctx, &mut diagnostics);
+        for script in ctx.vue_ts_scripts() {
+            if let Some(inner_tree) = &script.tree {
+                lint_script_block(&script.block, inner_tree, ctx, &mut diagnostics);
+            }
         }
         diagnostics
     }
 }
 
-fn lint_script_block(block: &ScriptBlock<'_>, ctx: &CheckCtx, diagnostics: &mut Vec<Diagnostic>) {
-    // Re-parse the script's raw text as TypeScript. The TS grammar
-    // handles plain JS too, so this covers `<script>` and
-    // `<script lang="ts">` with a single parser.
-    let mut parser = tree_sitter::Parser::new();
-    if parser
-        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
-        .is_err()
-    {
-        return;
-    }
-    let Some(inner_tree) = parser.parse(block.text, None) else {
-        return;
-    };
+fn lint_script_block(
+    block: &ScriptBlock<'_>,
+    inner_tree: &tree_sitter::Tree,
+    ctx: &CheckCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let source_bytes = block.text.as_bytes();
 
-    let mut comments = crate::rules::walker::collect_nodes_of_kinds(&inner_tree, &["comment"]);
+    let mut comments = crate::rules::walker::collect_nodes_of_kinds(inner_tree, &["comment"]);
     comments.sort_by_key(|n| (n.start_position().row, n.start_position().column));
     let groups = super::group_adjacent(&comments);
 

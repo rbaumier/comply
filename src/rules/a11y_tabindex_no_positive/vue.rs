@@ -3,7 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    attr_value, bound_attr_expr, extract_elements, is_vue_file,
+    attr_value, bound_attr_expr, is_vue_file, template_elements,
 };
 
 #[derive(Debug)]
@@ -15,7 +15,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             // A bound `:tabindex="1"` is an expression, but an integer literal
             // in it is as statically known as a plain attribute value.
             if let Some(val) =

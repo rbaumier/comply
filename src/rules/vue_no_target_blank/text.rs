@@ -4,7 +4,7 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::html_rel_helpers::rel_is_safe;
 use crate::rules::vue_template_helpers::{
-    attr_value, collect_attr_names, extract_elements, is_vue_file,
+    attr_value, collect_attr_names, is_vue_file, template_elements,
 };
 
 #[derive(Debug)]
@@ -20,7 +20,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             // Reverse-tabnabbing via `window.opener` is a native-anchor concern:
             // only a native `<a>`/`<area>` navigates the browser directly. A Vue
             // component takes `target` as a prop whose rendered DOM the rule

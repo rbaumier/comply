@@ -3,7 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    extract_elements, has_attr, has_text_content, is_vue_file,
+    has_attr, has_text_content, is_vue_file, template_elements,
 };
 
 #[derive(Debug)]
@@ -15,7 +15,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             if elem.tag != "a" {
                 continue;
             }

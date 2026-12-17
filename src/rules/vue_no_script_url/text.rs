@@ -2,7 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{attr_value, extract_elements, is_vue_file};
+use crate::rules::vue_template_helpers::{attr_value, is_vue_file, template_elements};
 
 #[derive(Debug)]
 pub struct Check;
@@ -17,7 +17,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             if let Some(href) = attr_value(elem.attrs, "href")
                 && href.to_ascii_lowercase().contains("javascript:")
             {

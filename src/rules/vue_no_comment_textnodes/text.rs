@@ -4,9 +4,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{
-    extract_template, is_vue_file, mask_html_comments, template_lang,
-};
+use crate::rules::vue_template_helpers::{is_vue_file, mask_html_comments};
 
 #[derive(Debug)]
 pub struct Check;
@@ -21,10 +19,13 @@ impl TextCheck for Check {
         // `<template lang="pug">` (or jade/haml/…) is preprocessed: `//-` is a
         // valid silent comment and there are no `<`/`>` tag boundaries, so the
         // whole HTML text-node scan would be false. Skip any non-HTML lang.
-        if template_lang(ctx.source).is_some_and(|lang| !lang.eq_ignore_ascii_case("html")) {
+        if ctx
+            .vue_template_lang()
+            .is_some_and(|lang| !lang.eq_ignore_ascii_case("html"))
+        {
             return Vec::new();
         }
-        let Some(template) = extract_template(ctx.source) else {
+        let Some(template) = ctx.vue_template() else {
             return Vec::new();
         };
         let template_offset = template.as_ptr() as usize - ctx.source.as_ptr() as usize;

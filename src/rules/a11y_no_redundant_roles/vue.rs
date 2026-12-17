@@ -2,7 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{attr_value, extract_elements, is_vue_file};
+use crate::rules::vue_template_helpers::{attr_value, is_vue_file, template_elements};
 
 const REDUNDANT_PAIRS: &[(&str, &str)] = &[
     ("button", "button"),
@@ -31,7 +31,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             if let Some(role) = attr_value(elem.attrs, "role") {
                 for &(tag, redundant_role) in REDUNDANT_PAIRS {
                     if elem.tag == tag && role == redundant_role {

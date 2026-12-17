@@ -2,7 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{extract_elements, has_attr, is_vue_file};
+use crate::rules::vue_template_helpers::{has_attr, is_vue_file, template_elements};
 
 const NON_INTERACTIVE: &[&str] = &[
     "div", "span", "p", "section", "article", "header", "footer", "main", "aside", "nav",
@@ -17,7 +17,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             if !NON_INTERACTIVE.contains(&elem.tag) {
                 continue;
             }

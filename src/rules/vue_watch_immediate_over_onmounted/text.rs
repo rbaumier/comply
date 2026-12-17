@@ -6,7 +6,7 @@
 //! folded into `watch(source, cb, { immediate: true })`.
 //!
 //! The Vue grammar exposes a `<script>` body as opaque `raw_text`, so each
-//! block is re-parsed with the TypeScript grammar. Watch-callback names are
+//! block is read through its TypeScript parse (`CheckCtx::vue_ts_scripts`). Watch-callback names are
 //! collected from every `watch(src, cb)` whose `cb` is a plain identifier;
 //! an `onMounted` is flagged only when EVERY statement of its callback body
 //! is a call to one of those names. An `onMounted` that runs any other
@@ -19,7 +19,7 @@ use tree_sitter::Node;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
-use crate::rules::vue_sfc::{self, ScriptBlock};
+use crate::rules::vue_sfc::ScriptBlock;
 
 #[derive(Debug)]
 pub struct Check;
@@ -29,19 +29,19 @@ impl AstCheck for Check {
         Some(&["onMounted"])
     }
 
-    fn check(&self, ctx: &CheckCtx, tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
+    fn check(&self, ctx: &CheckCtx, _tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
         let src = ctx.source;
         if !src.contains("onMounted(") || !src.contains("watch(") {
             return Vec::new();
         }
 
-        // The Vue grammar keeps script bodies opaque; re-parse each block as
-        // TypeScript so the onMounted callback body can be walked structurally.
-        let parsed: Vec<(ScriptBlock<'_>, tree_sitter::Tree)> =
-            vue_sfc::extract_scripts(tree, src)
-                .into_iter()
-                .filter_map(|block| parse_typescript(block.text).map(|t| (block, t)))
-                .collect();
+        // The Vue grammar keeps script bodies opaque; each block's TypeScript
+        // parse lets the onMounted callback body be walked structurally.
+        let parsed: Vec<(&ScriptBlock<'_>, &tree_sitter::Tree)> = ctx
+            .vue_ts_scripts()
+            .iter()
+            .filter_map(|script| script.tree.as_ref().map(|tree| (&script.block, tree)))
+            .collect();
 
         // A `watch` and the `onMounted` that mirrors it may live in different
         // `<script>` blocks, so gather every watch-callback name first.
@@ -59,14 +59,6 @@ impl AstCheck for Check {
         }
         diagnostics
     }
-}
-
-fn parse_typescript(text: &str) -> Option<tree_sitter::Tree> {
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
-        .ok()?;
-    parser.parse(text, None)
 }
 
 /// Record the callback name of every `watch(source, cb)` whose `cb` is a plain

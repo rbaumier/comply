@@ -3,7 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    attr_value, bound_attr_expr, extract_elements, has_attr, is_vue_file,
+    attr_value, bound_attr_expr, has_attr, is_vue_file, template_elements,
 };
 
 const FOCUSABLE_TAGS: &[&str] = &["button", "a", "input", "select", "textarea"];
@@ -17,7 +17,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             // `:aria-hidden="true"` binds the literal `true`, so it hides the
             // element exactly as the static spelling does. Any other bound
             // expression is not statically known to be `true` and is left alone.

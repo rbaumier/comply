@@ -63,7 +63,7 @@ impl TextCheck for Check {
         // appearing there is prose and must not be analyzed. Non-SFC sources
         // (plain script) pass through unchanged. The mask is byte-length- and
         // newline-preserving, so all offset-based checks below stay valid.
-        let code_only = crate::rules::vue_sfc::mask_non_code_blocks(ctx.source);
+        let code_only = crate::rules::vue_sfc::mask_non_code_blocks(ctx.vue_sfc_tree(), ctx.source);
         let bindings = collect_ref_bindings(&code_only);
         if bindings.is_empty() {
             return Vec::new();
@@ -82,11 +82,10 @@ impl TextCheck for Check {
         // Vue 3 auto-unwraps top-level refs/computed inside `<template>` expressions,
         // so a bare ref name there is correct (`.value` would be wrong). Suppress any
         // match whose offset falls inside the root `<template>` block.
-        let template_range =
-            crate::rules::vue_template_helpers::extract_template(ctx.source).map(|t| {
-                let start = t.as_ptr() as usize - ctx.source.as_ptr() as usize;
-                start..start + t.len()
-            });
+        let template_range = ctx.vue_template().map(|t| {
+            let start = t.as_ptr() as usize - ctx.source.as_ptr() as usize;
+            start..start + t.len()
+        });
         let mut diagnostics = Vec::new();
         // Look for `<name> + ` / `<name> ===` / `<name>++` / `<name>--`
         // patterns where the binding is used like a primitive.

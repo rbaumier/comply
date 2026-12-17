@@ -15,7 +15,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    attr_value, collect_attr_names, extract_elements, is_custom_component_tag, is_vue_file,
+    attr_value, collect_attr_names, is_custom_component_tag, is_vue_file, template_elements,
 };
 
 const OBSOLETE_TAGS: &[&str] = &["center", "font", "marquee", "blink", "strike", "big", "tt"];
@@ -31,7 +31,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             let tag_lower = elem.tag.to_ascii_lowercase();
             if OBSOLETE_TAGS.contains(&tag_lower.as_str()) {
                 diagnostics.push(Diagnostic::at_offset(

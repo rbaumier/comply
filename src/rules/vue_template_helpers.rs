@@ -7,6 +7,8 @@
 
 use std::path::Path;
 
+use crate::rules::backend::CheckCtx;
+
 /// Check if a file is a Vue SFC (`.vue` extension).
 pub fn is_vue_file(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "vue")
@@ -61,31 +63,9 @@ pub fn mask_html_comments(source: &str) -> String {
 /// `<template> … </template>` region so template awareness survives the
 /// parse failure.
 pub fn extract_template(source: &str) -> Option<&str> {
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_vue_updated::language())
-        .ok()?;
-    let tree = parser.parse(source, None)?;
+    let tree = crate::rules::vue_sfc::parse_sfc(source)?;
     crate::rules::vue_sfc::template_block(&tree, source)
         .or_else(|| crate::rules::vue_sfc::template_block_text_fallback(source))
-}
-
-/// The `lang` attribute of the SFC's root `<template>` opening tag (`"pug"`,
-/// `"jade"`, `"html"`, …), or `None` when the tag has no `lang` or the file has
-/// no root `<template>`. The `lang` is read off the `<template>` AST node via
-/// the Vue grammar, never string-matched against the raw body.
-///
-/// Text-scan template rules assume the default HTML grammar (`//` at a text-node
-/// position becomes a visible comment, `<`/`>` delimit tags). That premise fails
-/// under a preprocessor (`pug`/`jade`/`haml`/…), so such rules early-return when
-/// this reports a `lang` other than absent or `html`.
-pub fn template_lang(source: &str) -> Option<&str> {
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_vue_updated::language())
-        .ok()?;
-    let tree = parser.parse(source, None)?;
-    crate::rules::vue_sfc::template_lang(&tree, source)
 }
 
 /// A parsed HTML opening/self-closing tag from a Vue template.
@@ -150,12 +130,27 @@ fn attr_binds(attr: &str, name: &str) -> bool {
 /// Extract all opening/self-closing HTML elements from a Vue SFC template.
 ///
 /// This scans for `<tagname ...>` patterns inside the `<template>` block.
-/// Returns structured data for each element found.
+/// Returns structured data for each element found. Parses `source`: a rule
+/// reading its own file calls [`template_elements`], which reuses the per-file
+/// parse; this entry point is for a derived source such as a masked copy.
 pub fn extract_elements(source: &str) -> Vec<VueElement<'_>> {
     let Some(template) = extract_template(source) else {
         return Vec::new();
     };
+    elements_in(source, template)
+}
 
+/// [`extract_elements`] of the file under `ctx`, reusing its per-file parse.
+pub fn template_elements<'a>(ctx: &CheckCtx<'a>) -> Vec<VueElement<'a>> {
+    let Some(template) = ctx.vue_template() else {
+        return Vec::new();
+    };
+    elements_in(ctx.source, template)
+}
+
+/// The elements of `template`, a root-template slice of `source` (as returned
+/// by [`extract_template`]); line numbers and offsets are relative to `source`.
+pub(crate) fn elements_in<'s>(source: &'s str, template: &'s str) -> Vec<VueElement<'s>> {
     // Calculate offset of template content in the original source.
     let template_offset = source.as_ptr() as usize;
     let content_offset = template.as_ptr() as usize;
@@ -706,6 +701,10 @@ mod tests {
         assert!(template.contains("<div></div>"));
     }
 
+    fn template_lang(source: &str) -> Option<&str> {
+        CheckCtx::for_test(Path::new("Comp.vue"), source).vue_template_lang()
+    }
+
     #[test]
     fn template_lang_reads_pug() {
         // A pug body has no `<`/`>` tags, so the html grammar reads it as plain
@@ -974,19 +973,20 @@ mod tests {
 
     #[test]
     fn no_extract_elements_consumer_hardcodes_a_column() {
-        // Every rule reading elements through [`extract_elements`] knows where
-        // its finding is, so none of them may fall back to the literal column
-        // `1`. The unit is the rule directory, so a backend that emits the
-        // literal is caught even when a sibling file is the one calling
-        // `extract_elements`.
+        // Every rule reading elements through [`template_elements`],
+        // [`extract_elements`] or [`elements_in`] knows where its finding is,
+        // so none of them may fall back to the literal column `1`. The unit is
+        // the rule directory, so a backend that emits the literal is caught
+        // even when a sibling file is the one reading the elements.
         //
-        // Scope: only directories that read through [`extract_elements`]. A Vue
+        // Scope: only directories that read through those entry points. A Vue
         // rule with its own private scanner is out of reach here — see #8421 and
         // #8422 for the rules that still hardcode the column. This is a lexical
         // guard on the literal; it does not check that the offset handed to
         // `at_offset` is the right one.
         let rules_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rules");
         let mut offenders = Vec::new();
+        let mut element_reader_count = 0;
         for entry in std::fs::read_dir(&rules_dir).expect("src/rules is readable") {
             let dir = entry.expect("directory entry is readable").path();
             // The walk visits rule directories only, so this module — which
@@ -1003,15 +1003,23 @@ mod tests {
                     continue;
                 }
                 let source = std::fs::read_to_string(&path).expect("rule source is readable");
-                reads_elements |= source.contains("extract_elements(");
+                reads_elements |= ["template_elements(", "extract_elements(", "elements_in("]
+                    .iter()
+                    .any(|entry_point| source.contains(entry_point));
                 if hardcodes_column_one(&source) {
                     hardcoded.push(path);
                 }
             }
             if reads_elements {
+                element_reader_count += 1;
                 offenders.append(&mut hardcoded);
             }
         }
+        // A renamed entry point would silently empty the scan.
+        assert!(
+            element_reader_count >= 45,
+            "only {element_reader_count} rule directories read template elements"
+        );
         assert!(
             offenders.is_empty(),
             "these rules locate an element but report column 1: {offenders:?}"

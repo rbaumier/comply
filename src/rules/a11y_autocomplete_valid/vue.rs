@@ -2,7 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{attr_value, extract_elements, is_vue_file};
+use crate::rules::vue_template_helpers::{attr_value, is_vue_file, template_elements};
 
 const VALID_AUTOCOMPLETE: &[&str] = &[
     "on",
@@ -70,7 +70,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             if let Some(value) = attr_value(elem.attrs, "autocomplete") {
                 let all_valid = value.split_whitespace().all(|token| {
                     VALID_AUTOCOMPLETE.contains(&token.to_lowercase().as_str())

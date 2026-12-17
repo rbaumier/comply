@@ -2,7 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{attr_value, extract_elements, has_attr, is_vue_file};
+use crate::rules::vue_template_helpers::{attr_value, has_attr, is_vue_file, template_elements};
 
 /// The two spellings of an anchor's target: `href` in HTML, `xlink:href` on the
 /// `<a>` of an inline SVG. Both make the element a real link, so both satisfy
@@ -18,7 +18,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             if elem.tag != "a" {
                 continue;
             }

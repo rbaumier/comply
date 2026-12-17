@@ -7,36 +7,32 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
 use crate::rules::sql_helpers::{TS_STRING_KINDS, is_sql_string};
-use crate::rules::vue_sfc::{self, ScriptBlock};
+use crate::rules::vue_sfc::ScriptBlock;
 use crate::rules::walker::collect_nodes_of_kinds;
 
 #[derive(Debug)]
 pub struct Check;
 
 impl AstCheck for Check {
-    fn check(&self, ctx: &CheckCtx, tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
-        let blocks = vue_sfc::extract_scripts(tree, ctx.source);
+    fn check(&self, ctx: &CheckCtx, _tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
-        for block in blocks {
-            lint_block(&block, ctx, &mut diagnostics);
+        for script in ctx.vue_ts_scripts() {
+            if let Some(inner_tree) = &script.tree {
+                lint_block(&script.block, inner_tree, ctx, &mut diagnostics);
+            }
         }
         diagnostics
     }
 }
 
-fn lint_block(block: &ScriptBlock<'_>, ctx: &CheckCtx, diagnostics: &mut Vec<Diagnostic>) {
-    let mut parser = tree_sitter::Parser::new();
-    if parser
-        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
-        .is_err()
-    {
-        return;
-    }
-    let Some(inner_tree) = parser.parse(block.text, None) else {
-        return;
-    };
+fn lint_block(
+    block: &ScriptBlock<'_>,
+    inner_tree: &tree_sitter::Tree,
+    ctx: &CheckCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let source_bytes = block.text.as_bytes();
-    for node in collect_nodes_of_kinds(&inner_tree, TS_STRING_KINDS) {
+    for node in collect_nodes_of_kinds(inner_tree, TS_STRING_KINDS) {
         let Ok(text) = node.utf8_text(source_bytes) else {
             continue;
         };

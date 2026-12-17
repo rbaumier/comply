@@ -28,6 +28,7 @@ use crate::files::Language;
 use crate::project::ProjectCtx;
 use crate::rules::file_ctx::FileCtx;
 use crate::rules::rust_helpers::{RustImplItems, RustTestScopes};
+use crate::rules::vue_sfc::{self, VueTsScript};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -83,16 +84,31 @@ pub struct CheckCtx<'a> {
     pub project: &'a ProjectCtx,
     pub file: &'a FileCtx,
     pub lang: Language,
-    pub memo: FileMemo,
+    pub memo: FileMemo<'a>,
 }
 
 /// Per-file answers memoized for one [`CheckCtx`].
 /// The context borrows its source.
 /// So a memo cannot outlive or mismatch that source.
 #[derive(Debug, Default)]
-pub struct FileMemo {
+pub struct FileMemo<'a> {
     rust_test_scopes: OnceLock<RustTestScopes>,
     rust_impl_items: OnceLock<RustImplItems>,
+    vue_sfc_tree: OnceLock<Option<tree_sitter::Tree>>,
+    vue_template: OnceLock<Option<&'a str>>,
+    vue_ts_scripts: OnceLock<Vec<VueTsScript<'a>>>,
+}
+
+impl FileMemo<'_> {
+    /// A memo seeded with the engine's Vue SFC parse of the file.
+    /// `None` leaves the tree unseeded: the first `vue_sfc_tree` call parses it.
+    pub(crate) fn with_vue_sfc_tree(tree: Option<tree_sitter::Tree>) -> Self {
+        let memo = Self::default();
+        if let Some(tree) = tree {
+            memo.vue_sfc_tree.get_or_init(|| Some(tree));
+        }
+        memo
+    }
 }
 
 impl<'a> CheckCtx<'a> {
@@ -121,6 +137,44 @@ impl<'a> CheckCtx<'a> {
     /// O(n²) on large files (the guard is file-constant but `run` is per-node).
     pub fn source_contains(&self, needle: &str) -> bool {
         crate::oxc_helpers::source_contains(self.source, needle)
+    }
+
+    /// `self.source` parsed with the Vue SFC grammar, once per file.
+    /// The engine seeds it with its own parse when the file is Vue.
+    pub fn vue_sfc_tree(&self) -> Option<&tree_sitter::Tree> {
+        self.memo
+            .vue_sfc_tree
+            .get_or_init(|| vue_sfc::parse_sfc(self.source))
+            .as_ref()
+    }
+
+    /// Inner content of the root `<template>` block of `self.source`.
+    /// Same answer as [`vue_template_helpers::extract_template`], computed once.
+    ///
+    /// [`vue_template_helpers::extract_template`]: crate::rules::vue_template_helpers::extract_template
+    pub fn vue_template(&self) -> Option<&'a str> {
+        let source = self.source;
+        *self.memo.vue_template.get_or_init(|| {
+            let tree = self.vue_sfc_tree()?;
+            vue_sfc::template_block(tree, source)
+                .or_else(|| vue_sfc::template_block_text_fallback(source))
+        })
+    }
+
+    /// `lang` of the root `<template>` start tag of `self.source`.
+    pub fn vue_template_lang(&self) -> Option<&'a str> {
+        vue_sfc::template_lang(self.vue_sfc_tree()?, self.source)
+    }
+
+    /// Every `<script>` block of `self.source` with its TypeScript tree,
+    /// parsed once per file.
+    pub fn vue_ts_scripts(&self) -> &[VueTsScript<'a>] {
+        let source = self.source;
+        self.memo.vue_ts_scripts.get_or_init(|| {
+            self.vue_sfc_tree()
+                .map(|tree| vue_sfc::parse_ts_scripts(tree, source))
+                .unwrap_or_default()
+        })
     }
 }
 
@@ -438,5 +492,83 @@ mod backend_tests {
     #[test]
     fn oxc_check_default_interested_kinds_empty() {
         assert!(DefaultOxc.interested_kinds().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod vue_memo_tests {
+    use super::*;
+    use crate::rules::vue_template_helpers::extract_template;
+
+    const VUE_PATH: &str = "Comp.vue";
+
+    /// SFCs covering every branch of the template lookup: the grammar path,
+    /// a preprocessor `lang`, script content that mentions `</template>`, a
+    /// nested `<template>`, the text fallback after a grammar ERROR, and no
+    /// template at all.
+    const TEMPLATE_SOURCES: &[&str] = &[
+        "<template>\n  <div>hi</div>\n</template>\n<script setup>\nconst a = 1\n</script>",
+        "<template lang=\"pug\">\ndiv\n  p hi\n</template>",
+        "<template>\n  <div></div>\n</template>\n<script>\nconst s = '<\\/template><script>x'\n</script>",
+        "<template>\n  <template v-if=\"x\">\n    <span>a</span>\n  </template>\n</template>",
+        "<template>\n  <component v-show=\"item > currentValue\" />\n</template>\n<script setup>\nconst i = ref(-1)\n</script>",
+        "<script setup>\nconst a = 1\n</script>",
+    ];
+
+    fn parse_vue(source: &str) -> tree_sitter::Tree {
+        vue_sfc::parse_sfc(source).expect("vue grammar parses")
+    }
+
+    #[test]
+    fn vue_template_matches_extract_template() {
+        for source in TEMPLATE_SOURCES {
+            let ctx = CheckCtx::for_test(Path::new(VUE_PATH), source);
+            assert_eq!(ctx.vue_template(), extract_template(source), "{source}");
+        }
+    }
+
+    #[test]
+    fn unseeded_memo_parses_the_template_lazily() {
+        for source in TEMPLATE_SOURCES {
+            let mut ctx = CheckCtx::for_test(Path::new(VUE_PATH), source);
+            ctx.memo = FileMemo::with_vue_sfc_tree(None);
+            assert!(ctx.vue_sfc_tree().is_some(), "{source}");
+            assert_eq!(ctx.vue_template(), extract_template(source), "{source}");
+        }
+    }
+
+    #[test]
+    fn with_vue_sfc_tree_seeds_the_engine_tree() {
+        let source = TEMPLATE_SOURCES[0];
+        let seed = parse_vue(source);
+        let seed_root = seed.root_node().id();
+        let mut ctx = CheckCtx::for_test(Path::new(VUE_PATH), source);
+        ctx.memo = FileMemo::with_vue_sfc_tree(Some(seed));
+        let tree = ctx.vue_sfc_tree().expect("seeded tree");
+        assert_eq!(tree.root_node().id(), seed_root);
+        assert!(std::ptr::eq(tree, ctx.vue_sfc_tree().expect("seeded tree")));
+        assert_eq!(ctx.vue_template(), Some("\n  <div>hi</div>\n"));
+    }
+
+    #[test]
+    fn vue_ts_scripts_parses_each_block_once() {
+        let source = "<script>\nexport default {}\n</script>\n<script setup lang=\"ts\">\nconst a: number = 1\n</script>";
+        let ctx = CheckCtx::for_test(Path::new(VUE_PATH), source);
+        let scripts = ctx.vue_ts_scripts();
+        let expected = vue_sfc::extract_scripts(&parse_vue(source), source);
+        assert_eq!(scripts.len(), 2);
+        for (script, block) in scripts.iter().zip(&expected) {
+            assert_eq!(script.block.text, block.text);
+            let tree = script.tree.as_ref().expect("TypeScript parses the block");
+            assert_eq!(tree.root_node().start_byte(), 0);
+            assert!(!tree.root_node().has_error());
+        }
+        assert!(std::ptr::eq(scripts, ctx.vue_ts_scripts()));
+    }
+
+    #[test]
+    fn vue_ts_scripts_is_empty_without_script() {
+        let ctx = CheckCtx::for_test(Path::new(VUE_PATH), TEMPLATE_SOURCES[1]);
+        assert!(ctx.vue_ts_scripts().is_empty());
     }
 }

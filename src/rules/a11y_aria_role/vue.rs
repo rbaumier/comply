@@ -3,7 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    attr_value, bound_attr_expr, extract_elements, is_vue_file,
+    attr_value, bound_attr_expr, is_vue_file, template_elements,
 };
 
 const VALID_ROLES: &[&str] = &[
@@ -183,7 +183,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             for role in role_candidates(elem.attrs) {
                 if !VALID_ROLES.contains(&role.as_str()) {
                     diagnostics.push(Diagnostic::at_offset(

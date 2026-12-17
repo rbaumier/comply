@@ -3,7 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    attr_value, collect_attr_names, extract_elements, is_vue_file,
+    attr_value, collect_attr_names, is_vue_file, template_elements,
 };
 
 fn required_props(role: &str) -> &'static [&'static str] {
@@ -25,7 +25,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             let Some(role) = attr_value(elem.attrs, "role") else {
                 continue;
             };

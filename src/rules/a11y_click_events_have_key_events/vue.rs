@@ -7,7 +7,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    extract_elements, has_attr, is_custom_component_tag, is_vue_builtin_element, is_vue_file,
+    has_attr, is_custom_component_tag, is_vue_builtin_element, is_vue_file, template_elements,
 };
 
 #[derive(Debug)]
@@ -19,7 +19,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             // A `@click` on a custom component or a Vue built-in meta element
             // (`<component :is>`, `<transition>`, `<template>`, …) is a component
             // event binding forwarded to the resolved/rendered content, not a DOM
