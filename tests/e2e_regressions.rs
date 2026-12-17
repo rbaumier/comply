@@ -413,6 +413,54 @@ fn range_scan_diffs_the_repository_at_the_given_path() {
         .stdout(predicate::str::contains("no-nested-ternary"));
 }
 
+/// A git repository whose root `comply.toml` disables `no-nested-ternary`,
+/// with a last commit adding a nested ternary in `sub/a.ts`.
+fn repo_disabling_nested_ternary_in_sub() -> TempDir {
+    let target = TempDir::new().unwrap();
+    let root = target.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(
+        root.join("comply.toml"),
+        "[rules.no-nested-ternary]\ndisabled = true\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join("sub/a.ts"), "export const one = 1;\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    fs::write(
+        root.join("sub/a.ts"),
+        "export const one = 1;\nexport const two = a ? b ? 1 : 2 : 3;\n",
+    )
+    .unwrap();
+    git(root, &["commit", "-qam", "nested ternary"]);
+    target
+}
+
+#[test]
+fn range_scan_of_a_subdirectory_loads_the_repository_comply_toml() {
+    let repo = repo_disabling_nested_ternary_in_sub();
+
+    common::comply()
+        .current_dir(repo.path())
+        .args(["--range", "HEAD~1", "HEAD", "sub"])
+        .assert()
+        .stdout(predicate::str::contains("no-nested-ternary").not());
+}
+
+#[test]
+fn full_scan_from_a_subdirectory_loads_the_parent_comply_toml() {
+    let repo = repo_disabling_nested_ternary_in_sub();
+
+    common::comply()
+        .current_dir(repo.path().join("sub"))
+        .arg(".")
+        .assert()
+        .stdout(predicate::str::contains("no-nested-ternary").not());
+}
+
 #[test]
 fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
     // A TypeScript project with a tsconfig.json but no typescript-go API package
@@ -1003,6 +1051,28 @@ fn disallowed_method_from_comply_toml_is_reported_issue_8614() {
 
     common::comply()
         .current_dir(dir.path())
+        .arg(".")
+        .assert()
+        .stdout(predicate::str::contains("clippy::disallowed_methods"))
+        .stdout(predicate::str::contains("read Config"));
+}
+
+#[test]
+fn clippy_config_from_comply_toml_applies_when_scanning_a_subdirectory() {
+    let dir = rust_crate(&[
+        (
+            "comply.toml",
+            "[clippy]\ndisallowed-methods = [{ path = \"std::env::var\", reason = \"read Config\" }]\n",
+        ),
+        ("src/lib.rs", "pub mod sub;\n"),
+        (
+            "src/sub.rs",
+            "pub fn home() -> Option<String> {\n    std::env::var(\"HOME\").ok()\n}\n",
+        ),
+    ]);
+
+    common::comply()
+        .current_dir(dir.path().join("src"))
         .arg(".")
         .assert()
         .stdout(predicate::str::contains("clippy::disallowed_methods"))
