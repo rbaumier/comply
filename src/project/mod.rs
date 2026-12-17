@@ -3226,6 +3226,12 @@ pub struct ProjectCtx {
     // per package instead of once per file.
     index_html_dir_cache: Mutex<FxHashMap<PathBuf, bool>>,
 
+    // import-named's verifiable export set, keyed by import target. Every
+    // importer of a target needs the same set, and building it reads the
+    // target, its companion `.d.ts` and its package.json — so a hot target pays
+    // that once per scan instead of once per importer.
+    import_named_export_sets: Mutex<FxHashMap<PathBuf, Option<Arc<FxHashSet<String>>>>>,
+
     // Workspace member package names, read+parsed from each workspace root's
     // package.json. Project-wide and constant, but queried once per import by
     // `no-implicit-deps` — memoized so the disk read + JSON parse of every
@@ -5247,6 +5253,26 @@ impl ProjectCtx {
         let v = compute();
         self.bundler_dir_cache.lock().unwrap().insert(key, v);
         v
+    }
+
+    /// Memoize import-named's verifiable export set for the import `target`
+    /// (`None` = the target's exports cannot be verified). `compute` must be a
+    /// pure function of `(self, target)`; it runs outside the lock, so two
+    /// threads racing on one target both compute the same value.
+    pub(crate) fn memoized_import_named_exports(
+        &self,
+        target: &Path,
+        compute: impl FnOnce() -> Option<Arc<FxHashSet<String>>>,
+    ) -> Option<Arc<FxHashSet<String>>> {
+        if let Some(names) = self.import_named_export_sets.lock().unwrap().get(target) {
+            return names.clone();
+        }
+        let names = compute();
+        self.import_named_export_sets
+            .lock()
+            .unwrap()
+            .insert(target.to_path_buf(), names.clone());
+        names
     }
 
     /// True when the package owning `path` — its nearest substantive
