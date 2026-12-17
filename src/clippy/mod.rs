@@ -36,7 +36,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Severity};
@@ -283,6 +283,9 @@ fn parse_clippy_jsonl(
     let mut diagnostics = Vec::new();
     // `--all-targets` builds a crate as lib and as test: one finding each.
     let mut seen = FxHashSet::default();
+    // Raw span `file_name` → its canonical path, `None` when outside
+    // `file_filter`. Cargo repeats a file across many messages.
+    let mut resolved: FxHashMap<String, Option<Arc<Path>>> = FxHashMap::default();
 
     for line in reader.lines().map_while(Result::ok) {
         let Ok(envelope) = serde_json::from_str::<CargoMessage>(&line) else {
@@ -311,21 +314,24 @@ fn parse_clippy_jsonl(
             continue;
         };
 
-        // Cargo emits file_name relative to the workspace root. Resolve
-        // it against that root, then canonicalize so it can match against
+        // Cargo emits file_name relative to the workspace root (`join`
+        // keeps an absolute one as is). Canonicalize it so it can match
         // the user-supplied file paths in `file_filter`.
-        let raw_span_path = Path::new(&span.file_name);
-        let absolute_span_path = if raw_span_path.is_absolute() {
-            raw_span_path.to_path_buf()
+        let span_path = if let Some(hit) = resolved.get(&span.file_name) {
+            hit.clone()
         } else {
-            workspace_root.join(raw_span_path)
+            let canonical = canonicalize_or_self(&workspace_root.join(&span.file_name));
+            let kept = file_filter
+                .contains(&canonical)
+                .then(|| Arc::<Path>::from(canonical));
+            resolved.insert(span.file_name.clone(), kept.clone());
+            kept
         };
-        let span_path = canonicalize_or_self(&absolute_span_path);
-        if !file_filter.contains(&span_path) {
+        let Some(span_path) = span_path else {
             continue;
-        }
+        };
         let location = (
-            span_path.clone(),
+            Arc::clone(&span_path),
             span.line_start,
             span.column_start,
             code.code.clone(),
@@ -342,7 +348,7 @@ fn parse_clippy_jsonl(
         };
 
         diagnostics.push(Diagnostic {
-            path: std::sync::Arc::from(span_path.as_path()),
+            path: span_path,
             line: span.line_start.max(1),
             column: span.column_start.max(1),
             rule_id,
@@ -511,5 +517,42 @@ mod tests {
 
         let diagnostics = parse_clippy_jsonl(json.as_bytes(), Path::new("/abs"), &filter, &remap);
         assert_eq!(diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn parse_clippy_jsonl_resolves_relative_span_against_root() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/main.rs"), "").unwrap();
+        let canonical = tmp.path().join("src/main.rs").canonicalize().unwrap();
+        let remap: FxHashMap<String, &'static RuleMeta> = FxHashMap::default();
+        let message = |line: usize| {
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"message":"m","code":{{"code":"clippy::len_zero"}},"level":"warning","spans":[{{"file_name":"src/main.rs","line_start":{line},"column_start":1,"is_primary":true}}]}}}}"#
+            )
+        };
+        let json = format!("{}\n{}\n", message(1), message(2));
+        let filter: FxHashSet<PathBuf> = [canonical.clone()].into_iter().collect();
+
+        let diagnostics = parse_clippy_jsonl(json.as_bytes(), tmp.path(), &filter, &remap);
+        let found: Vec<(&Path, usize)> = diagnostics.iter().map(|d| (&*d.path, d.line)).collect();
+        assert_eq!(
+            found,
+            [(canonical.as_path(), 1), (canonical.as_path(), 2)]
+        );
+    }
+
+    #[test]
+    fn parse_clippy_jsonl_ignores_unknown_wire_fields() {
+        let remap: FxHashMap<String, &'static RuleMeta> = FxHashMap::default();
+        let json = br#"{"reason":"compiler-message","package_id":"x 0.1.0","manifest_path":"/abs/Cargo.toml","target":{"kind":["lib"],"name":"x"},"message":{"rendered":"warning: m","$message_type":"diagnostic","message":"m","code":{"code":"clippy::len_zero","explanation":null},"level":"warning","spans":[{"file_name":"/abs/src/lib.rs","byte_start":3,"byte_end":9,"line_start":2,"line_end":2,"column_start":8,"column_end":14,"is_primary":true,"text":[{"text":"x.len() == 0","highlight_start":8,"highlight_end":14}],"label":null,"suggested_replacement":null,"suggestion_applicability":null,"expansion":{"span":{"file_name":"/abs/src/lib.rs"},"macro_decl_name":"m!","def_site_span":null}}],"children":[{"message":"try","code":null,"level":"help","spans":[{"file_name":"/abs/src/lib.rs","byte_start":3,"line_start":2,"column_start":8,"is_primary":true,"suggested_replacement":"x.is_empty()"}],"children":[],"rendered":null}]}}"#;
+        let mut filter = FxHashSet::default();
+        filter.insert(PathBuf::from("/abs/src/lib.rs"));
+
+        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].rule_id, "clippy::len_zero");
+        assert_eq!(diagnostics[0].message, "m");
+        assert_eq!((diagnostics[0].line, diagnostics[0].column), (2, 8));
     }
 }
