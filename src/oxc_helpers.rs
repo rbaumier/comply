@@ -1300,6 +1300,68 @@ pub fn node_has_preceding_deprecated_tag(
     })
 }
 
+/// Cyclomatic complexity of every function in a file, computed in one pass.
+///
+/// A decision point is an `if`, `for`, `for…in`, `for…of`, `while`,
+/// `do…while`, `catch`, `switch`, `?:`, or a `&&` / `||` / `??` logical
+/// expression. It counts for its nearest enclosing `Function` or
+/// `ArrowFunctionExpression` only, so a nested function's branches never
+/// inflate its parent. Shared by `cyclomatic-complexity` and
+/// `top-level-function` so the two rules agree on the metric.
+pub struct CyclomaticComplexity {
+    /// Decision points per function, indexed by the function's `NodeId`.
+    decisions: Vec<usize>,
+}
+
+impl CyclomaticComplexity {
+    #[must_use]
+    pub fn of_file(semantic: &Semantic<'_>) -> Self {
+        let nodes = semantic.nodes();
+        let mut decisions = vec![0; nodes.len()];
+        for node in nodes.iter().filter(|node| is_cyclomatic_decision(node.kind())) {
+            // `ancestors` starts at the parent, which is never a function
+            // for a decision node (its parent is a body, block or expression).
+            let enclosing = nodes.ancestors(node.id()).find(|ancestor| {
+                matches!(
+                    ancestor.kind(),
+                    oxc_ast::AstKind::Function(_) | oxc_ast::AstKind::ArrowFunctionExpression(_)
+                )
+            });
+            if let Some(function) = enclosing {
+                decisions[function.id().index()] += 1;
+            }
+        }
+        Self { decisions }
+    }
+
+    /// `1 +` the decision points attributed to `function`.
+    #[must_use]
+    pub fn of(&self, function: oxc_semantic::NodeId) -> usize {
+        1 + self.decisions[function.index()]
+    }
+}
+
+fn is_cyclomatic_decision(kind: oxc_ast::AstKind) -> bool {
+    use oxc_ast::AstKind;
+    use oxc_ast::ast::LogicalOperator;
+    match kind {
+        AstKind::IfStatement(_)
+        | AstKind::ForStatement(_)
+        | AstKind::ForInStatement(_)
+        | AstKind::ForOfStatement(_)
+        | AstKind::WhileStatement(_)
+        | AstKind::DoWhileStatement(_)
+        | AstKind::CatchClause(_)
+        | AstKind::SwitchStatement(_)
+        | AstKind::ConditionalExpression(_) => true,
+        AstKind::LogicalExpression(log) => matches!(
+            log.operator,
+            LogicalOperator::And | LogicalOperator::Or | LogicalOperator::Coalesce
+        ),
+        _ => false,
+    }
+}
+
 /// Convert an oxc byte offset into 1-based `(line, column)`.
 ///
 /// Shared by every rule that emits a diagnostic from a byte offset, whichever

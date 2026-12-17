@@ -3,151 +3,85 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::Language;
-use crate::oxc_helpers::byte_offset_to_line_col;
-use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
+use crate::oxc_helpers::{CyclomaticComplexity, byte_offset_to_line_col};
+use crate::rules::backend::{CheckCtx, OxcCheck};
+use oxc_ast::ast::{BindingPattern, Declaration, Expression, Statement};
 use std::sync::Arc;
 
 pub struct Check;
 
 impl OxcCheck for Check {
-    fn interested_kinds(&self) -> &'static [AstType] {
-        &[AstType::VariableDeclaration]
-    }
-
-    fn run<'a>(
+    fn run_on_semantic<'a>(
         &self,
-        node: &oxc_semantic::AstNode<'a>,
-        ctx: &CheckCtx,
         semantic: &'a oxc_semantic::Semantic<'a>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        let AstKind::VariableDeclaration(decl) = node.kind() else { return };
-
-        // Must be at top level: parent is Program, or parent is
-        // ExportNamedDeclaration whose parent is Program.
-        let parent = semantic.nodes().parent_node(node.id());
-        let is_top_level = match parent.kind() {
-            AstKind::Program(_) => true,
-            AstKind::ExportNamedDeclaration(_) => {
-                let gp = semantic.nodes().parent_node(parent.id());
-                matches!(gp.kind(), AstKind::Program(_))
-            }
-            _ => false,
-        };
-        if !is_top_level {
-            return;
-        }
-
+        ctx: &CheckCtx,
+    ) -> Vec<Diagnostic> {
         let complexity_threshold = ctx.config.threshold("cyclomatic-complexity", "max", ctx.lang);
-
-        for declarator in &decl.declarations {
-            let Some(init) = &declarator.init else { continue };
-            let oxc_ast::ast::Expression::ArrowFunctionExpression(arrow) = init else {
-                continue;
+        // Computed on the first candidate arrow: most files never need it.
+        let mut complexity_of = None;
+        let mut diagnostics = Vec::new();
+        for statement in &semantic.nodes().program().body {
+            let decl = match statement {
+                Statement::VariableDeclaration(decl) => decl,
+                Statement::ExportNamedDeclaration(export) => match &export.declaration {
+                    Some(Declaration::VariableDeclaration(decl)) => decl,
+                    _ => continue,
+                },
+                _ => continue,
             };
+            for declarator in &decl.declarations {
+                let Some(Expression::ArrowFunctionExpression(arrow)) = &declarator.init else {
+                    continue;
+                };
 
-            // An explicit type annotation on the binding (`const fn: T = () => …`)
-            // cannot be carried by a function declaration — there is no
-            // `function fn: T(...)` syntax — so converting would drop the type.
-            // Leave the arrow form alone.
-            if declarator.type_annotation.is_some() {
-                continue;
+                // An explicit type annotation on the binding (`const fn: T = () => …`)
+                // cannot be carried by a function declaration — there is no
+                // `function fn: T(...)` syntax — so converting would drop the type.
+                // Leave the arrow form alone.
+                if declarator.type_annotation.is_some() {
+                    continue;
+                }
+
+                // An arrow complex enough to exceed the cyclomatic-complexity
+                // threshold is already a complexity concern; nudging it to a
+                // declaration is noise, and the conversion would additionally
+                // expose it to `cognitive-complexity`. Leave it alone. (#596)
+                let complexity = complexity_of
+                    .get_or_insert_with(|| CyclomaticComplexity::of_file(semantic))
+                    .of(arrow.node_id.get());
+                if complexity > complexity_threshold {
+                    continue;
+                }
+
+                let name = match &declarator.id {
+                    BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+                    _ => "<unknown>",
+                };
+
+                // PascalCase in a JSX/TSX file = React component convention; the
+                // arrow is intentional (avoids hoisting that breaks hook ordering).
+                if ctx.lang == Language::Tsx && name.starts_with(|c: char| c.is_uppercase()) {
+                    continue;
+                }
+
+                let (line, column) =
+                    byte_offset_to_line_col(ctx.source, declarator.span.start as usize);
+                diagnostics.push(Diagnostic {
+                    path: Arc::clone(&ctx.path_arc),
+                    line,
+                    column,
+                    rule_id: super::META.id.into(),
+                    message: format!(
+                        "Top-level `const {name} = () => ...` — prefer `function {name}(...) {{ ... }}` \
+                         for a named binding, hoisting, and better stack traces."
+                    ),
+                    severity: Severity::Error,
+                    span: None,
+                });
             }
-
-            // An arrow complex enough to exceed the cyclomatic-complexity
-            // threshold is already a complexity concern; nudging it to a
-            // declaration is noise, and the conversion would additionally
-            // expose it to `cognitive-complexity`. Leave it alone. (#596)
-            if arrow_cyclomatic_complexity(arrow.span, semantic) > complexity_threshold {
-                continue;
-            }
-
-            let name = match &declarator.id {
-                oxc_ast::ast::BindingPattern::BindingIdentifier(id) => id.name.as_str(),
-                _ => "<unknown>",
-            };
-
-            // PascalCase in a JSX/TSX file = React component convention; the
-            // arrow is intentional (avoids hoisting that breaks hook ordering).
-            if ctx.lang == Language::Tsx && name.starts_with(|c: char| c.is_uppercase()) {
-                continue;
-            }
-
-            let (line, column) =
-                byte_offset_to_line_col(ctx.source, declarator.span.start as usize);
-            diagnostics.push(Diagnostic {
-                path: Arc::clone(&ctx.path_arc),
-                line,
-                column,
-                rule_id: super::META.id.into(),
-                message: format!(
-                    "Top-level `const {name} = () => ...` — prefer `function {name}(...) {{ ... }}` \
-                     for a named binding, hoisting, and better stack traces."
-                ),
-                severity: Severity::Error,
-                span: None,
-            });
         }
+        diagnostics
     }
-}
-
-/// Cyclomatic complexity of the arrow whose body spans `arrow_span`, counting
-/// branching nodes attributed directly to it (not to nested functions). Mirrors
-/// the `cyclomatic-complexity` rule so the two stay in agreement.
-fn arrow_cyclomatic_complexity(
-    arrow_span: oxc_span::Span,
-    semantic: &oxc_semantic::Semantic<'_>,
-) -> usize {
-    use oxc_ast::ast::LogicalOperator;
-    let nodes = semantic.nodes();
-    let mut complexity = 1usize;
-    for snode in nodes.iter() {
-        let kind = snode.kind();
-        let child_span = match kind {
-            AstKind::IfStatement(s) => s.span,
-            AstKind::ForStatement(s) => s.span,
-            AstKind::ForInStatement(s) => s.span,
-            AstKind::ForOfStatement(s) => s.span,
-            AstKind::WhileStatement(s) => s.span,
-            AstKind::DoWhileStatement(s) => s.span,
-            AstKind::CatchClause(s) => s.span,
-            AstKind::SwitchStatement(s) => s.span,
-            AstKind::ConditionalExpression(s) => s.span,
-            AstKind::LogicalExpression(s) => s.span,
-            _ => continue,
-        };
-        if child_span.start < arrow_span.start || child_span.end > arrow_span.end {
-            continue;
-        }
-        if let AstKind::LogicalExpression(log) = kind
-            && !matches!(
-                log.operator,
-                LogicalOperator::And | LogicalOperator::Or | LogicalOperator::Coalesce
-            )
-        {
-            continue;
-        }
-        if nearest_function_span(snode.id(), nodes) != Some(arrow_span) {
-            continue;
-        }
-        complexity += 1;
-    }
-    complexity
-}
-
-/// Walk up ancestors to find the nearest enclosing function's span.
-fn nearest_function_span(
-    node_id: oxc_semantic::NodeId,
-    nodes: &oxc_semantic::AstNodes,
-) -> Option<oxc_span::Span> {
-    for kind in nodes.ancestor_kinds(node_id).skip(1) {
-        match kind {
-            AstKind::Function(f) => return Some(f.span),
-            AstKind::ArrowFunctionExpression(a) => return Some(a.span),
-            _ => {}
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -187,6 +121,24 @@ mod tests {
         body.push_str("  return 'default';\n};\n");
         let diags = crate::rules::test_helpers::run_rule(&Check, &body, "t.ts");
         assert!(diags.is_empty(), "high-complexity arrow should not flag, got {diags:#?}");
+    }
+
+    #[test]
+    fn nested_function_branches_do_not_exempt_arrow() {
+        // The 20 branches belong to the inner function, not the arrow.
+        let mut body = String::from("export const wrap = (code: string) => {\n  function inner() {\n");
+        for c in 'a'..='t' {
+            body.push_str(&format!("    if (code === '{c}') return '{c}';\n"));
+        }
+        body.push_str("    return 'default';\n  }\n  return inner;\n};\n");
+        let diags = crate::rules::test_helpers::run_rule(&Check, &body, "t.ts");
+        assert_eq!(diags.len(), 1, "{diags:#?}");
+    }
+
+    #[test]
+    fn non_top_level_arrow_not_flagged() {
+        let src = "function host() {\n  const inner = () => 1;\n  return inner;\n}\nnamespace N {\n  export const g = () => 2;\n}\n";
+        assert!(crate::rules::test_helpers::run_rule(&Check, src, "t.ts").is_empty());
     }
 
     // React component exemption in .tsx/.jsx files (issue #792)
