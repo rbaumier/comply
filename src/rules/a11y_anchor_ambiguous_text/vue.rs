@@ -2,7 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{element_text_content, extract_elements, is_vue_file};
+use crate::rules::vue_template_helpers::{element_text_content, is_vue_file, template_elements};
 
 const AMBIGUOUS_TEXTS: &[&str] = &[
     "click here",
@@ -22,7 +22,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             if elem.tag != "a" {
                 continue;
             }

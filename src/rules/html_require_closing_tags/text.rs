@@ -18,7 +18,7 @@ use rustc_hash::FxHashMap;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    extract_elements, extract_template, is_vue_file, mask_html_comments,
+    elements_in, extract_template, is_vue_file, mask_html_comments,
 };
 
 const VOID_ELEMENTS: &[&str] = &[
@@ -46,7 +46,7 @@ impl TextCheck for Check {
         // Collect every opening (non-self-closing, non-void) tag with the span
         // of the tag itself, which is what an unclosed-tag report names.
         let mut openings: Vec<(String, (usize, usize))> = Vec::new();
-        for elem in extract_elements(&source) {
+        for elem in elements_in(&source, template) {
             if elem.self_closing {
                 continue;
             }

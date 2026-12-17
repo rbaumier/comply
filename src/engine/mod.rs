@@ -448,7 +448,11 @@ fn dispatch_with_lang(
         project,
         file: &file_ctx,
         lang: file.language,
-        memo: Default::default(),
+        memo: crate::rules::backend::FileMemo::with_vue_sfc_tree(
+            tree.as_ref()
+                .filter(|_| file.language == Language::Vue)
+                .cloned(),
+        ),
     };
     let mut diagnostics = Vec::new();
 

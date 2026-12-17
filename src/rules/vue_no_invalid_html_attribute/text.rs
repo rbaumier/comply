@@ -2,7 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{attr_value, extract_elements, is_vue_file};
+use crate::rules::vue_template_helpers::{attr_value, is_vue_file, template_elements};
 
 /// Valid `rel` values for `<a>` elements.
 const VALID_A_RELS: &[&str] = &[
@@ -57,7 +57,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             let valid_rels = match elem.tag {
                 "a" => VALID_A_RELS,
                 "link" => VALID_LINK_RELS,

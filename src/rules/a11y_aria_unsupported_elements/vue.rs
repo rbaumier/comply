@@ -3,7 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    collect_attr_names, extract_elements, has_attr, is_vue_file,
+    collect_attr_names, has_attr, is_vue_file, template_elements,
 };
 
 const UNSUPPORTED: &[&str] = &[
@@ -19,7 +19,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             if !UNSUPPORTED.contains(&elem.tag) {
                 continue;
             }

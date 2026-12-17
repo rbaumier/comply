@@ -3,16 +3,15 @@
 use crate::diagnostic::Diagnostic;
 use crate::rules::backend::{AstCheck, CheckCtx};
 use crate::rules::sql_helpers::TS_STRING_KINDS;
-use crate::rules::vue_sfc::{self, ScriptBlock};
 use crate::rules::walker::collect_nodes_of_kinds;
 
 #[derive(Debug)]
 pub struct Check;
 
 impl AstCheck for Check {
-    fn check(&self, ctx: &CheckCtx, tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
-        let blocks = vue_sfc::extract_scripts(tree, ctx.source);
-        if blocks.is_empty() {
+    fn check(&self, ctx: &CheckCtx, _tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
+        let scripts = ctx.vue_ts_scripts();
+        if scripts.is_empty() {
             return Vec::new();
         }
         let min_length = ctx.config.threshold("no-duplicate-string", "min_length", ctx.lang);
@@ -23,21 +22,10 @@ impl AstCheck for Check {
         // a string used in both the regular `<script>` and in
         // `<script setup>` counts as two.
         let mut occurrences = super::Occurrences::default();
-        let mut inner_trees: Vec<(ScriptBlock<'_>, tree_sitter::Tree)> = Vec::new();
-        for block in blocks {
-            let mut parser = tree_sitter::Parser::new();
-            if parser
-                .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
-                .is_err()
-            {
-                continue;
-            }
-            let Some(inner_tree) = parser.parse(block.text, None) else {
-                continue;
-            };
-            inner_trees.push((block, inner_tree));
-        }
-        for (block, inner_tree) in &inner_trees {
+        let inner_trees = scripts
+            .iter()
+            .filter_map(|script| script.tree.as_ref().map(|tree| (&script.block, tree)));
+        for (block, inner_tree) in inner_trees {
             let source_bytes = block.text.as_bytes();
             for node in collect_nodes_of_kinds(inner_tree, TS_STRING_KINDS) {
                 let Ok(raw) = node.utf8_text(source_bytes) else {
@@ -100,5 +88,17 @@ mod tests {
         let src =
             "<script>\nconst a = \"short\";\nconst b = \"short\";\nconst c = \"short\";\n</script>";
         assert!(run(src).is_empty());
+    }
+
+    #[test]
+    fn counts_occurrences_across_script_blocks() {
+        // Two occurrences in `<script>` plus one in `<script setup>` reach the
+        // threshold of three only when both blocks are counted together.
+        let src = concat!(
+            "<script>\nconst a = \"hello world\";\nconst b = \"hello world\";\n</script>\n",
+            "<script setup>\nconst c = \"hello world\";\n</script>",
+        );
+        let diagnostics = run(src);
+        assert_eq!(diagnostics.len(), 1);
     }
 }

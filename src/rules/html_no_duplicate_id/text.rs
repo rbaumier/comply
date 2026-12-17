@@ -16,7 +16,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    attr_value, extract_elements, is_vue_file, mask_html_comments,
+    attr_value, is_vue_file, mask_html_comments, template_elements,
 };
 
 #[derive(Debug)]
@@ -58,7 +58,7 @@ impl TextCheck for Check {
 
         // Group every static-id occurrence by value, preserving source order.
         let mut groups: Vec<(String, Vec<Occurrence>)> = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             // Only consider static `id="..."` — not `:id` or `v-bind:id`.
             let Some(value) = static_id_value(elem.attrs) else {
                 continue;

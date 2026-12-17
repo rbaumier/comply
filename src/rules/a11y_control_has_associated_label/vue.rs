@@ -3,7 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    attr_value, extract_elements, has_attr, has_text_content, is_vue_file,
+    attr_value, has_attr, has_text_content, is_vue_file, template_elements,
 };
 
 const INTERACTIVE: &[&str] = &["button", "input", "select", "textarea"];
@@ -39,7 +39,7 @@ impl TextCheck for Check {
         if !is_vue_file(ctx.path) {
             return Vec::new();
         }
-        let elements = extract_elements(ctx.source);
+        let elements = template_elements(ctx);
         // Byte spans of every `<label> … </label>` in the template. A form
         // control nested inside one is labeled implicitly by HTML5, so it needs
         // no `aria-label`/`aria-labelledby` — mirroring the JSX backend's

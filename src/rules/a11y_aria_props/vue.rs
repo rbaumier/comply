@@ -3,7 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::vue_template_helpers::{
-    collect_attr_names, extract_elements, is_custom_component_tag, is_vue_file,
+    collect_attr_names, is_custom_component_tag, is_vue_file, template_elements,
 };
 
 const VALID_ARIA: &[&str] = &[
@@ -66,7 +66,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             // `aria-*` validation applies only to native HTML elements. On a
             // custom Vue component (`<o-notification>`, `<MyComponent>`) an
             // `aria-*` attribute is a component prop the component consumes

@@ -7,7 +7,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{extract_template, is_vue_file};
+use crate::rules::vue_template_helpers::is_vue_file;
 
 #[derive(Debug)]
 pub struct Check;
@@ -63,7 +63,7 @@ impl TextCheck for Check {
         if !is_vue_file(ctx.path) {
             return Vec::new();
         }
-        let Some(template) = extract_template(ctx.source) else {
+        let Some(template) = ctx.vue_template() else {
             return Vec::new();
         };
         let template_offset = template.as_ptr() as usize - ctx.source.as_ptr() as usize;

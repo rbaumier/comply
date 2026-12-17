@@ -2,7 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{extract_elements, is_vue_file};
+use crate::rules::vue_template_helpers::{is_vue_file, template_elements};
 
 const DISTRACTING: &[&str] = &["marquee", "blink"];
 
@@ -15,7 +15,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             if DISTRACTING.contains(&elem.tag) {
                 diagnostics.push(Diagnostic::at_offset(
                     std::sync::Arc::clone(&ctx.path_arc),

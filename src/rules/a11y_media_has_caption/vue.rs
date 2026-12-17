@@ -2,7 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{extract_elements, is_vue_file};
+use crate::rules::vue_template_helpers::{is_vue_file, template_elements};
 
 #[derive(Debug)]
 pub struct Check;
@@ -14,7 +14,7 @@ impl TextCheck for Check {
         }
         let mut diagnostics = Vec::new();
         let lines: Vec<&str> = ctx.source.lines().collect();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             if elem.tag != "video" && elem.tag != "audio" {
                 continue;
             }

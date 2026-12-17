@@ -6,7 +6,7 @@ use rustc_hash::FxHashSet;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{extract_elements, is_obsolete_html_tag, is_vue_file};
+use crate::rules::vue_template_helpers::{is_obsolete_html_tag, is_vue_file, template_elements};
 
 #[derive(Debug)]
 pub struct Check;
@@ -279,19 +279,12 @@ fn tag_to_pascal_case(tag: &str) -> String {
 /// spelling of a PascalCase-registered component and must not be flagged.
 /// Type-only imports (`import type { User }`) are excluded: a type is never a
 /// component, so a lowercase tag colliding with a type name still fires.
-fn script_pascal_case_identifiers(source: &str) -> FxHashSet<String> {
-    let mut tree_sitter_parser = tree_sitter::Parser::new();
+fn script_pascal_case_identifiers(ctx: &CheckCtx) -> FxHashSet<String> {
     let mut idents = FxHashSet::default();
-    if tree_sitter_parser
-        .set_language(&tree_sitter_vue_updated::language())
-        .is_err()
-    {
-        return idents;
-    }
-    let Some(tree) = tree_sitter_parser.parse(source, None) else {
+    let Some(tree) = ctx.vue_sfc_tree() else {
         return idents;
     };
-    for block in crate::rules::vue_sfc::extract_scripts(&tree, source) {
+    for block in crate::rules::vue_sfc::extract_scripts(tree, ctx.source) {
         collect_import_bindings(block.text, &mut idents);
         collect_component_registrations(block.text, &mut idents);
     }
@@ -380,8 +373,8 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        let script_components = script_pascal_case_identifiers(ctx.source);
-        for elem in extract_elements(ctx.source) {
+        let script_components = script_pascal_case_identifiers(ctx);
+        for elem in template_elements(ctx) {
             // Skip HTML built-in tags, web components, Vue built-ins, and
             // custom-renderer built-ins (e.g. TresJS `<primitive>`).
             if is_html_builtin(elem.tag) || is_vue_builtin(elem.tag) || is_renderer_builtin(elem.tag)

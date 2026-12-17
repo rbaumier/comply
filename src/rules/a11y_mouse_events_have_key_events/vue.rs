@@ -2,7 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{extract_elements, has_attr, is_vue_file};
+use crate::rules::vue_template_helpers::{has_attr, is_vue_file, template_elements};
 
 #[derive(Debug)]
 pub struct Check;
@@ -13,7 +13,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             let has_mouseover =
                 has_attr(elem.attrs, "@mouseover") || has_attr(elem.attrs, "v-on:mouseover");
             let has_mouseout =

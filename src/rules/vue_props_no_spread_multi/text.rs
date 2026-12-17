@@ -4,7 +4,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{extract_elements, is_vue_file};
+use crate::rules::vue_template_helpers::{is_vue_file, template_elements};
 
 #[derive(Debug)]
 pub struct Check;
@@ -15,7 +15,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             // Count `v-bind=` occurrences in attrs (spread binding in Vue).
             let spread_count = elem.attrs.matches("v-bind=").count();
             if spread_count > 1 {

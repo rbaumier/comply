@@ -2,7 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::vue_template_helpers::{attr_value, extract_elements, has_attr, is_vue_file};
+use crate::rules::vue_template_helpers::{attr_value, has_attr, is_vue_file, template_elements};
 
 const VALID_TYPES: &[&str] = &["button", "submit", "reset"];
 
@@ -15,7 +15,7 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        for elem in extract_elements(ctx.source) {
+        for elem in template_elements(ctx) {
             if elem.tag != "button" {
                 continue;
             }

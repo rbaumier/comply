@@ -34,6 +34,47 @@ pub struct ScriptBlock<'src> {
     pub lang: Option<&'src str>,
 }
 
+/// A `<script>` block with its body parsed by the TypeScript grammar.
+/// `tree` is `None` when tree-sitter yields no tree for the body.
+#[derive(Debug)]
+pub struct VueTsScript<'src> {
+    pub block: ScriptBlock<'src>,
+    pub tree: Option<tree_sitter::Tree>,
+}
+
+/// `source` parsed with the Vue SFC grammar. Rules read the per-file parse
+/// through [`CheckCtx::vue_sfc_tree`](crate::rules::backend::CheckCtx::vue_sfc_tree)
+/// instead of calling this.
+pub fn parse_sfc(source: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_vue_updated::language())
+        .ok()?;
+    parser.parse(source, None)
+}
+
+/// Every `<script>` block of the Vue `tree` with its body parsed as
+/// TypeScript (`LANGUAGE_TYPESCRIPT`, whatever the block's `lang`).
+pub(crate) fn parse_ts_scripts<'src>(
+    tree: &tree_sitter::Tree,
+    source: &'src str,
+) -> Vec<VueTsScript<'src>> {
+    let mut parser = tree_sitter::Parser::new();
+    let is_typescript_loaded = parser
+        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+        .is_ok();
+    if !is_typescript_loaded {
+        return Vec::new();
+    }
+    extract_scripts(tree, source)
+        .into_iter()
+        .map(|block| {
+            let tree = parser.parse(block.text, None);
+            VueTsScript { block, tree }
+        })
+        .collect()
+}
+
 /// Walk a Vue tree and return every `<script>` block's raw text plus
 /// its position in the original source. Returns an empty Vec if the
 /// file has no `<script>` section. Silent if the tree isn't from the
@@ -221,16 +262,11 @@ fn tag_close_offset(bytes: &[u8], from: usize) -> Option<usize> {
 /// since they hold no operand-shaped code. If the source is not a Vue SFC
 /// (the grammar finds neither a `script_element` nor a `template_element`),
 /// the source is returned unchanged so plain-script callers are unaffected.
+/// `tree` is the Vue parse of `source` ([`parse_sfc`]); `None` returns `source`
+/// unchanged.
 #[must_use]
-pub fn mask_non_code_blocks(source: &str) -> String {
-    let mut parser = tree_sitter::Parser::new();
-    if parser
-        .set_language(&tree_sitter_vue_updated::language())
-        .is_err()
-    {
-        return source.to_string();
-    }
-    let Some(tree) = parser.parse(source, None) else {
+pub fn mask_non_code_blocks(tree: Option<&tree_sitter::Tree>, source: &str) -> String {
+    let Some(tree) = tree else {
         return source.to_string();
     };
 
@@ -238,11 +274,11 @@ pub fn mask_non_code_blocks(source: &str) -> String {
     // to keep. Reusing the existing extractors means the same grammar-driven
     // block selection that the rest of vue_sfc uses.
     let mut keep: Vec<std::ops::Range<usize>> = Vec::new();
-    for block in extract_scripts(&tree, source) {
+    for block in extract_scripts(tree, source) {
         let start = block.text.as_ptr() as usize - source.as_ptr() as usize;
         keep.push(start..start + block.text.len());
     }
-    if let Some(template) = template_block(&tree, source) {
+    if let Some(template) = template_block(tree, source) {
         let start = template.as_ptr() as usize - source.as_ptr() as usize;
         keep.push(start..start + template.len());
     }
@@ -286,21 +322,15 @@ pub fn mask_non_code_blocks(source: &str) -> String {
 /// unaffected.
 ///
 /// A text-scan rule runs against the result so a needle that appears only in
-/// commented-out JS is never matched.
+/// commented-out JS is never matched. `tree` is the Vue parse of `source`
+/// ([`parse_sfc`]); `None` returns `source` unchanged.
 #[must_use]
-pub fn mask_script_comments(source: &str) -> String {
-    let mut parser = tree_sitter::Parser::new();
-    if parser
-        .set_language(&tree_sitter_vue_updated::language())
-        .is_err()
-    {
-        return source.to_string();
-    }
-    let Some(tree) = parser.parse(source, None) else {
+pub fn mask_script_comments(tree: Option<&tree_sitter::Tree>, source: &str) -> String {
+    let Some(tree) = tree else {
         return source.to_string();
     };
     let mut out = source.as_bytes().to_vec();
-    for block in extract_scripts(&tree, source) {
+    for block in extract_scripts(tree, source) {
         let start = block.text.as_ptr() as usize - source.as_ptr() as usize;
         let masked = crate::oxc_helpers::mask_comments(block.text);
         // `mask_comments` is offset-preserving, so the masked body has the same
@@ -495,7 +525,7 @@ mod tests {
             ".x { color: red }\n",
             "</style>",
         );
-        let masked = mask_non_code_blocks(src);
+        let masked = mask_non_code_blocks(parse_sfc(src).as_ref(), src);
         // Offset-preserving: identical byte length and newline positions.
         assert_eq!(masked.len(), src.len());
         let nl = |s: &str| {
@@ -521,7 +551,7 @@ mod tests {
         // A multibyte char inside a blanked custom block must not corrupt UTF-8;
         // the result stays valid and offset-preserving.
         let src = "<docs>\n最多显示\n</docs>\n<script setup>\nconst c = ref(0)\n</script>";
-        let masked = mask_non_code_blocks(src);
+        let masked = mask_non_code_blocks(parse_sfc(src).as_ref(), src);
         assert_eq!(masked.len(), src.len());
         assert!(!masked.contains("最多显示"));
         assert!(masked.contains("const c = ref(0)"));
@@ -531,13 +561,13 @@ mod tests {
     fn mask_returns_plain_script_unchanged() {
         // Non-SFC source (no script_element/template_element) passes through.
         let src = "const x = 1;\nconst y = x + 1;";
-        assert_eq!(mask_non_code_blocks(src), src);
+        assert_eq!(mask_non_code_blocks(parse_sfc(src).as_ref(), src), src);
     }
 
     #[test]
     fn mask_script_comments_blanks_line_and_block_comments() {
         let source = "<script setup>\nconst a = 1 // gone\n/* also gone */\n</script>";
-        let masked = mask_script_comments(source);
+        let masked = mask_script_comments(parse_sfc(source).as_ref(), source);
         assert!(!masked.contains("gone"));
         assert!(masked.contains("const a = 1"));
         // Offset-preserving: same byte length and newline positions.
@@ -549,7 +579,10 @@ mod tests {
     fn mask_script_comments_keeps_string_slashes() {
         // `//` inside a string literal is not a comment; it must survive.
         let source = "<script setup>\nconst u = 'http://a'\n</script>";
-        assert_eq!(mask_script_comments(source), source);
+        assert_eq!(
+            mask_script_comments(parse_sfc(source).as_ref(), source),
+            source
+        );
     }
 
     #[test]
@@ -557,7 +590,7 @@ mod tests {
         // `//` in `<template>` is literal text, not a JS comment, so it is kept.
         let source =
             "<template>\n  <a>http://x</a>\n</template>\n<script setup>\nconst a = 1\n</script>";
-        assert!(mask_script_comments(source).contains("http://x"));
+        assert!(mask_script_comments(parse_sfc(source).as_ref(), source).contains("http://x"));
     }
 
     #[test]
@@ -565,7 +598,7 @@ mod tests {
         // A multibyte char inside a masked comment must not corrupt UTF-8; the
         // result stays valid and offset-preserving.
         let source = "<script setup>\nconst a = 1 // café\n</script>";
-        let masked = mask_script_comments(source);
+        let masked = mask_script_comments(parse_sfc(source).as_ref(), source);
         assert_eq!(masked.len(), source.len());
         assert!(!masked.contains("café"));
         assert!(masked.contains("const a = 1"));
@@ -575,7 +608,10 @@ mod tests {
     fn mask_script_comments_non_sfc_unchanged() {
         // No `<script>` block: the source is returned unchanged.
         let source = "<template>\n  <div>hi</div>\n</template>";
-        assert_eq!(mask_script_comments(source), source);
+        assert_eq!(
+            mask_script_comments(parse_sfc(source).as_ref(), source),
+            source
+        );
     }
 
     #[test]
