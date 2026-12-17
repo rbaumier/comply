@@ -391,6 +391,9 @@ pub struct ImportIndex {
     rust_unresolved_mod_names: FxHashSet<String>,
     /// Rust-only: directories whose modules an `include!` or a macro may declare.
     rust_opaque_mod_dirs: FxHashSet<PathBuf>,
+    /// Rust-only: indexed files Cargo builds as crate roots by convention.
+    /// See [`is_conventional_rust_crate_root`].
+    rust_crate_roots: Vec<PathBuf>,
     /// Rust-only: canonical file → the enums it declares, for files whose
     /// source passes [`crate::project::source_declares_enum`].
     rust_enums: FxHashMap<PathBuf, FxHashMap<String, crate::project::EnumDecl>>,
@@ -467,6 +470,12 @@ impl ImportIndex {
         let rust_mod_children: FxHashSet<PathBuf> = mod_edges.values().flatten().cloned().collect();
         let rust_unresolved_mod_names = std::mem::take(&mut rust_graph.unresolved_mod_names);
         let rust_opaque_mod_dirs = std::mem::take(&mut rust_graph.opaque_mod_dirs);
+        let rust_crate_roots: Vec<PathBuf> = per_file
+            .iter()
+            .map(|(p, _)| p)
+            .filter(|p| is_conventional_rust_crate_root(p))
+            .cloned()
+            .collect();
 
         // Load module resolver (tsconfig paths + node_modules) for TS resolution.
         // Discovers all tsconfigs reachable from the indexed files so each
@@ -767,6 +776,7 @@ impl ImportIndex {
             rust_mod_children,
             rust_unresolved_mod_names,
             rust_opaque_mod_dirs,
+            rust_crate_roots,
             rust_enums,
             augmented_exports,
             dom_tree_methods,
@@ -1136,6 +1146,12 @@ impl ImportIndex {
     #[must_use]
     pub fn has_opaque_rust_mods_in(&self, dir: &Path) -> bool {
         self.rust_opaque_mod_dirs.contains(dir)
+    }
+
+    /// True when some indexed crate root sits under `dir`.
+    #[must_use]
+    pub fn indexes_rust_crate_root_under(&self, dir: &Path) -> bool {
+        self.rust_crate_roots.iter().any(|root| root.starts_with(dir))
     }
 }
 
@@ -7654,6 +7670,14 @@ mod tests {
         }
         assert!(!names.contains(&"private"));
         assert!(!names.contains(&"Hidden"));
+    }
+
+    #[test]
+    fn indexes_rust_crate_root_under_only_the_dirs_holding_a_root() {
+        let (_dir, index, paths) = build_index(&[("src/lib.rs", "mod a;"), ("src/a.rs", ""), ("other/b.rs", "")]);
+        let src = paths[0].parent().unwrap();
+        assert!(index.indexes_rust_crate_root_under(src));
+        assert!(!index.indexes_rust_crate_root_under(paths[2].parent().unwrap()));
     }
 
     #[test]
