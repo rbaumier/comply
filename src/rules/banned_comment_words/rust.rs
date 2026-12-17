@@ -11,7 +11,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
-use crate::rules::comment_blocks::{self, RawComment};
+use crate::rules::comment_blocks::{self, CommentSpan};
 use crate::rules::rust_helpers::{is_safety_marker, is_test_code};
 use std::sync::Arc;
 
@@ -25,11 +25,11 @@ struct Match {
     start_byte: usize,
 }
 
-/// What the walk collects: every comment, so the block budget can be measured
-/// over the runs a reader sees, and the matches inside them.
+/// What the walk collects: where every comment sits, so the block budget can
+/// be measured over the runs a reader sees, and the matches inside them.
 #[derive(Default)]
 struct State {
-    comments: Vec<RawComment>,
+    comments: Vec<CommentSpan>,
     matches: Vec<Match>,
 }
 
@@ -50,9 +50,7 @@ impl AstCheck for Check {
         _diagnostics: &mut Vec<Diagnostic>,
     ) {
         let collected = state.unwrap().downcast_mut::<State>().unwrap();
-        if let Some(comment) = comment_blocks::from_tree_sitter(&node, ctx.source) {
-            collected.comments.push(comment);
-        }
+        collected.comments.push(CommentSpan::of(&node));
         let source = ctx.source.as_bytes();
         let Ok(text) = node.utf8_text(source) else {
             return;
@@ -96,8 +94,18 @@ impl AstCheck for Check {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let collected = *state.unwrap().downcast::<State>().unwrap();
+        // The blocks only decide which matches to drop, so a file without one
+        // never pays for merging them.
+        if collected.matches.is_empty() {
+            return;
+        }
+        let comments = collected
+            .comments
+            .into_iter()
+            .filter_map(|span| span.to_raw(ctx.source))
+            .collect();
         let budget = super::explanation_budget(ctx);
-        let explained = super::explained_rows(collected.comments, ctx.source, budget);
+        let explained = super::explained_rows(comments, ctx.source, budget);
         for found in collected
             .matches
             .iter()

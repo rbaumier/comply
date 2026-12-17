@@ -14,6 +14,21 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
+        let mut found = Vec::new();
+        for comment in semantic.comments() {
+            let start = comment.span.start as usize;
+            let end = comment.span.end as usize;
+            let Some(text) = ctx.source.get(start..end) else {
+                continue;
+            };
+            if let Some((word, offset)) = super::find_banned_word(text) {
+                found.push((word, start + offset));
+            }
+        }
+        // Blocks are merged only to filter matches, as in the Rust backend.
+        if found.is_empty() {
+            return Vec::new();
+        }
         let budget = super::explanation_budget(ctx);
         let explained = super::explained_rows(
             comment_blocks::from_oxc(semantic, ctx.source),
@@ -21,19 +36,10 @@ impl OxcCheck for Check {
             budget,
         );
         let mut diagnostics = Vec::new();
-        for comment in semantic.comments() {
-            let start = comment.span.start as usize;
-            let end = comment.span.end as usize;
-            let Some(text) = ctx.source.get(start..end) else {
-                continue;
-            };
-            let Some((word, offset)) = super::find_banned_word(text) else {
-                continue;
-            };
+        for (word, word_start) in found {
             // Anchor on the word, not on the comment: a `/* … */` block runs
             // over as many lines as the author wrote, and the opening line
             // often holds none of what the message is about.
-            let word_start = start + offset;
             let (line, column) = byte_offset_to_line_col(ctx.source, word_start);
             if explained.contains(&line) {
                 continue;
@@ -183,6 +189,12 @@ export const c = 3;
     #[test]
     fn allows_banned_word_in_a_block_over_the_word_budget_issue_8184() {
         assert!(run(JSDIFF_BLOCK).is_empty());
+    }
+
+    #[test]
+    fn flags_a_short_block_next_to_one_over_the_word_budget() {
+        let src = format!("{JSDIFF_BLOCK}\n// we could just write the shorter form\nexport const d = 4;\n");
+        assert_eq!(run(&src).len(), 1);
     }
 
     #[test]

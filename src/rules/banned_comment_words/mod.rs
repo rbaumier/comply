@@ -25,7 +25,9 @@ use crate::rules::RuleDef;
 use crate::rules::backend::{Backend, CheckCtx};
 use crate::rules::comment_blocks::{self, RawComment};
 use crate::rules::meta::RuleMeta;
+use crate::rules::term_list::{TermList, TermMatch};
 use rustc_hash::FxHashSet;
+use std::sync::LazyLock;
 
 pub const META: RuleMeta = RuleMeta {
     id: "banned-comment-words",
@@ -89,27 +91,23 @@ const BANNED: &[&str] = &[
 /// copy are positions in `text`. It also lands on a `char` boundary, since a
 /// match starts on an ASCII letter and no UTF-8 continuation byte is ASCII.
 pub(crate) fn find_banned_word(text: &str) -> Option<(&'static str, usize)> {
-    let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    for &word in BANNED {
-        let needle = word.as_bytes();
-        if needle.len() > bytes.len() {
-            continue;
-        }
-        let mut i = 0;
-        while i + needle.len() <= bytes.len() {
-            let end = i + needle.len();
-            if &bytes[i..end] == needle
-                && (i == 0 || !bytes[i - 1].is_ascii_alphabetic())
-                && (end == bytes.len() || !bytes[end].is_ascii_alphabetic())
-                && is_dismissive(word, &lower[..i], &lower[end..])
-            {
-                return Some((word, i));
-            }
-            i += 1;
-        }
+    static MATCHER: LazyLock<TermList> = LazyLock::new(|| TermList::new(BANNED));
+    let mut candidates: Vec<TermMatch> = MATCHER.bounded_matches(text).collect();
+    if candidates.is_empty() {
+        return None;
     }
-    None
+    candidates.sort_unstable();
+    let lower = text.to_ascii_lowercase();
+    candidates
+        .into_iter()
+        .find(|found| {
+            is_dismissive(
+                BANNED[found.index],
+                &lower[..found.start],
+                &lower[found.end..],
+            )
+        })
+        .map(|found| (BANNED[found.index], found.start))
 }
 
 /// The source rows of every comment block in `comments` that spends more than
@@ -287,6 +285,24 @@ pub fn register() -> RuleDef {
 #[cfg(test)]
 mod tests {
     use super::find_banned_word;
+
+    #[test]
+    fn list_order_beats_text_position() {
+        assert_eq!(find_banned_word("just simply call it"), Some(("simply", 5)));
+    }
+
+    #[test]
+    fn rejected_occurrence_falls_through_to_a_later_one_of_the_same_word() {
+        assert_eq!(
+            find_banned_word("is just one, then just call"),
+            Some(("just", 18))
+        );
+    }
+
+    #[test]
+    fn uppercase_match_keeps_its_byte_offset() {
+        assert_eq!(find_banned_word("Foo SIMPLY bar"), Some(("simply", 4)));
+    }
 
     #[test]
     fn allows_negated_banned_word_issue_6460() {
