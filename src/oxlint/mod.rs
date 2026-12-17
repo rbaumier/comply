@@ -199,20 +199,30 @@ fn require_at_least(
     })
 }
 
-/// Invoke oxlint on the given TS/JS files and return unified diagnostics.
+/// The oxlint groups that need no `ProjectCtx`, ready for [`finish_with_project`].
+pub struct Projectless {
+    diagnostics: Vec<Diagnostic>,
+    module_aware: Vec<(&'static str, &'static RuleMeta, Severity)>,
+}
+
+/// Run the syntactic and type-aware oxlint groups on the given TS/JS files.
+/// Neither group reads the project, so this runs before it loads.
 ///
 /// `backend` gates the tsgolint rule set and the `--type-aware` flag.
 /// oxlint receives it through `OXLINT_TSGOLINT_PATH`.
 /// Without one, the pass stays syntactic and fast.
 #[must_use = "diagnostics from oxlint must be reported"]
-pub fn lint_files(
+pub fn lint_files_projectless(
     files: &[&SourceFile],
     config: &crate::config::Config,
-    project: &ProjectCtx,
     backend: Option<&TypeAwareBackend>,
-) -> Result<Vec<Diagnostic>> {
+) -> Result<Projectless> {
+    let empty = || Projectless {
+        diagnostics: Vec::new(),
+        module_aware: Vec::new(),
+    };
     if files.is_empty() {
-        return Ok(vec![]);
+        return Ok(empty());
     }
     let oxlint_bindings = crate::rules::collect_oxlint_bindings();
     let tsgolint_bindings = if backend.is_some() {
@@ -221,40 +231,56 @@ pub fn lint_files(
         Vec::new()
     };
     if oxlint_bindings.is_empty() && tsgolint_bindings.is_empty() {
-        return Ok(vec![]);
+        return Ok(empty());
     }
-    let (module_aware_oxlint, standard_oxlint): (Vec<_>, Vec<_>) = oxlint_bindings
+    let (module_aware, standard_oxlint): (Vec<_>, Vec<_>) = oxlint_bindings
         .into_iter()
         .partition(|(key, _, _)| is_require_import_rule(key));
 
-    let mut all = Vec::new();
-    if !standard_oxlint.is_empty() {
-        all.extend(lint_files_with_bindings(
-            files,
-            config,
-            &standard_oxlint,
-            None,
-        )?);
-    }
-
     let type_aware_ts = type_aware_files(files);
-    if !type_aware_ts.is_empty() && !tsgolint_bindings.is_empty() {
-        all.extend(lint_files_with_bindings(
-            &type_aware_ts,
-            config,
-            &tsgolint_bindings,
-            backend,
-        )?);
-    }
+    // The type-aware group is the long pole: it runs beside the syntactic one.
+    let (standard, type_aware) = std::thread::scope(|scope| {
+        let type_aware = scope.spawn(|| {
+            if type_aware_ts.is_empty() || tsgolint_bindings.is_empty() {
+                return Ok(Vec::new());
+            }
+            lint_files_with_bindings(&type_aware_ts, config, &tsgolint_bindings, backend)
+        });
+        let standard = if standard_oxlint.is_empty() {
+            Ok(Vec::new())
+        } else {
+            lint_files_with_bindings(files, config, &standard_oxlint, None)
+        };
+        let type_aware = type_aware
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        (standard, type_aware)
+    });
+    let mut diagnostics = standard?;
+    diagnostics.extend(type_aware?);
+    Ok(Projectless {
+        diagnostics,
+        module_aware,
+    })
+}
 
+/// Run the module-aware oxlint group, which needs the project's ES-module
+/// context, then drop every delegated diagnostic the project or the
+/// generated/minified gate exempts.
+#[must_use = "diagnostics from oxlint must be reported"]
+pub fn finish_with_project(
+    files: &[&SourceFile],
+    config: &crate::config::Config,
+    project: &ProjectCtx,
+    projectless: Projectless,
+) -> Result<Vec<Diagnostic>> {
+    let Projectless {
+        diagnostics: mut all,
+        module_aware,
+    } = projectless;
     let esm = es_module_files(files, project);
-    if !esm.is_empty() && !module_aware_oxlint.is_empty() {
-        all.extend(lint_files_with_bindings(
-            &esm,
-            config,
-            &module_aware_oxlint,
-            None,
-        )?);
+    if !esm.is_empty() && !module_aware.is_empty() {
+        all.extend(lint_files_with_bindings(&esm, config, &module_aware, None)?);
     }
 
     let mut source_cache: FxHashMap<PathBuf, Option<String>> = FxHashMap::default();

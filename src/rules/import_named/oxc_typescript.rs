@@ -654,7 +654,7 @@ mod tests {
         std::os::unix::fs::symlink(&member, nm.join("sql-mssql")).unwrap();
 
         // Root-level source so common_ancestor is the monorepo root, letting
-        // detect_project_root find the root package.json with `workspaces`.
+        // `ProjectCtx::detect_root` find the root package.json with `workspaces`.
         fs::write(dir.path().join("root.ts"), "export const root = 1;\n").unwrap();
         let mut source_files: Vec<SourceFile> = Vec::new();
         for rel in [
