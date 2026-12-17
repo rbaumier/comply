@@ -87,9 +87,9 @@ fn is_jsdoc_name_tag(stripped_trimmed: &str) -> bool {
     rest.is_some_and(|rest| rest.starts_with(char::is_whitespace) || rest.is_empty())
 }
 
-/// Word-boundary, case-insensitive substring match.
-fn contains_word(haystack: &str, needle: &str) -> bool {
-    let lower = haystack.to_lowercase();
+/// Word-boundary match of the lowercase `needle` in `lower`, a line the caller
+/// has already lowercased.
+fn contains_word(lower: &str, needle: &str) -> bool {
     let mut start = 0;
     while let Some(idx) = lower[start..].find(needle) {
         let abs = start + idx;
@@ -105,136 +105,6 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// Lint a set of comment AST nodes. Walks each comment line by line so that
-/// the lexical-illusion check (last word of line N == first word of line N+1)
-/// behaves exactly like the original text-based scan. The "previous word" and
-/// the code-fence (` ``` `) state both carry across nodes only when nodes sit
-/// on adjacent source lines; a gap between non-contiguous nodes resets both, so
-/// an unclosed fence in one comment block never leaks into a later, separate one
-/// and unrelated comments never falsely trigger.
-pub(crate) fn lint_comment_nodes(
-    ctx: &CheckCtx,
-    source: &[u8],
-    nodes: &[tree_sitter::Node<'_>],
-) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    let mut prev_last_word: Option<(String, usize)> = None;
-    let mut prev_line: Option<usize> = None;
-    let mut text_of_prev_line: Option<String> = None;
-    let mut in_code_block = false;
-    let mut prev_node_end_row: Option<usize> = None;
-
-    for node in nodes {
-        let Ok(raw) = node.utf8_text(source) else {
-            continue;
-        };
-        let is_doc_comment = raw.starts_with("///")
-            || raw.starts_with("//!")
-            || raw.starts_with("/**");
-        let start_row = node.start_position().row;
-        if prev_node_end_row.is_some_and(|e| start_row != e + 1) {
-            in_code_block = false;
-        }
-        for (offset, line) in raw.lines().enumerate() {
-            let line_no = start_row + offset + 1;
-            let text = strip_marker(line);
-            let trimmed = text.trim();
-
-            if trimmed.starts_with("```") {
-                in_code_block = !in_code_block;
-                continue;
-            }
-            if in_code_block || (is_doc_comment && trimmed.starts_with("    ")) {
-                continue;
-            }
-            if is_comply_directive(trimmed) {
-                prev_last_word = None;
-                prev_line = None;
-                text_of_prev_line = None;
-                continue;
-            }
-
-            let lower = text.to_lowercase();
-
-            if !is_doc_comment {
-                // Weasel words — only in inline comments, not doc comments.
-                for &weasel in WEASEL_WORDS {
-                    if contains_word(&lower, weasel) {
-                        diagnostics.push(Diagnostic {
-                            path: std::sync::Arc::clone(&ctx.path_arc),
-                            line: line_no,
-                            column: 1,
-                            rule_id: META.id.into(),
-                            message: format!("Weasel word `{weasel}` in comment — be specific."),
-                            severity: Severity::Error,
-                            span: None,
-                        });
-                        break;
-                    }
-                }
-
-                // Passive voice — only in inline comments.
-                for &passive in PASSIVE_PATTERNS {
-                    if lower.contains(passive) {
-                        diagnostics.push(Diagnostic {
-                            path: std::sync::Arc::clone(&ctx.path_arc),
-                            line: line_no,
-                            column: 1,
-                            rule_id: META.id.into(),
-                            message: format!(
-                                "Passive voice `{passive}` in comment — use active voice."
-                            ),
-                            severity: Severity::Error,
-                            span: None,
-                        });
-                        break;
-                    }
-                }
-            }
-
-            // Lexical illusion: last word of previous comment line == first
-            // word of this line. Only triggers when the previous line is
-            // immediately adjacent (line_no - 1).
-            let words: Vec<&str> = text.split_whitespace().collect();
-            let prev_line_trimmed = text_of_prev_line.as_deref().map(str::trim);
-            let is_heading_echo = prev_last_word.as_ref().is_some_and(|(_, wc)| {
-                *wc == 2 && prev_line_trimmed.is_some_and(|pt| pt.starts_with("# "))
-            });
-            let is_jsdoc_name_echo = prev_line_trimmed.is_some_and(is_jsdoc_name_tag);
-            if let Some((ref prev, prev_wc)) = prev_last_word
-                && let Some(prev_l) = prev_line
-                && prev_l + 1 == line_no
-                && words.len() > 1
-                && prev_wc > 1
-                && let Some(&first) = words.first()
-                && first.chars().any(|c| c.is_alphabetic())
-                && first.to_lowercase() == *prev
-                && !is_heading_echo
-                && !is_jsdoc_name_echo
-            {
-                diagnostics.push(Diagnostic {
-                    path: std::sync::Arc::clone(&ctx.path_arc),
-                    line: line_no,
-                    column: 1,
-                    rule_id: META.id.into(),
-                    message: format!("Lexical illusion: `{first}` repeated across lines."),
-                    severity: Severity::Error,
-                    span: None,
-                });
-            }
-            prev_last_word = words
-                .last()
-                .filter(|w| w.chars().any(|c| c.is_alphabetic()))
-                .map(|w| (w.to_lowercase(), words.len()));
-            prev_line = Some(line_no);
-            text_of_prev_line = Some(text.to_string());
-        }
-        let line_count = raw.lines().count();
-        prev_node_end_row = Some(start_row + line_count.saturating_sub(1));
-    }
-    diagnostics
-}
-
 /// Lint a set of comment spans given as `(raw_text, start_row_0based)` pairs.
 /// Shared between the tree-sitter and oxc backends.
 pub(crate) fn lint_comment_spans(
@@ -244,7 +114,7 @@ pub(crate) fn lint_comment_spans(
     let mut diagnostics = Vec::new();
     let mut prev_last_word: Option<(String, usize)> = None;
     let mut prev_line: Option<usize> = None;
-    let mut text_of_prev_line: Option<String> = None;
+    let mut text_of_prev_line: Option<&str> = None;
     let mut in_code_block = false;
     let mut prev_span_end_row: Option<usize> = None;
 
@@ -274,9 +144,8 @@ pub(crate) fn lint_comment_spans(
                 continue;
             }
 
-            let lower = text.to_lowercase();
-
             if !is_doc_comment {
+                let lower = text.to_lowercase();
                 for &weasel in WEASEL_WORDS {
                     if contains_word(&lower, weasel) {
                         diagnostics.push(Diagnostic {
@@ -310,7 +179,7 @@ pub(crate) fn lint_comment_spans(
             }
 
             let words: Vec<&str> = text.split_whitespace().collect();
-            let prev_line_trimmed = text_of_prev_line.as_deref().map(str::trim);
+            let prev_line_trimmed = text_of_prev_line.map(str::trim);
             let is_heading_echo = prev_last_word.as_ref().is_some_and(|(_, wc)| {
                 *wc == 2 && prev_line_trimmed.is_some_and(|pt| pt.starts_with("# "))
             });
@@ -341,7 +210,7 @@ pub(crate) fn lint_comment_spans(
                 .filter(|w| w.chars().any(|c| c.is_alphabetic()))
                 .map(|w| (w.to_lowercase(), words.len()));
             prev_line = Some(line_no);
-            text_of_prev_line = Some(text.to_string());
+            text_of_prev_line = Some(text);
         }
         let line_count = raw.lines().count();
         prev_span_end_row = Some(start_row + line_count.saturating_sub(1));
@@ -368,5 +237,17 @@ pub fn register() -> RuleDef {
             (Language::Rust, Backend::TreeSitter(Box::new(rust::Check))),
             (Language::Vue, Backend::Text(Box::new(text::Check))),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_word;
+
+    #[test]
+    fn contains_word_matches_after_a_lowercased_non_ascii_prefix() {
+        let lower = "ÉTÉ various".to_lowercase();
+        assert!(contains_word(&lower, "various"));
+        assert!(!contains_word(&lower, "vario"));
     }
 }

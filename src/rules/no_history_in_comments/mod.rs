@@ -6,6 +6,8 @@ use crate::files::Language;
 use crate::rules::RuleDef;
 use crate::rules::backend::Backend;
 use crate::rules::meta::RuleMeta;
+use crate::rules::term_list::TermList;
+use std::sync::LazyLock;
 
 pub const META: RuleMeta = RuleMeta {
     id: "no-history-in-comments",
@@ -68,6 +70,16 @@ const AMBIGUOUS_PHRASES: &[&str] = &[
 
 const HISTORY_WORDS_ALWAYS: &[&str] = &["refactored", "rewritten"];
 
+/// One of these occurs, in any ASCII case, in every comment the three lists
+/// above can match, so a comment holding none of them skips the Unicode
+/// lowercasing and the per-phrase scans.
+///
+/// The ASCII gate also holds for the Unicode `to_lowercase` the scans read:
+/// the only chars outside ASCII that lowercase to ASCII are U+212A KELVIN SIGN
+/// (`k`, in no key) and U+0130 (`i` followed by U+0307, which no key has after
+/// its `i`).
+const GATE_KEYS: &[&str] = &["was", "previously", "favor", "refactored", "rewritten"];
+
 /// Nouns that name a code artifact. When one of these precedes an ambiguous
 /// verb, the comment is narrating code history.
 const CODE_ARTIFACT_NOUNS: &[&str] = &[
@@ -105,6 +117,10 @@ const SOURCE_EXTENSIONS: &[&str] = &[
 
 pub(crate) fn mentions_history(raw: &str) -> bool {
     if raw.starts_with("///") || raw.starts_with("//!") || raw.starts_with("/**") {
+        return false;
+    }
+    static GATE: LazyLock<TermList> = LazyLock::new(|| TermList::new(GATE_KEYS));
+    if !GATE.occurs_in(raw) {
         return false;
     }
     let lower = raw.to_lowercase();
@@ -349,4 +365,38 @@ fn is_identifier_shaped(token: &str) -> bool {
     !ident.is_empty()
         && ident.contains('_')
         && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_history_term_contains_a_gate_key() {
+        for term in HISTORY_PHRASES
+            .iter()
+            .chain(AMBIGUOUS_PHRASES)
+            .chain(HISTORY_WORDS_ALWAYS)
+        {
+            assert!(
+                GATE_KEYS.iter().any(|key| term.contains(key)),
+                "`{term}` would be skipped by the gate"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_is_case_insensitive() {
+        assert!(mentions_history("// Was Refactored from a Vec"));
+        assert!(mentions_history("// PREVIOUSLY USED a HashMap"));
+    }
+
+    #[test]
+    fn kelvin_and_dotted_capital_i_do_not_bypass_the_gate() {
+        // Both lowercase to ASCII under `to_lowercase`; neither completes a key.
+        assert!(!mentions_history("// \u{212A}ept the old layout"));
+        assert!(!mentions_history("// PREV\u{130}OUSLY USED a HashMap"));
+        assert!(!mentions_history("// REWR\u{130}TTEN by hand"));
+        assert!(mentions_history("// \u{212A}ept, but the fn was renamed"));
+    }
 }

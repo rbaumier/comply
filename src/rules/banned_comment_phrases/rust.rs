@@ -75,4 +75,23 @@ mod tests {
     fn ignores_phrase_in_code() {
         assert!(run("fn deep_dive() {}").is_empty());
     }
+
+    #[test]
+    fn reports_earliest_listed_phrase_when_several_match() {
+        let found = run("// deep dive: here's the thing\nfn f() {}");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].message.contains("here's the thing"), "{}", found[0].message);
+    }
+
+    #[test]
+    fn matches_case_insensitively_with_ascii_boundaries() {
+        assert_eq!(run("// Deep Dive\nfn f() {}").len(), 1);
+        assert!(run("// deep diver\nfn f() {}").is_empty());
+        assert!(run("// adeep dive\nfn f() {}").is_empty());
+    }
+
+    #[test]
+    fn non_ascii_neighbour_is_a_boundary() {
+        assert_eq!(run("// \u{e9}deep dive\nfn f() {}").len(), 1);
+    }
 }

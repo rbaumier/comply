@@ -329,6 +329,7 @@ dependencies = [
 name = "comply"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "assert_cmd",
  "bincode",

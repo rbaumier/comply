@@ -199,18 +199,56 @@ pub fn jsdoc_block_tag(text: &str) -> Option<JsdocTag<'_>> {
     })
 }
 
+/// Where one tree-sitter comment node sits, without its text.
+///
+/// A check that keeps comments across the multiplexed walk stores this
+/// `'static` span from `visit_node` and reads the text back out of the source
+/// in `finish`, paying for an owned copy only when it needs one.
+#[derive(Clone, Copy)]
+pub struct CommentSpan {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    /// 0-based, as tree-sitter reports it.
+    pub row: usize,
+    /// 0-based, as tree-sitter reports it.
+    pub column: usize,
+    pub is_line: bool,
+}
+
+impl CommentSpan {
+    pub fn of(node: &tree_sitter::Node) -> Self {
+        let position = node.start_position();
+        Self {
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+            row: position.row,
+            column: position.column,
+            is_line: node.kind() == "line_comment",
+        }
+    }
+
+    /// The comment text, `None` when the span does not cut `source` on char
+    /// boundaries.
+    pub fn text(self, source: &str) -> Option<&str> {
+        source.get(self.start_byte..self.end_byte)
+    }
+
+    /// The comment as the block merger reads it.
+    pub fn to_raw(self, source: &str) -> Option<RawComment> {
+        Some(RawComment {
+            start_byte: self.start_byte,
+            line: self.row + 1,
+            column: self.column + 1,
+            raw: self.text(source)?.to_string(),
+            is_line: self.is_line,
+        })
+    }
+}
+
 /// Read one tree-sitter comment node.
 /// Returns `None` when the node text is not valid UTF-8.
 pub fn from_tree_sitter(node: &tree_sitter::Node, source: &str) -> Option<RawComment> {
-    let raw = node.utf8_text(source.as_bytes()).ok()?;
-    let position = node.start_position();
-    Some(RawComment {
-        start_byte: node.start_byte(),
-        line: position.row + 1,
-        column: position.column + 1,
-        raw: raw.to_string(),
-        is_line: node.kind() == "line_comment",
-    })
+    CommentSpan::of(node).to_raw(source)
 }
 
 /// Read every comment oxc parsed out of `source`.

@@ -17,6 +17,8 @@ use crate::files::Language;
 use crate::rules::RuleDef;
 use crate::rules::backend::Backend;
 use crate::rules::meta::RuleMeta;
+use crate::rules::term_list::TermList;
+use std::sync::LazyLock;
 
 pub const META: RuleMeta = RuleMeta {
     id: "banned-comment-phrases",
@@ -87,33 +89,18 @@ const PHRASES: &[&str] = &[
     "game-changing",
 ];
 
-/// Return the first banned phrase found in `text`, case-insensitive, matched
-/// at outer word boundaries so `deep dive` cannot fire inside a longer word.
-/// Phrases carry spaces, apostrophes and hyphens internally; only the leading
-/// and trailing characters are boundary-checked. Shared by the TS, Rust and
-/// Vue backends.
+/// Return the banned phrase listed first in `PHRASES` among those `text`
+/// holds, case-insensitive, matched at outer word boundaries so `deep dive`
+/// cannot fire inside a longer word. Phrases carry spaces, apostrophes and
+/// hyphens internally; only the leading and trailing characters are
+/// boundary-checked. Shared by the TS, Rust and Vue backends.
 pub(crate) fn find_banned_phrase(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    for &phrase in PHRASES {
-        let needle = phrase.as_bytes();
-        if needle.len() > bytes.len() {
-            continue;
-        }
-        let mut i = 0;
-        while i + needle.len() <= bytes.len() {
-            if &bytes[i..i + needle.len()] == needle {
-                let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphabetic();
-                let next_ok = i + needle.len() == bytes.len()
-                    || !bytes[i + needle.len()].is_ascii_alphabetic();
-                if prev_ok && next_ok {
-                    return Some(phrase);
-                }
-            }
-            i += 1;
-        }
-    }
-    None
+    static MATCHER: LazyLock<TermList> = LazyLock::new(|| TermList::new(PHRASES));
+    MATCHER
+        .bounded_matches(text)
+        .map(|found| found.index)
+        .min()
+        .map(|index| PHRASES[index])
 }
 
 pub fn register() -> RuleDef {

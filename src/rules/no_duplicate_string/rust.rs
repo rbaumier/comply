@@ -3,6 +3,7 @@
 use crate::diagnostic::Diagnostic;
 use crate::rules::backend::{AstCheck, CheckCtx};
 use crate::rules::path_utils::is_cargo_example_path;
+use crate::rules::rust_helpers;
 use crate::rules::sql_helpers::RUST_STRING_KINDS;
 
 /// Macros whose first string argument is a message written inline at each
@@ -298,20 +299,6 @@ fn counted_content<'s>(
     (!is_excluded).then_some(content)
 }
 
-/// True when `node` is MISSING or lies inside an ERROR/MISSING subtree. The
-/// engine's multiplexed walk descends into parse-error regions, whose
-/// recovered literals are not real source strings and are not counted.
-fn is_in_parse_error(node: tree_sitter::Node<'_>) -> bool {
-    let mut current = Some(node);
-    while let Some(candidate) = current {
-        if candidate.is_error() || candidate.is_missing() {
-            return true;
-        }
-        current = candidate.parent();
-    }
-    false
-}
-
 /// Per-file state of the multiplexed walk, initialised on the first visited
 /// literal because `create_state` has no access to the file context.
 enum FileTally {
@@ -335,14 +322,10 @@ impl FileTally {
         if ctx.file.path_segments.in_test_dir || is_cargo_example_path(ctx.path) {
             return Self::Skipped;
         }
-        let mut root = node;
-        while let Some(parent) = root.parent() {
-            root = parent;
-        }
         Self::Counting(Tally {
             min_length: ctx.config.threshold(super::META.id, "min_length", ctx.lang),
             min_occurrences: ctx.config.threshold(super::META.id, "min_occurrences", ctx.lang),
-            has_parse_error: root.has_error(),
+            has_parse_error: rust_helpers::root_node(node).has_error(),
             occurrences: super::Occurrences::default(),
         })
     }
@@ -376,7 +359,7 @@ impl AstCheck for Check {
         let FileTally::Counting(tally) = file_tally else {
             return;
         };
-        if tally.has_parse_error && is_in_parse_error(node) {
+        if tally.has_parse_error && rust_helpers::is_in_parse_error(node) {
             return;
         }
         let Some(content) = counted_content(node, ctx, tally.min_length) else {

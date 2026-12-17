@@ -2,15 +2,63 @@
 
 use crate::diagnostic::Diagnostic;
 use crate::rules::backend::{AstCheck, CheckCtx};
-use crate::rules::walker::collect_nodes_of_kinds;
+use crate::rules::comment_blocks::CommentSpan;
+use crate::rules::rust_helpers;
 
 #[derive(Debug)]
 pub struct Check;
 
+/// The comments of one file in walk order, read once the walk is over: the
+/// lexical-illusion and code-fence checks carry state from one comment line to
+/// the next.
+#[derive(Default)]
+struct State {
+    /// Whether the file has a parse error, read on the first visited comment.
+    has_parse_error: Option<bool>,
+    comments: Vec<CommentSpan>,
+}
+
 impl AstCheck for Check {
-    fn check(&self, ctx: &CheckCtx, tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
-        let nodes = collect_nodes_of_kinds(tree, &["line_comment", "block_comment"]);
-        super::lint_comment_nodes(ctx, ctx.source.as_bytes(), &nodes)
+    fn interested_kinds(&self) -> Option<&'static [&'static str]> {
+        Some(&["line_comment", "block_comment"])
+    }
+
+    fn create_state(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(State::default()))
+    }
+
+    fn visit_node(
+        &self,
+        node: tree_sitter::Node,
+        _ctx: &CheckCtx,
+        state: Option<&mut dyn std::any::Any>,
+        _diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let collected = state.unwrap().downcast_mut::<State>().unwrap();
+        // A comment recovered inside an ERROR region is not linted, nor does
+        // it break the line-to-line state of the comments around it.
+        let has_parse_error = *collected
+            .has_parse_error
+            .get_or_insert_with(|| rust_helpers::root_node(node).has_error());
+        if has_parse_error && rust_helpers::is_in_parse_error(node) {
+            return;
+        }
+        collected.comments.push(CommentSpan::of(&node));
+    }
+
+    fn finish(
+        &self,
+        ctx: &CheckCtx,
+        state: Option<Box<dyn std::any::Any>>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let collected = *state.unwrap().downcast::<State>().unwrap();
+        let spans: Vec<(&str, usize)> = collected
+            .comments
+            .into_iter()
+            .filter_map(|comment| Some((comment.text(ctx.source)?, comment.row)))
+            .collect();
+        diagnostics.extend(super::lint_comment_spans(ctx, &spans));
     }
 }
 
@@ -35,6 +83,28 @@ mod tests {
 
     fn run(source: &str) -> Vec<Diagnostic> {
         crate::rules::test_helpers::run_rule(&Check, source, "t.rs")
+    }
+
+    /// Lint through the engine's multiplexed walk, which descends into
+    /// parse-error regions where `run`'s `walk_tree` does not.
+    fn engine_lines(src: &str) -> Vec<usize> {
+        crate::engine::lint_in_memory(
+            std::path::Path::new("src/lib.rs"),
+            crate::files::Language::Rust,
+            src,
+            crate::config::default_static_config(),
+            None,
+        )
+        .iter()
+        .filter(|d| d.rule_id.as_ref() == super::super::META.id)
+        .map(|d| d.line)
+        .collect()
+    }
+
+    #[test]
+    fn engine_skips_comment_inside_parse_error_region() {
+        let src = "impl @@ {\n    // This is somewhat hacky.\n    fn a() {}\n}\n}}} ((( \n// Handles various cases.\nlet = = ;\n";
+        assert_eq!(engine_lines(src), vec![2]);
     }
 
     #[test]

@@ -45,6 +45,7 @@ unicode-width = "0.2"
 rustc-hash = "2"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 memchr = "2"
+aho-corasick = "1"
 wait-timeout = "0.2"
 semver = "1"
 mimalloc = "0.1"

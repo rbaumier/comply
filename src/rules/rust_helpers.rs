@@ -4667,6 +4667,25 @@ pub fn root_node(node: Node) -> Node {
     current
 }
 
+/// True when `node` is MISSING or lies inside an ERROR/MISSING subtree.
+///
+/// The engine's multiplexed walk (`walk_tree_filtered`) descends into
+/// parse-error regions; `walk_tree` and `collect_nodes_of_kinds` do not. A
+/// check on the multiplexed walk that keeps the pruned semantics skips a node
+/// this returns true for. The climb costs a walk to the root per node, so gate
+/// it on `root_node(node).has_error()`, computed once per file: a tree without
+/// an error has no node for which this holds.
+pub fn is_in_parse_error(node: Node) -> bool {
+    let mut current = Some(node);
+    while let Some(candidate) = current {
+        if candidate.is_error() || candidate.is_missing() {
+            return true;
+        }
+        current = candidate.parent();
+    }
+    false
+}
+
 /// Search the file for an `enum_item` — by name when `enum_name` is `Some`,
 /// otherwise the first enum that has the variant — and return the source text of
 /// its `variant_name` tuple variant's field at `index`. `None` when no such
@@ -11197,6 +11216,37 @@ mod tests {
         parser
             .parse(source, None)
             .expect("parser should produce a tree")
+    }
+
+    fn comments(root: Node<'_>) -> Vec<Node<'_>> {
+        let mut found = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "line_comment" {
+                found.push(node);
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.children(&mut cursor));
+        }
+        found.sort_by_key(Node::start_byte);
+        found
+    }
+
+    #[test]
+    fn is_in_parse_error_holds_only_under_an_error_node() {
+        let src = "impl @@ {\n    // outside\n    fn a() {}\n}\n}}} ((( \n// inside\nlet = = ;\n";
+        let tree = parse(src);
+        let root = tree.root_node();
+        assert!(root.has_error());
+        let flags: Vec<bool> = comments(root).into_iter().map(is_in_parse_error).collect();
+        assert_eq!(flags, vec![false, true]);
+    }
+
+    #[test]
+    fn clean_tree_has_no_parse_error() {
+        let tree = parse("fn ok() {}\n// note\n");
+        assert!(!tree.root_node().has_error());
+        assert!(comments(tree.root_node()).into_iter().all(|c| !is_in_parse_error(c)));
     }
 
     /// Find the first `function_item` node anywhere in the tree.
