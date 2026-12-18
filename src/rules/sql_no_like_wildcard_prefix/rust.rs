@@ -126,4 +126,12 @@ mod tests {
         let src = r###"fn f() { let q = r#"SELECT c LIKE '%.tar' AS f FROM t WHERE name LIKE '%z%'"#; }"###;
         assert_eq!(run(src).len(), 1);
     }
+
+    #[test]
+    fn allows_system_catalog_filter_like() {
+        let pg_class = r###"fn f() { let q = r#"SELECT relname FROM pg_class WHERE relname LIKE '%idx%'"#; }"###;
+        assert!(run(pg_class).is_empty());
+        let info_schema = r###"fn f() { let q = r#"SELECT column_name FROM information_schema.columns WHERE column_name LIKE '%id'"#; }"###;
+        assert!(run(info_schema).is_empty());
+    }
 }
