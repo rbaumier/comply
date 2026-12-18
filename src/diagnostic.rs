@@ -100,6 +100,31 @@ impl Diagnostic {
             span: Some(span),
         }
     }
+
+    /// Build an error diagnostic at byte `offset` of `source`, with a column
+    /// that counts bytes like [`Self::at_node`] and no `span` (whole-line
+    /// highlight). The rules ported from tree-sitter to oxc report their
+    /// positions with this, so their line, column and span stay the same.
+    #[must_use]
+    pub fn error_at_byte_column(
+        path: impl Into<Arc<Path>>,
+        source: &str,
+        offset: u32,
+        rule_id: &'static str,
+        message: String,
+    ) -> Self {
+        let (line, column) =
+            crate::oxc_helpers::byte_offset_to_line_byte_col(source, offset as usize);
+        Self {
+            path: path.into(),
+            line,
+            column,
+            rule_id: Cow::Borrowed(rule_id),
+            message,
+            severity: Severity::Error,
+            span: None,
+        }
+    }
 }
 
 #[non_exhaustive]
