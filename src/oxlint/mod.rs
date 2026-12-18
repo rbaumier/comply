@@ -486,6 +486,7 @@ fn invoke_oxlint(
         // Overrides oxlint's own lookup, which picks a stale global.
         cmd.arg("--type-aware")
             .env("OXLINT_TSGOLINT_PATH", &backend.path);
+        crate::toolchain::tune_go_type_checker(&mut cmd);
     }
     if let Some(cfg) = config_path {
         cmd.arg("-c").arg(cfg);
