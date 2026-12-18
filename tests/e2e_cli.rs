@@ -829,15 +829,22 @@ fn mixed_scan_orders_diagnostics_by_backend() {
 /// A TS project linking a local `tsrs-lint` 7.1.0-rc.4.
 #[cfg(unix)]
 fn ts_project_with_local_tsrs() -> TempDir {
-    use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("tsconfig.json"), r#"{"include":["src"]}"#).unwrap();
+    std::fs::write(root.join("src/index.ts"), "export const answer = 42;\n").unwrap();
+    install_local_tsrs(root);
+    dir
+}
+
+/// A `package.json` and a local tsrs-lint 7.1.0-rc.4 in `root`.
+#[cfg(unix)]
+fn install_local_tsrs(root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(root.join("node_modules/tsrs/bin")).unwrap();
     std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
     std::fs::write(root.join("package.json"), r#"{"name":"fixture"}"#).unwrap();
-    std::fs::write(root.join("tsconfig.json"), r#"{"include":["src"]}"#).unwrap();
-    std::fs::write(root.join("src/index.ts"), "export const answer = 42;\n").unwrap();
     std::fs::write(
         root.join("node_modules/tsrs/package.json"),
         r#"{"name":"tsrs","version":"7.1.0-rc.4"}"#,
@@ -847,7 +854,6 @@ fn ts_project_with_local_tsrs() -> TempDir {
     std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::os::unix::fs::symlink(&bin, root.join("node_modules/.bin/tsrs-lint")).unwrap();
-    dir
 }
 
 #[cfg(unix)]
@@ -915,14 +921,16 @@ fn a_user_gogc_reaches_tsgolint_unchanged() {
     assert!(!calls.contains("GOGC=400"), "{calls}");
 }
 
-/// Installs a fake typescript-go API with `project_count` projects.
-/// Each `getDefaultProjectForFile` call logs its file.
-/// Returns that log's path.
+/// Installs a fake typescript-go API in `project` and returns its call log.
+///
+/// A config lists its `files` and reaches its `imports` too (both relative to
+/// the config). The log records `parse <config>`, `open <config>`,
+/// `default <file>` and, for each file a program returns, `source <file>`.
 #[cfg(unix)]
-fn fake_typescript_go_api(project: &std::path::Path, project_count: usize) -> std::path::PathBuf {
+fn fake_typescript_go_api(project: &std::path::Path) -> std::path::PathBuf {
     let package = project.join("node_modules/typescript");
     std::fs::create_dir_all(&package).unwrap();
-    let lookups = project.join("default-project-lookups.log");
+    let log = project.canonicalize().unwrap().join("typescript-go.log");
     std::fs::write(
         package.join("package.json"),
         r#"{"name":"typescript","version":"7.0.0","type":"module",
@@ -940,16 +948,40 @@ fn fake_typescript_go_api(project: &std::path::Path, project_count: usize) -> st
         package.join("sync.js"),
         format!(
             "import fs from 'node:fs';\n\
+             import path from 'node:path';\n\
+             const log = (line) => fs.appendFileSync({log:?}, line + '\\n');\n\
              export const TypeFlags = new Proxy({{}}, {{ get: () => 0 }});\n\
              const sourceFile = {{ kind: -1, forEachChild() {{}} }};\n\
-             const project = {{ program: {{ getSourceFile: () => sourceFile }}, checker: {{}} }};\n\
+             function read(config) {{\n\
+               const json = JSON.parse(fs.readFileSync(config, 'utf8'));\n\
+               const resolve = (list) => (list ?? []).map((f) => path.join(path.dirname(config), f));\n\
+               return {{ fileNames: resolve(json.files), imports: resolve(json.imports) }};\n\
+             }}\n\
+             function project(config) {{\n\
+               const {{ fileNames, imports }} = read(config);\n\
+               const reached = new Set([...fileNames, ...imports]);\n\
+               const getSourceFile = (file) => {{\n\
+                 if (!reached.has(file)) return undefined;\n\
+                 log('source ' + file);\n\
+                 return sourceFile;\n\
+               }};\n\
+               return {{ configFileName: config, program: {{ getSourceFile }}, checker: {{}} }};\n\
+             }}\n\
+             const opened = [];\n\
              export class API {{\n\
-               updateSnapshot() {{\n\
+               parseConfigFile(config) {{\n\
+                 log('parse ' + config);\n\
+                 return {{ fileNames: read(config).fileNames }};\n\
+               }}\n\
+               updateSnapshot({{ openProject }}) {{\n\
+                 log('open ' + openProject);\n\
+                 opened.push(openProject);\n\
+                 const projects = opened.map(project);\n\
                  return {{\n\
-                   getProjects: () => Array({project_count}).fill(project),\n\
+                   getProjects: () => projects,\n\
                    getDefaultProjectForFile(file) {{\n\
-                     fs.appendFileSync({lookups:?}, file + '\\n');\n\
-                     return project;\n\
+                     log('default ' + file);\n\
+                     return projects[0];\n\
                    }},\n\
                  }};\n\
                }}\n\
@@ -957,36 +989,166 @@ fn fake_typescript_go_api(project: &std::path::Path, project_count: usize) -> st
         ),
     )
     .unwrap();
-    lookups
+    log
+}
+
+/// A TS project with the fake oxlint, tsrs-lint and typescript-go API, and
+/// the files `(relative path, content)`.
+#[cfg(unix)]
+struct FakeTypeAwareProject {
+    dir: TempDir,
+    oxlint: TempDir,
+    log: std::path::PathBuf,
 }
 
 #[cfg(unix)]
-#[test]
-fn sidecar_skips_the_per_file_project_lookup_for_a_sole_project() {
-    for (project_count, expected_lookups) in [(1, 0), (2, 1)] {
-        let oxlint = common::fake_oxlint_dir();
-        let project = ts_project_with_local_tsrs();
-        let lookups = fake_typescript_go_api(project.path(), project_count);
+impl FakeTypeAwareProject {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let dir = TempDir::new().unwrap();
+        install_local_tsrs(dir.path());
+        for (rel, content) in files {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let log = fake_typescript_go_api(dir.path());
+        Self {
+            dir,
+            oxlint: common::fake_oxlint_dir(),
+            log,
+        }
+    }
 
+    /// Run comply from the project root with `args`; exit 2 fails the test.
+    fn run(&self, args: &[&str]) -> std::process::Output {
         let output = common::comply()
-            .env("PATH", common::path_with(&oxlint))
-            .arg(project.path())
+            .env("PATH", common::path_with(&self.oxlint))
+            .current_dir(self.dir.path())
+            .args(args)
             .output()
             .unwrap();
-
-        // Exit 2 would mean the sidecar failed.
         assert!(
             matches!(output.status.code(), Some(0 | 1)),
-            "{project_count} project(s): {}",
+            "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let logged = std::fs::read_to_string(&lookups).unwrap_or_default();
+        output
+    }
+
+    /// The logged calls of `kind`, paths relative to the project root.
+    fn calls(&self, kind: &str) -> Vec<String> {
+        let root = format!("{}/", self.dir.path().canonicalize().unwrap().display());
+        let mut calls: Vec<String> = std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.strip_prefix(&format!("{kind} ")))
+            .map(|path| path.replace(&root, ""))
+            .collect();
+        calls.sort();
+        calls.dedup();
+        calls
+    }
+}
+
+const ANSWER: &str = "export const answer = 42;\n";
+
+/// Each package's file is checked in its own package's program, and a file
+/// without a tsconfig above it does not switch the phase off.
+#[cfg(unix)]
+#[test]
+fn sidecar_checks_every_package_of_a_monorepo() {
+    let project = FakeTypeAwareProject::new(&[
+        ("aaa/loose.ts", ANSWER),
+        ("packages/a/tsconfig.json", r#"{"files":["src/a.ts"]}"#),
+        ("packages/a/src/a.ts", ANSWER),
+        ("packages/b/tsconfig.json", r#"{"files":["src/b.ts"]}"#),
+        ("packages/b/src/b.ts", ANSWER),
+    ]);
+
+    let output = project.run(&["."]);
+
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("no tsconfig.json found"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        project.calls("source"),
+        ["packages/a/src/a.ts", "packages/b/src/b.ts"]
+    );
+    assert!(project.calls("default").is_empty());
+}
+
+/// A solution-style config lists no file: the referenced config that lists
+/// the file checks it.
+#[cfg(unix)]
+#[test]
+fn sidecar_follows_a_solution_config_to_the_config_listing_the_file() {
+    let project = FakeTypeAwareProject::new(&[
+        (
+            "tsconfig.json",
+            r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#,
+        ),
+        ("tsconfig.app.json", r#"{"files":["src/m.ts"]}"#),
+        ("src/m.ts", ANSWER),
+    ]);
+
+    project.run(&["."]);
+
+    assert_eq!(project.calls("source"), ["src/m.ts"]);
+    assert_eq!(project.calls("open"), ["tsconfig.app.json"]);
+}
+
+/// A file with no tsconfig above it is checked by the program of a config
+/// that lists it, or else of an open program that imports it.
+#[cfg(unix)]
+#[test]
+fn sidecar_checks_a_file_without_tsconfig_through_a_sibling_program() {
+    for app_config in [
+        r#"{"files":["main.ts","../shared/x.ts"]}"#,
+        r#"{"files":["main.ts"],"imports":["../shared/x.ts"]}"#,
+    ] {
+        let project = FakeTypeAwareProject::new(&[
+            ("app/tsconfig.json", app_config),
+            ("app/main.ts", ANSWER),
+            ("shared/x.ts", ANSWER),
+        ]);
+
+        project.run(&["."]);
+
         assert_eq!(
-            logged.lines().count(),
-            expected_lookups,
-            "{project_count} project(s): {logged}"
+            project.calls("source"),
+            ["app/main.ts", "shared/x.ts"],
+            "{app_config}"
         );
     }
+}
+
+/// A range over one package opens that package's program only.
+#[cfg(unix)]
+#[test]
+fn sidecar_opens_only_the_changed_package_in_a_range() {
+    let project = FakeTypeAwareProject::new(&[
+        (".gitignore", "node_modules/\ntypescript-go.log\n"),
+        (
+            "tsconfig.json",
+            r#"{"files":[],"references":[{"path":"packages/a"},{"path":"packages/b"}]}"#,
+        ),
+        ("packages/a/tsconfig.json", r#"{"files":["src/a.ts"]}"#),
+        ("packages/a/src/a.ts", ANSWER),
+        ("packages/b/tsconfig.json", r#"{"files":["src/b.ts"]}"#),
+        ("packages/b/src/b.ts", ANSWER),
+    ]);
+    let root = project.dir.path();
+    common::git_init(root);
+    common::git_commit_all(root, "init");
+    std::fs::write(root.join("packages/a/src/a.ts"), "export const answer = 43;\n").unwrap();
+    common::git_commit_all(root, "edit a");
+
+    project.run(&["--range", "HEAD~1", "HEAD"]);
+
+    assert_eq!(project.calls("open"), ["packages/a/tsconfig.json"]);
+    assert_eq!(project.calls("source"), ["packages/a/src/a.ts"]);
 }
 
 #[cfg(unix)]
