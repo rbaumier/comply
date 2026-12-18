@@ -3123,6 +3123,9 @@ pub struct ProjectCtx {
     pub detected_frameworks: Vec<&'static FrameworkDef>,
     /// User-configured entrypoints globs (from `comply.toml`). Empty by default.
     pub entrypoint_globs: Vec<String>,
+    /// `entrypoint_globs` compiled once, with their anchor.
+    /// Callers ask once per file.
+    entrypoint_matcher: OnceLock<EntrypointMatcher>,
 
     // Per-manifest caches, keyed by the *directory* that contains the
     // manifest. Mutex over HashMap is sufficient: contention is low (same
@@ -4015,32 +4018,22 @@ impl ProjectCtx {
     /// Relativizes `path` against `project_root` (or CWD as fallback) before
     /// glob matching — same anchor as the rest of the import-graph logic.
     pub fn entrypoints_contains(&self, path: &Path) -> bool {
-        use globset::Glob;
         if self.entrypoint_globs.is_empty() {
             return false;
         }
-        let anchor = self
-            .project_root
-            .as_deref()
-            .and_then(|r| std::fs::canonicalize(r).ok())
-            .or_else(|| std::env::current_dir().ok());
-        let rel: std::borrow::Cow<Path> = if path.is_absolute() {
-            anchor
+        let matcher = self.entrypoint_matcher.get_or_init(|| {
+            EntrypointMatcher::new(&self.entrypoint_globs, self.project_root.as_deref())
+        });
+        let relative = if path.is_absolute() {
+            matcher
+                .anchor
                 .as_deref()
-                .and_then(|a| path.strip_prefix(a).ok().map(|p| p.to_path_buf()))
-                .map(std::borrow::Cow::Owned)
-                .unwrap_or_else(|| std::borrow::Cow::Borrowed(path))
+                .and_then(|anchor| path.strip_prefix(anchor).ok())
+                .unwrap_or(path)
         } else {
-            std::borrow::Cow::Borrowed(path.strip_prefix("./").unwrap_or(path))
+            path.strip_prefix("./").unwrap_or(path)
         };
-        for pattern in &self.entrypoint_globs {
-            if let Ok(glob) = Glob::new(pattern)
-                && glob.compile_matcher().is_match(rel.as_ref())
-            {
-                return true;
-            }
-        }
-        false
+        matcher.globs.iter().any(|glob| glob.is_match(relative))
     }
 
     pub fn framework_entry_dirs(&self) -> impl Iterator<Item = &str> {
@@ -6725,6 +6718,28 @@ fn first_quoted_literal(s: &str) -> Option<String> {
     Some(s[start..end].to_string())
 }
 
+/// The compiled `entrypoints` globs and their canonical anchor.
+#[derive(Debug)]
+struct EntrypointMatcher {
+    anchor: Option<PathBuf>,
+    globs: Vec<globset::GlobMatcher>,
+}
+
+impl EntrypointMatcher {
+    /// Skips invalid globs: one typo leaves the others live.
+    fn new(patterns: &[String], project_root: Option<&Path>) -> Self {
+        let anchor = project_root
+            .and_then(|root| std::fs::canonicalize(root).ok())
+            .or_else(|| std::env::current_dir().ok());
+        let globs = patterns
+            .iter()
+            .filter_map(|pattern| globset::Glob::new(pattern).ok())
+            .map(|glob| glob.compile_matcher())
+            .collect();
+        Self { anchor, globs }
+    }
+}
+
 /// Resolve workspace glob patterns to actual package directories.
 /// Returns the list of workspace root directories that contain a `package.json`.
 ///
@@ -9358,6 +9373,21 @@ mod tests {
         assert!(ctx.is_config_referenced_entry_file(&dir.path().join("src/testSetup/jest.js")));
         // A sibling the config never names stays out.
         assert!(!ctx.is_config_referenced_entry_file(&dir.path().join("src/testSetup/other.js")));
+    }
+
+    #[test]
+    fn entrypoints_match_canonical_absolute_and_relative_paths() {
+        let dir = TempDir::new().unwrap();
+        let ctx = ProjectCtx {
+            project_root: Some(dir.path().to_path_buf()),
+            entrypoint_globs: vec!["scripts/**".to_owned(), "[".to_owned()],
+            ..ProjectCtx::empty()
+        };
+        let canonical = dir.path().canonicalize().unwrap();
+        assert!(ctx.entrypoints_contains(&canonical.join("scripts/seed.ts")));
+        assert!(ctx.entrypoints_contains(Path::new("./scripts/seed.ts")));
+        assert!(!ctx.entrypoints_contains(&canonical.join("src/seed.ts")));
+        assert!(!ctx.entrypoints_contains(Path::new("/elsewhere/scripts/seed.ts")));
     }
 
     #[test]
