@@ -2421,11 +2421,18 @@ pub trait Input {
 
     #[test]
     fn same_comment_in_closures_of_same_named_methods_does_not_flag() {
+        let in_closure_of = |method: &str| {
+            format!(
+                "export class S {{\n  {method}() {{\n    return () => {{\n{CACHE_MUTATE_NOTE}\n      return 1;\n    }};\n  }}\n}}\n"
+            )
+        };
         let dir = tempfile::tempdir().unwrap();
-        let content = "export class S {\n  queryWithCache() {\n    return () => {\n      // Serve from the cache when the key is warm, otherwise run the query and store its rows for later.\n      return 1;\n    };\n  }\n}\n";
-        let a = write(&dir, "pg/session.ts", content);
-        let b = write(&dir, "mysql/session.ts", content);
+        let a = write(&dir, "pg/session.ts", &in_closure_of("queryWithCache"));
+        let b = write(&dir, "mysql/session.ts", &in_closure_of("queryWithCache"));
         assert!(run(&[&a, &b]).is_empty());
+        // Control: the closure's enclosing method name is what keeps the pair out.
+        let c = write(&dir, "gel/session.ts", &in_closure_of("other"));
+        assert_eq!(run(&[&a, &c]).len(), 1);
     }
 
     #[test]
@@ -2449,16 +2456,15 @@ pub trait Input {
     }
 
     #[test]
-    fn cfg_attribute_closing_an_inner_block_does_not_gate_an_outer_doc() {
-        // The doc ends `m`'s body; the `#[cfg]` after the block sits one depth
-        // up, where it gates only the outer comment.
+    fn cfg_attribute_in_a_sibling_block_does_not_gate_a_trailing_doc() {
+        // The doc ends `m`'s body; the `#[cfg]` sits at the same depth but under
+        // `n`, a different parent, so it gates nothing the doc documents.
         let facts = comment_facts(
             Language::Rust,
-            "mod m {\n    pub fn g() {}\n    /// trailing\n}\n// outer note\n#[cfg(unix)]\npub fn f() {}\n",
+            "mod m {\n    pub fn g() {}\n    /// trailing\n}\nmod n {\n    #[cfg(unix)]\n    pub fn h() {}\n}\n",
         );
-        assert_eq!(facts.len(), 2);
+        assert_eq!(facts.len(), 1);
         assert!(!facts[0].cfg_conditional);
-        assert!(facts[1].cfg_conditional);
     }
 
     #[test]
