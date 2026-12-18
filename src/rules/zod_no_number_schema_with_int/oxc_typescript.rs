@@ -111,6 +111,30 @@ mod tests {
     }
 
     #[test]
+    fn flags_an_optional_int_call_on_v4() {
+        let diags = run_in_project(Some(V4_PKG), "app.ts", "const s = z.number()?.int();");
+        assert_eq!(diags.len(), 1);
+    }
+
+    #[test]
+    fn ignores_a_parenthesized_inner_call_on_v4() {
+        let diags = run_in_project(Some(V4_PKG), "app.ts", "const s = (z.number()).int();");
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn ignores_a_computed_int_member_on_v4() {
+        let diags = run_in_project(Some(V4_PKG), "app.ts", "const s = z.number()['int']();");
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn ignores_an_optional_call_on_z_on_v4() {
+        let diags = run_in_project(Some(V4_PKG), "app.ts", "const s = z?.number().int();");
+        assert!(diags.is_empty());
+    }
+
+    #[test]
     fn allows_z_int_on_v4() {
         assert!(run_in_project(Some(V4_PKG), "app.ts", "const s = z.int();").is_empty());
     }

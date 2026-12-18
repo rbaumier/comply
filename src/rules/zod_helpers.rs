@@ -93,4 +93,32 @@ mod tests {
         assert_eq!(range_min_major("latest"), None);
         assert_eq!(range_min_major("*"), None);
     }
+
+    fn chained(source: &str) -> Option<(String, String)> {
+        let allocator = oxc_allocator::Allocator::default();
+        let ret = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::ts()).parse();
+        let oxc_ast::ast::Statement::ExpressionStatement(stmt) = &ret.program.body[0] else {
+            panic!("expected an expression statement");
+        };
+        let call = match &stmt.expression {
+            Expression::CallExpression(call) => call,
+            Expression::ChainExpression(chain) => match &chain.expression {
+                oxc_ast::ast::ChainElement::CallExpression(call) => call,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        chained_call_method(call, source).map(|(m, c)| (m.to_owned(), c.to_owned()))
+    }
+
+    #[test]
+    fn chained_call_method_reads_static_and_optional_members_only() {
+        let int = Some(("int".to_owned(), "z.number".to_owned()));
+        assert_eq!(chained("z.number().int();"), int);
+        assert_eq!(chained("z.number()?.int();"), int);
+        assert_eq!(chained("(z.number()).int();"), None);
+        assert_eq!(chained("z.number()!.int();"), None);
+        assert_eq!(chained("z.number()['int']();"), None);
+        assert_eq!(chained("z?.number().int();"), Some(("int".to_owned(), "z?.number".to_owned())));
+    }
 }

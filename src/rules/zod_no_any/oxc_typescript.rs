@@ -82,4 +82,19 @@ mod tests {
     fn allows_z_unknown() {
         assert!(run_on("const s = z.unknown();").is_empty());
     }
+
+    #[test]
+    fn flags_z_any_with_a_type_argument() {
+        assert_eq!(run_on("const s = z.any<string>();").len(), 1);
+    }
+
+    #[test]
+    fn ignores_an_optional_call_on_z() {
+        assert!(run_on("const s = z?.any();").is_empty());
+    }
+
+    #[test]
+    fn ignores_a_tagged_template() {
+        assert!(run_on("const s = z.any`x`;").is_empty());
+    }
 }
