@@ -649,6 +649,7 @@ mod tests {
     use crate::engine::{dedup_mutation_family, lint_in_memory};
     use crate::files::Language;
     use crate::project::ProjectCtx;
+    use crate::rules::backend::Backend;
 
     fn mk(rule_id: &'static str, line: usize, col: usize) -> Diagnostic {
         Diagnostic {
@@ -660,6 +661,24 @@ mod tests {
             severity: Severity::Error,
             span: None,
         }
+    }
+
+    /// A TS-family file is parsed by oxc for the oxc rules; any tree-sitter
+    /// backend on TypeScript, TSX or JavaScript makes `dispatch_with_lang`
+    /// parse the file a second time with tree-sitter.
+    #[test]
+    fn no_ts_family_rule_runs_on_tree_sitter() {
+        let offenders: Vec<(&str, Language)> = crate::rules::all_rule_defs_static()
+            .iter()
+            .flat_map(|rule| {
+                rule.backends.iter().filter_map(|(language, backend)| {
+                    let is_tree_sitter = matches!(backend, Backend::TreeSitter(_));
+                    (is_tree_sitter && crate::rules::TS_FAMILY.contains(language))
+                        .then_some((rule.meta.id, *language))
+                })
+            })
+            .collect();
+        assert!(offenders.is_empty(), "TS-family tree-sitter backends left: {offenders:?}");
     }
 
     #[test]
