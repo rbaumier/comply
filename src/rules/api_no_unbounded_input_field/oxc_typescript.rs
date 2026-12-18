@@ -1,6 +1,6 @@
-//! AST-only implementation.
+//! oxc implementation.
 //!
-//! For each `call_expression` whose callee text is `z.string` / `z.number`
+//! For each call whose callee text is `z.string` / `z.number`
 //! / `z.array`, walk the surrounding member-call chain to see if it ends in
 //! `.max(...)`. If not, and the file is a server request-input boundary and is
 //! not a test file and the enclosing top-level declaration is not a non-input
@@ -30,7 +30,15 @@
 //! see [`is_client_component`]) and a TanStack Router page-route file using
 //! `createFileRoute(...)` (parses the URL query, not a request body).
 
-use crate::diagnostic::{Diagnostic, Severity};
+use crate::diagnostic::Diagnostic;
+use crate::oxc_helpers::{
+    descendants, is_loop_head_declarator, plain_identifier_name, plain_object_property,
+    span_contains,
+};
+use crate::rules::backend::{AstKind, CheckCtx, OxcCheck};
+use oxc_ast::ast::{BindingPattern, ObjectProperty};
+use oxc_semantic::{AstNode, AstNodes, NodeId, Semantic};
+use oxc_span::{GetSpan, Span};
 use std::collections::{HashMap, HashSet};
 
 /// Exact path-component names (directories, case-insensitive) that mark a
@@ -135,107 +143,76 @@ const OUTPUT_CONTRACT_KEYS: &[&str] = &["response", "output", "returns", "result
 const INPUT_CONTRACT_KEYS: &[&str] =
     &["body", "query", "querystring", "params", "headers", "cookie"];
 
-/// True when `pair_node`'s parent object is itself an argument to a Zod schema
-/// call (`z.*`). Distinguishes route-descriptor keys from same-named schema fields
-/// (e.g. `body: z.object({ result: z.string() })`).
-fn pair_inside_schema_call(pair_node: tree_sitter::Node, source: &[u8]) -> bool {
-    let Some(obj) = pair_node.parent() else { return false };
-    if obj.kind() != "object" {
+/// True when the object holding `prop_id` is itself a direct argument of a
+/// Zod schema call (`z.*`). Distinguishes route-descriptor keys from
+/// same-named schema fields (e.g. `body: z.object({ result: z.string() })`).
+fn property_inside_schema_call(nodes: &AstNodes, prop_id: NodeId, source: &str) -> bool {
+    let object_id = nodes.parent_id(prop_id);
+    let AstKind::ObjectExpression(object) = nodes.kind(object_id) else {
         return false;
-    }
-    let Some(args) = obj.parent() else { return false };
-    if args.kind() != "arguments" {
+    };
+    let AstKind::CallExpression(call) = nodes.parent_kind(object_id) else {
         return false;
-    }
-    let Some(call) = args.parent() else { return false };
-    if call.kind() != "call_expression" {
-        return false;
-    }
-    let Some(func) = call.child_by_field_name("function") else { return false };
-    let Ok(func_text) = func.utf8_text(source) else { return false };
-    func_text.starts_with("z.")
+    };
+    call.arguments.iter().any(|arg| arg.span() == object.span)
+        && call.callee.span().source_text(source).starts_with("z.")
 }
 
 /// True when `node` sits inside the value of a known output-contract property
 /// (`response:`, `output:`, `returns:`, `result:`) at route-descriptor level.
 /// Server-emitted shapes in Elysia route descriptors or custom middleware.
 /// Capping truncates legitimate large payloads (e.g. CSV exports).
-fn enclosed_in_response_field(node: tree_sitter::Node, source: &[u8]) -> bool {
-    let mut cur = node;
-    while let Some(parent) = cur.parent() {
-        if parent.kind() == "pair"
-            && parent.child_by_field_name("value").map(|v| v.id()) == Some(cur.id())
-            && let Some(key) = parent.child_by_field_name("key")
-            && let Ok(key_text) = key.utf8_text(source)
-            && OUTPUT_CONTRACT_KEYS
-                .iter()
-                .any(|&k| key_text.trim_matches(|c| matches!(c, '"' | '\'' | '`')) == k)
-            && !pair_inside_schema_call(parent, source)
-        {
-            return true;
-        }
-        cur = parent;
-    }
-    false
+fn enclosed_in_response_field(node: &AstNode, nodes: &AstNodes, source: &str) -> bool {
+    let span = node.kind().span();
+    nodes.ancestors(node.id()).any(|ancestor| {
+        plain_object_property(ancestor.kind()).is_some_and(|prop| {
+            span_contains(prop.value.span(), span)
+                && OUTPUT_CONTRACT_KEYS.contains(&unquote(prop.key.span().source_text(source)))
+                && !property_inside_schema_call(nodes, ancestor.id(), source)
+        })
+    })
 }
 
-/// Walk up from `node`, looking for a `variable_declarator` ancestor whose
-/// `name` field contains one of `NON_INPUT_NAME_MARKERS`. Returns true if
-/// found. Used to skip top-level response/config-schema declarations.
-fn enclosed_in_non_input_schema(node: tree_sitter::Node, source: &[u8]) -> bool {
-    let mut cur = node;
-    while let Some(parent) = cur.parent() {
-        if parent.kind() == "variable_declarator"
-            && let Some(name_node) = parent.child_by_field_name("name")
-            && let Ok(name) = name_node.utf8_text(source)
-            && NON_INPUT_NAME_MARKERS.iter().any(|m| name.contains(m))
-        {
-            return true;
-        }
-        cur = parent;
-    }
-    false
+/// True when an enclosing `const`/`let`/`var` declarator (at any depth) binds
+/// a pattern whose text contains one of `NON_INPUT_NAME_MARKERS`. Used to skip
+/// response/config-schema declarations.
+fn enclosed_in_non_input_schema(node: &AstNode, nodes: &AstNodes, source: &str) -> bool {
+    nodes.ancestors(node.id()).any(|ancestor| {
+        matches!(
+            ancestor.kind(),
+            AstKind::VariableDeclarator(decl)
+                if !is_loop_head_declarator(nodes, ancestor.id())
+                    && NON_INPUT_NAME_MARKERS
+                        .iter()
+                        .any(|m| decl.id.span().source_text(source).contains(m))
+        )
+    })
 }
 
-/// Walk up the member-call chain rooted at `call_node` and return true if
-/// any `member_expression.property` along the way is `max`.
+/// Walk up the member-call chain rooted at the call `node` and return true if
+/// any member access along the way is `.max`.
 ///
-/// Chain shape: `z.string().max(100)` — the AST looks like
-/// `call_expression(member_expression(call_expression(...), property: "max"))`.
-fn chain_has_max(call_node: tree_sitter::Node, source: &[u8]) -> bool {
-    let mut cur = call_node;
-    while let Some(parent) = cur.parent() {
+/// Chain shape: `z.string().max(100)` is
+/// `CallExpression(StaticMemberExpression(CallExpression(...), max))`. The walk
+/// stops at anything else: a computed member, a `ChainExpression`, a
+/// non-null assertion or parentheses.
+fn chain_has_max(node: &AstNode, nodes: &AstNodes, source: &str) -> bool {
+    let mut current = node;
+    loop {
+        let parent = nodes.parent_node(current.id());
+        let current_span = current.kind().span();
         match parent.kind() {
-            "member_expression" => {
-                // We're the `object` of a member_expression. Check its property.
-                let Some(obj) = parent.child_by_field_name("object") else {
-                    break;
-                };
-                if obj.id() != cur.id() {
-                    break;
-                }
-                if let Some(prop) = parent.child_by_field_name("property")
-                    && let Ok(prop_text) = prop.utf8_text(source)
-                    && prop_text == "max"
-                {
+            AstKind::StaticMemberExpression(member) if member.object.span() == current_span => {
+                if member.property.span.source_text(source) == "max" {
                     return true;
                 }
-                cur = parent;
             }
-            "call_expression" => {
-                // We're being called: `.foo(...)` → continue walking.
-                if let Some(func) = parent.child_by_field_name("function")
-                    && func.id() == cur.id()
-                {
-                    cur = parent;
-                    continue;
-                }
-                break;
-            }
-            _ => break,
+            AstKind::PrivateFieldExpression(member) if member.object.span() == current_span => {}
+            AstKind::CallExpression(call) if call.callee.span() == current_span => {}
+            _ => return false,
         }
+        current = parent;
     }
-    false
 }
 
 /// Strip surrounding quote characters from an object-property key's text.
@@ -243,66 +220,59 @@ fn unquote(key: &str) -> &str {
     key.trim_matches(|c| matches!(c, '"' | '\'' | '`'))
 }
 
-/// True when `decl` is a `const`/`let`/`var` declarator at module top level:
-/// its declaration statement's parent is the `program`, optionally through a
-/// single `export_statement`. Nested/local declarators are not tracked so a
-/// function-local variable can't shadow a top-level schema const's name.
-fn is_top_level_declarator(decl: tree_sitter::Node) -> bool {
-    let Some(list) = decl.parent() else { return false };
-    if !matches!(list.kind(), "lexical_declaration" | "variable_declaration") {
+/// True when the declarator `decl_id` sits at module top level: its
+/// declaration statement's parent is the program, optionally through a single
+/// `export`. Ambient (`declare const`) and nested/local declarators are not
+/// tracked so a function-local variable can't shadow a top-level schema
+/// const's name.
+fn is_top_level_declarator(nodes: &AstNodes, decl_id: NodeId) -> bool {
+    let declaration_id = nodes.parent_id(decl_id);
+    let AstKind::VariableDeclaration(declaration) = nodes.kind(declaration_id) else {
+        return false;
+    };
+    if declaration.declare {
         return false;
     }
-    let Some(stmt) = list.parent() else { return false };
-    match stmt.kind() {
-        "program" => true,
-        "export_statement" => stmt.parent().is_some_and(|p| p.kind() == "program"),
+    let statement_id = nodes.parent_id(declaration_id);
+    match nodes.kind(statement_id) {
+        AstKind::Program(_) => true,
+        AstKind::ExportNamedDeclaration(_) => {
+            matches!(nodes.parent_kind(statement_id), AstKind::Program(_))
+        }
         _ => false,
     }
 }
 
-/// Visit `root` and every descendant exactly once, iteratively (no recursion,
-/// so a deep schema value can't blow the stack) and without escaping the
-/// subtree. Used to collect schema-const references inside one property value.
-fn walk_subtree<F: FnMut(tree_sitter::Node)>(root: tree_sitter::Node, mut visit: F) {
-    let mut cursor = root.walk();
-    loop {
-        visit(cursor.node());
-        if cursor.goto_first_child() {
-            continue;
-        }
-        loop {
-            if cursor.node().id() == root.id() {
-                return;
-            }
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                return;
-            }
-        }
-    }
+/// A top-level schema const's definition: the declarator holding it and the
+/// span of its initializer.
+#[derive(Clone, Copy)]
+struct ConstDef {
+    declarator: NodeId,
+    init: Span,
 }
 
 /// Collect, into `out`, the name of every top-level schema const (a key of
-/// `const_defs`) referenced anywhere in `node`'s subtree. Member chains
-/// (`X.array()`, `X.extend({...})`, `X.pick(...)`) and wrappers
+/// `const_defs`) referenced inside `within`, a span under the node `root`.
+/// Member chains (`X.array()`, `X.extend({...})`, `X.pick(...)`) and wrappers
 /// (`z.object({...})`, `z.union([...])`) need no special handling: the
 /// referenced identifier is a descendant regardless of the surrounding chain.
 fn collect_const_refs<'a>(
-    node: tree_sitter::Node,
-    source: &'a [u8],
-    const_defs: &HashMap<&'a str, tree_sitter::Node>,
+    nodes: &AstNodes<'a>,
+    root: NodeId,
+    within: Span,
+    const_defs: &HashMap<&'a str, ConstDef>,
     out: &mut HashSet<&'a str>,
 ) {
-    walk_subtree(node, |n| {
-        if n.kind() == "identifier"
-            && let Ok(txt) = n.utf8_text(source)
-            && const_defs.contains_key(txt)
-        {
-            out.insert(txt);
+    for node in descendants(nodes, root) {
+        if !span_contains(within, node.kind().span()) {
+            continue;
         }
-    });
+        if let Some(name) = plain_identifier_name(node, nodes)
+            && const_defs.contains_key(name)
+        {
+            out.insert(name);
+        }
+    }
 }
 
 /// Transitive closure of `seed` over `const_defs`: every const reachable from a
@@ -311,8 +281,8 @@ fn collect_const_refs<'a>(
 /// terminate.
 fn reachable_consts<'a>(
     seed: &HashSet<&'a str>,
-    const_defs: &HashMap<&'a str, tree_sitter::Node>,
-    source: &'a [u8],
+    const_defs: &HashMap<&'a str, ConstDef>,
+    nodes: &AstNodes<'a>,
 ) -> HashSet<&'a str> {
     let mut result: HashSet<&'a str> = HashSet::new();
     let mut stack: Vec<&'a str> = seed.iter().copied().collect();
@@ -322,7 +292,7 @@ fn reachable_consts<'a>(
         }
         if let Some(def) = const_defs.get(name) {
             let mut refs: HashSet<&'a str> = HashSet::new();
-            collect_const_refs(*def, source, const_defs, &mut refs);
+            collect_const_refs(nodes, def.declarator, def.init, const_defs, &mut refs);
             for r in refs {
                 if !result.contains(r) {
                     stack.push(r);
@@ -337,27 +307,28 @@ fn reachable_consts<'a>(
 /// output-only — referenced under an output-contract position (directly or
 /// transitively) and never under a request-input position. Their fields are
 /// server-emitted, not client inputs, so must not be flagged.
-fn collect_output_only_consts(tree: &tree_sitter::Tree, source: &[u8]) -> HashSet<String> {
-    let nodes =
-        crate::rules::walker::collect_nodes_of_kinds(tree, &["variable_declarator", "pair"]);
+fn collect_output_only_consts<'a>(semantic: &Semantic<'a>, source: &str) -> HashSet<&'a str> {
+    let nodes = semantic.nodes();
 
-    // Every top-level schema const → its initializer value node.
-    let mut const_defs: HashMap<&str, tree_sitter::Node> = HashMap::new();
-    for node in &nodes {
-        if node.kind() != "variable_declarator" || !is_top_level_declarator(*node) {
-            continue;
-        }
-        let (Some(name_node), Some(value)) = (
-            node.child_by_field_name("name"),
-            node.child_by_field_name("value"),
-        ) else {
-            continue;
-        };
-        if name_node.kind() != "identifier" {
-            continue;
-        }
-        if let Ok(name) = name_node.utf8_text(source) {
-            const_defs.insert(name, value);
+    // Every top-level schema const → its initializer. A later declaration of
+    // the same name replaces an earlier one.
+    let mut const_defs: HashMap<&'a str, ConstDef> = HashMap::new();
+    let mut properties: Vec<(NodeId, &'a ObjectProperty<'a>)> = Vec::new();
+    for node in nodes.iter() {
+        match node.kind() {
+            AstKind::VariableDeclarator(decl) => {
+                if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&decl.id, &decl.init)
+                    && is_top_level_declarator(nodes, node.id())
+                {
+                    let def = ConstDef { declarator: node.id(), init: init.span() };
+                    const_defs.insert(id.name.as_str(), def);
+                }
+            }
+            kind => {
+                if let Some(prop) = plain_object_property(kind) {
+                    properties.push((node.id(), prop));
+                }
+            }
         }
     }
     if const_defs.is_empty() {
@@ -367,90 +338,60 @@ fn collect_output_only_consts(tree: &tree_sitter::Tree, source: &[u8]) -> HashSe
     // Consts referenced directly under output- vs input-contract keys.
     let mut direct_out: HashSet<&str> = HashSet::new();
     let mut direct_in: HashSet<&str> = HashSet::new();
-    for node in &nodes {
-        if node.kind() != "pair" {
-            continue;
-        }
-        let Some(key) = node.child_by_field_name("key") else {
-            continue;
-        };
-        let Ok(key_text) = key.utf8_text(source) else {
-            continue;
-        };
-        let key_text = unquote(key_text);
-        let target = if OUTPUT_CONTRACT_KEYS.contains(&key_text) {
+    for (prop_id, prop) in properties {
+        let key = unquote(prop.key.span().source_text(source));
+        let target = if OUTPUT_CONTRACT_KEYS.contains(&key) {
             &mut direct_out
-        } else if INPUT_CONTRACT_KEYS.contains(&key_text) {
+        } else if INPUT_CONTRACT_KEYS.contains(&key) {
             &mut direct_in
         } else {
             continue;
         };
         // Only a route-descriptor-level key counts, not a same-named schema
         // field (`z.object({ body: ... })`).
-        if pair_inside_schema_call(*node, source) {
+        if property_inside_schema_call(nodes, prop_id, source) {
             continue;
         }
-        let Some(value) = node.child_by_field_name("value") else {
-            continue;
-        };
-        collect_const_refs(value, source, &const_defs, target);
+        collect_const_refs(nodes, prop_id, prop.value.span(), &const_defs, target);
     }
 
     // Reachable-from-output MINUS reachable-from-input: a const used as input
     // anywhere (directly or via an input const's definition) stays flagged.
-    let out_reach = reachable_consts(&direct_out, &const_defs, source);
-    let in_reach = reachable_consts(&direct_in, &const_defs, source);
-    out_reach
-        .difference(&in_reach)
-        .map(|s| (*s).to_string())
-        .collect()
+    let out_reach = reachable_consts(&direct_out, &const_defs, nodes);
+    let in_reach = reachable_consts(&direct_in, &const_defs, nodes);
+    out_reach.difference(&in_reach).copied().collect()
 }
 
-/// Walk up from `node` to the nearest enclosing top-level `variable_declarator`;
-/// return true if its name is an output-only schema const. Non-top-level
-/// declarators are ignored (not matched, and walked past) so a function-local
-/// variable can't shadow a top-level output-only const's name — mirroring
-/// [`collect_output_only_consts`], which only tracks top-level consts.
+/// True when the nearest enclosing top-level declarator binds an output-only
+/// schema const. Non-top-level declarators are walked past so a
+/// function-local variable can't shadow a top-level output-only const's name —
+/// mirroring [`collect_output_only_consts`], which only tracks top-level consts.
 fn enclosed_in_output_only_const(
-    node: tree_sitter::Node,
-    source: &[u8],
-    output_only: &HashSet<String>,
+    node: &AstNode,
+    nodes: &AstNodes,
+    source: &str,
+    output_only: &HashSet<&str>,
 ) -> bool {
-    let mut cur = node;
-    while let Some(parent) = cur.parent() {
-        if parent.kind() == "variable_declarator"
-            && is_top_level_declarator(parent)
-            && let Some(name_node) = parent.child_by_field_name("name")
-            && let Ok(name) = name_node.utf8_text(source)
-            && output_only.contains(name)
-        {
-            return true;
-        }
-        cur = parent;
-    }
-    false
+    nodes.ancestors(node.id()).any(|ancestor| {
+        matches!(
+            ancestor.kind(),
+            AstKind::VariableDeclarator(decl)
+                if is_top_level_declarator(nodes, ancestor.id())
+                    && output_only.contains(decl.id.span().source_text(source))
+        )
+    })
 }
 
-#[derive(Debug)]
 pub struct Check;
 
-impl crate::rules::backend::AstCheck for Check {
+impl OxcCheck for Check {
     fn prefilter(&self) -> Option<&'static [&'static str]> {
         Some(&["z.string", "z.number", "z.array"])
     }
 
-    fn check(
-        &self,
-        ctx: &crate::rules::backend::CheckCtx,
-        tree: &tree_sitter::Tree,
-    ) -> Vec<Diagnostic> {
-        let source = ctx.source.as_bytes();
+    fn run_on_semantic<'a>(&self, semantic: &'a Semantic<'a>, ctx: &CheckCtx) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
-
-        if !looks_like_api_path(ctx.path) {
-            return diagnostics;
-        }
-        if is_test_file(ctx.path) {
+        if !looks_like_api_path(ctx.path) || is_test_file(ctx.path) {
             return diagnostics;
         }
         // A `"use client"` file validates a browser form, not a server request body.
@@ -462,50 +403,38 @@ impl crate::rules::backend::AstCheck for Check {
             return diagnostics;
         }
 
-        let output_only = collect_output_only_consts(tree, source);
-
-        crate::rules::walker::walk_tree(tree, |node| {
-            if node.kind() != "call_expression" {
-                return;
-            }
-            let Some(name) = crate::rules::call_expression::call_function_name(node, source) else {
-                return;
+        let nodes = semantic.nodes();
+        let output_only = collect_output_only_consts(semantic, ctx.source);
+        for node in nodes.iter() {
+            let AstKind::CallExpression(call) = node.kind() else {
+                continue;
             };
-            let kind = match name {
-                "z.string" => "z.string",
-                "z.number" => "z.number",
-                "z.array" => "z.array",
-                _ => return,
-            };
-
-            if chain_has_max(node, source) {
-                return;
+            let kind = call.callee.span().source_text(ctx.source);
+            if !matches!(kind, "z.string" | "z.number" | "z.array")
+                || chain_has_max(node, nodes, ctx.source)
+                || enclosed_in_non_input_schema(node, nodes, ctx.source)
+                || enclosed_in_response_field(node, nodes, ctx.source)
+                || enclosed_in_output_only_const(node, nodes, ctx.source, &output_only)
+            {
+                continue;
             }
-            if enclosed_in_non_input_schema(node, source) {
-                return;
-            }
-            if enclosed_in_response_field(node, source) {
-                return;
-            }
-            if enclosed_in_output_only_const(node, source, &output_only) {
-                return;
-            }
-
-            diagnostics.push(Diagnostic::at_node(
-                ctx.path,
-                &node,
-                super::META.id,
-                format!(
-                    "`{kind}` has no `.max(N)` — unbounded API input is a resource-exhaustion vector."
-                ),
-                Severity::Error,
-            ));
-        });
-
+            diagnostics.push(Diagnostic {
+                span: Some((call.span.start as usize, call.span.size() as usize)),
+                ..Diagnostic::error_at_byte_column(
+                    std::sync::Arc::clone(&ctx.path_arc),
+                    ctx.source,
+                    call.span.start,
+                    super::META.id,
+                    format!(
+                        "`{kind}` has no `.max(N)` — unbounded API input is a \
+                         resource-exhaustion vector."
+                    ),
+                )
+            });
+        }
         diagnostics
     }
 }
-
 
 #[cfg(test)]
 impl crate::rules::test_helpers::RunRule for Check {
@@ -519,9 +448,10 @@ impl crate::rules::test_helpers::RunRule for Check {
         project: &crate::project::ProjectCtx,
         file: &crate::rules::file_ctx::FileCtx,
     ) -> Vec<crate::diagnostic::Diagnostic> {
-        crate::rules::test_helpers::run_ast_check(self, src, path, project, file)
+        crate::rules::test_helpers::run_oxc_check(self, src, path, project, file)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,6 +463,55 @@ mod tests {
     #[test]
     fn flags_unbounded_string() {
         let src = "const Body = z.object({ name: z.string() });";
+        assert_eq!(run_at(src, "src/routes/x.ts").len(), 1);
+    }
+
+    #[test]
+    fn reports_the_call_span_and_its_byte_column() {
+        let src = "const Body = z.object({ é: z.string() });";
+        let diags = run_at(src, "src/routes/x.ts");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!((diags[0].line, diags[0].column), (1, 29));
+        assert_eq!(diags[0].span, Some((28, 10)));
+    }
+
+    #[test]
+    fn walks_optional_member_chains_but_not_parentheses_or_assertions() {
+        let path = "src/routes/x.ts";
+        assert!(run_at("const B = z.object({ a: z.string()?.min(1).max(9) });", path).is_empty());
+        assert_eq!(run_at("const B = z.object({ a: (z.string()).max(9) });", path).len(), 1);
+        assert_eq!(run_at("const B = z.object({ a: z.string()!.max(9) });", path).len(), 1);
+        assert_eq!(run_at("const B = z.object({ a: z.string()['max'](9) });", path).len(), 1);
+    }
+
+    #[test]
+    fn ignores_computed_and_shorthand_output_keys() {
+        let path = "src/routes/x.ts";
+        let computed = "app.get('/x', h, { ['response']: z.string() });";
+        assert_eq!(run_at(computed, path).len(), 1);
+        let src = "const response = z.string();\napp.get('/x', h, { response });";
+        assert_eq!(run_at(src, path).len(), 1);
+    }
+
+    #[test]
+    fn tracks_only_non_ambient_top_level_consts() {
+        let path = "src/routes/x.ts";
+        // `declare const` is ambient, so it is not an output-only schema const.
+        let ambient = "declare const Out = z.object({ a: z.string() });\n\
+                       app.get('/x', h, { response: Out });";
+        assert_eq!(run_at(ambient, path).len(), 1);
+        let exported = "export const Out = z.object({ a: z.string() });\n\
+                        app.get('/x', h, { response: Out });";
+        assert!(run_at(exported, path).is_empty());
+        let local = "function f() { const Out = z.object({ a: z.string() }); }\n\
+                     app.get('/x', h, { response: Out });";
+        assert_eq!(run_at(local, path).len(), 1);
+    }
+
+    #[test]
+    fn a_shorthand_reference_does_not_mark_a_const_output_only() {
+        let src = "const Out = z.object({ a: z.string() });\n\
+                   app.get('/x', h, { response: { Out } });";
         assert_eq!(run_at(src, "src/routes/x.ts").len(), 1);
     }
 
