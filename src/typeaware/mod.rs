@@ -5,8 +5,9 @@
 //! no in-process tree-sitter pass can answer. comply drives a TypeScript
 //! checker (typescript-go, from `typescript` >= 7, its side-by-side alias
 //! `@typescript/native`, or else `@typescript/native-preview`) through a Node sidecar: it sends
-//! the tsconfig + file list + enabled rule ids, the sidecar builds the program once and
-//! returns the violations as JSON.
+//! the files grouped by nearest tsconfig, the project-reference graph and the enabled rule
+//! ids. The sidecar checks each file in the program of the config that lists it, opening
+//! a program only when a file needs it, and returns the violations as JSON.
 //!
 //! Invoked when at least one rule needing that program is still enabled for
 //! the project (`main::type_aware_rules_active`). Building the program
@@ -19,9 +20,10 @@
 //! `@typescript/native` or `@typescript/native-preview` resolvable, the checker API failing to
 //! initialize, or the program snapshot failing — is a hard `ToolchainError`:
 //! non-zero exit, and the remedy comply knows. A sidecar timeout fails the run
-//! the same way. Only a missing tsconfig stays graceful.
+//! the same way. Only a project without any tsconfig stays graceful.
 //! It prints a one-line stderr notice and no diagnostics.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -29,6 +31,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use wait_timeout::ChildExt;
 
@@ -88,28 +91,27 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
         .into());
     }
 
-    let Some(tsconfig) = find_tsconfig(files) else {
-        eprintln!("comply: no tsconfig.json found — skipping type-aware rules.");
-        return Ok(vec![]);
-    };
-    let project_dir = tsconfig
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-
     // The sidecar identifies files by their canonical path; keep a map back to
     // the path comply discovered so reported diagnostics match the rest of the
     // run (config filtering, diff-only normalization all key on that path).
     let mut canon_to_orig: rustc_hash::FxHashMap<String, PathBuf> =
         rustc_hash::FxHashMap::default();
-    let mut abs_files: Vec<String> = Vec::with_capacity(files.len());
+    let mut abs_files: Vec<PathBuf> = Vec::with_capacity(files.len());
     for f in files {
         if let Ok(canon) = std::fs::canonicalize(&f.path) {
-            let canon = canon.to_string_lossy().into_owned();
-            canon_to_orig.insert(canon.clone(), f.path.clone());
+            canon_to_orig.insert(canon.to_string_lossy().into_owned(), f.path.clone());
             abs_files.push(canon);
         }
     }
+    let (groups, references) = group_by_tsconfig(&abs_files);
+    let Some(first_config) = groups.iter().find_map(|group| group.config.as_deref()) else {
+        eprintln!("comply: no tsconfig.json found — skipping type-aware rules.");
+        return Ok(vec![]);
+    };
+    let project_dir = Path::new(first_config)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     let rule_ids: Vec<&str> = enabled.iter().map(|m| m.id).collect();
     // Thresholds the sidecar needs, resolved from the authoritative TOML so the
     // single source of truth stays Rust-side. These rules are TS-family, so the
@@ -120,8 +122,8 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
         crate::files::Language::TypeScript,
     );
     let request = serde_json::json!({
-        "tsconfig": tsconfig.to_string_lossy(),
-        "files": abs_files,
+        "groups": groups,
+        "references": references,
         "rules": rule_ids,
         "config": { "no-duplicate-type-definition": { "min_properties": min_dup_properties } },
     })
@@ -151,17 +153,101 @@ fn node_available() -> bool {
     })
 }
 
-/// Path to the nearest `tsconfig.json` walking up from the first file's
-/// directory. `walk_up_finding` yields the containing directory, so the
-/// filename is appended.
-fn find_tsconfig(files: &[&SourceFile]) -> Option<PathBuf> {
-    let first = files.first()?;
-    let start = std::fs::canonicalize(&first.path)
-        .ok()?
-        .parent()?
-        .to_path_buf();
-    let dir = crate::project::walk_up_finding(&start, "tsconfig.json")?;
-    Some(dir.join("tsconfig.json"))
+/// Files sharing their nearest `tsconfig.json`: the config the sidecar tries
+/// first for them. `config` is `None` for files with no tsconfig above them.
+/// Paths are spelled as the sidecar compares them, canonical and lossy UTF-8.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct TsconfigGroup {
+    config: Option<String>,
+    files: Vec<String>,
+}
+
+/// Group the canonical `files` by nearest `tsconfig.json`, sorted by config
+/// path with the config-less group last, and map every config reachable from
+/// a group's config to its existing project references, both canonical.
+fn group_by_tsconfig(files: &[PathBuf]) -> (Vec<TsconfigGroup>, BTreeMap<String, Vec<String>>) {
+    let mut nearest: FxHashMap<PathBuf, Option<PathBuf>> = FxHashMap::default();
+    let mut by_config: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    let mut loose = Vec::new();
+    for file in files {
+        match file.parent().and_then(|dir| nearest_tsconfig(dir, &mut nearest)) {
+            Some(config) => by_config.entry(config).or_default().push(lossy(file)),
+            None => loose.push(lossy(file)),
+        }
+    }
+    let references = reference_graph(by_config.keys());
+    let mut groups: Vec<TsconfigGroup> = by_config
+        .into_iter()
+        .map(|(config, files)| TsconfigGroup {
+            config: Some(lossy(&config)),
+            files,
+        })
+        .collect();
+    if !loose.is_empty() {
+        groups.push(TsconfigGroup {
+            config: None,
+            files: loose,
+        });
+    }
+    for group in &mut groups {
+        group.files.sort();
+    }
+    (groups, references)
+}
+
+/// The `tsconfig.json` in `dir` or its nearest ancestor, memoized per
+/// directory.
+fn nearest_tsconfig(
+    dir: &Path,
+    memo: &mut FxHashMap<PathBuf, Option<PathBuf>>,
+) -> Option<PathBuf> {
+    if let Some(found) = memo.get(dir) {
+        return found.clone();
+    }
+    let candidate = dir.join("tsconfig.json");
+    let found = if candidate.is_file() {
+        Some(candidate)
+    } else {
+        dir.parent().and_then(|parent| nearest_tsconfig(parent, memo))
+    };
+    memo.insert(dir.to_path_buf(), found.clone());
+    found
+}
+
+/// The existing project references of every config reachable from `roots`,
+/// sorted, with reference chains bounded by `TSCONFIG_MAX_DEPTH`. A config
+/// without references has no entry.
+fn reference_graph<'a>(roots: impl Iterator<Item = &'a PathBuf>) -> BTreeMap<String, Vec<String>> {
+    let mut graph = BTreeMap::new();
+    let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut queue: VecDeque<(PathBuf, u8)> = roots.map(|root| (root.clone(), 0)).collect();
+    while let Some((config, depth)) = queue.pop_front() {
+        if depth >= crate::project::TSCONFIG_MAX_DEPTH || !seen.insert(config.clone()) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&config) else {
+            continue;
+        };
+        let mut refs: Vec<PathBuf> = crate::project::tsconfig_reference_paths(&raw)
+            .iter()
+            .filter_map(|reference| {
+                std::fs::canonicalize(crate::project::resolve_reference(&config, reference)).ok()
+            })
+            .filter(|reference| reference.is_file())
+            .collect();
+        if refs.is_empty() {
+            continue;
+        }
+        refs.sort();
+        refs.dedup();
+        graph.insert(lossy(&config), refs.iter().map(|reference| lossy(reference)).collect());
+        queue.extend(refs.into_iter().map(|reference| (reference, depth + 1)));
+    }
+    graph
+}
+
+fn lossy(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 /// Write the sidecar to a temp file, run it with the request on stdin, and
@@ -373,6 +459,85 @@ mod tests {
         }];
         let out = map_diagnostics(diags, &[m], &canon);
         assert_eq!(out[0].path.to_string_lossy(), "/abs/unmapped.ts");
+    }
+
+    // ── tsconfig grouping ───────────────────────────────────────────────────
+
+    /// Writes `files` (path, content) under a fresh canonical temp dir.
+    fn fixture(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (rel, content) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        (dir, root)
+    }
+
+    fn group(root: &Path, config: Option<&str>, files: &[&str]) -> TsconfigGroup {
+        TsconfigGroup {
+            config: config.map(|c| lossy(&root.join(c))),
+            files: files.iter().map(|f| lossy(&root.join(f))).collect(),
+        }
+    }
+
+    #[test]
+    fn groups_files_by_nearest_tsconfig_with_loose_files_last() {
+        let (_dir, root) = fixture(&[
+            ("packages/b/tsconfig.json", "{}"),
+            ("packages/b/src/y.ts", ""),
+            ("packages/b/src/x.ts", ""),
+            ("packages/a/tsconfig.json", "{}"),
+            ("packages/a/src/deep/a.ts", ""),
+            ("loose.ts", ""),
+        ]);
+        let mut files: Vec<PathBuf> = [
+            "loose.ts",
+            "packages/b/src/y.ts",
+            "packages/a/src/deep/a.ts",
+            "packages/b/src/x.ts",
+        ]
+        .iter()
+        .map(|f| root.join(f))
+        .collect();
+        let expected = vec![
+            group(&root, Some("packages/a/tsconfig.json"), &["packages/a/src/deep/a.ts"]),
+            group(
+                &root,
+                Some("packages/b/tsconfig.json"),
+                &["packages/b/src/x.ts", "packages/b/src/y.ts"],
+            ),
+            group(&root, None, &["loose.ts"]),
+        ];
+        assert_eq!(group_by_tsconfig(&files).0, expected);
+        files.reverse();
+        assert_eq!(group_by_tsconfig(&files).0, expected, "order-independent");
+    }
+
+    #[test]
+    fn maps_the_references_reachable_from_a_solution_root() {
+        let (_dir, root) = fixture(&[
+            (
+                "tsconfig.json",
+                "{\n  // solution root\n  \"files\": [],\n  \"compilerOptions\": {\"paths\": {\"@/*\": [\"./src/*\"]}},\n  \
+                 \"references\": [{\"path\": \"./tsconfig.node.json\"}, {\"path\": \"./packages/a\"}, /* gone */ {\"path\": \"./missing\"}],\n}\n",
+            ),
+            ("tsconfig.node.json", r#"{"files":["vite.config.ts"]}"#),
+            // A cycle back to the root ends where it started.
+            ("packages/a/tsconfig.json", r#"{"references":[{"path":"../.."}]}"#),
+            ("src/main.ts", ""),
+        ]);
+        let (_, references) = group_by_tsconfig(&[root.join("src/main.ts")]);
+        let config = |rel: &str| lossy(&root.join(rel));
+        let expected = BTreeMap::from([
+            (
+                config("tsconfig.json"),
+                vec![config("packages/a/tsconfig.json"), config("tsconfig.node.json")],
+            ),
+            (config("packages/a/tsconfig.json"), vec![config("tsconfig.json")]),
+        ]);
+        assert_eq!(references, expected);
     }
 
     // ── fail-loud sidecar errors (#5941, #8109) ─────────────────────────────

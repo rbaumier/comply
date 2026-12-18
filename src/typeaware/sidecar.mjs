@@ -1,19 +1,25 @@
 // comply type-aware sidecar.
 //
 // Driven by comply's Rust process, once per run. Reads a single
-// JSON request on stdin, builds the TypeScript program once via typescript-go
-// (typescript >= 7, its side-by-side alias @typescript/native, or
+// JSON request on stdin, opens the TypeScript programs the files belong to via
+// typescript-go (typescript >= 7, its side-by-side alias @typescript/native, or
 // @typescript/native-preview), runs the enabled type-aware
-// rules against it, and writes a single JSON response on stdout.
+// rules against them, and writes a single JSON response on stdout.
 //
-// Request:  { "tsconfig": string, "files": string[], "rules": string[],
+// Request:  { "groups": Group[], "references": { [config: string]: string[] },
+//             "rules": string[],
 //             "config"?: { [ruleId: string]: { [key: string]: number } } }
+//   Group:  { "config": string | null, "files": string[] } — the files whose
+//           nearest tsconfig.json is `config` (null: none above them).
+//   references: the project references of every config reachable from a
+//           group's config, as config file paths.
 // Response: { "diagnostics": Diag[], "error"?: string }
 //   Diag:   { "file": string, "line": number, "column": number,
 //             "rule": string, "message": string }
 //
 // The typescript-go API is resolved from the linted project's node_modules
-// (comply spawns this script with cwd = project root): `typescript/unstable/*`
+// (comply spawns this script with cwd = the first group config's directory,
+// then tries the other configs' directories): `typescript/unstable/*`
 // first, which only typescript >= 7 exports, then `@typescript/native/unstable/*`
 // (the alias Microsoft documents for running TypeScript 7 beside
 // `typescript` 6), then the frozen `@typescript/native-preview/unstable/*`.
@@ -39,33 +45,40 @@ async function readStdin() {
 }
 
 const req = JSON.parse(await readStdin());
-const { tsconfig, files = [], rules = [], config = {} } = req;
+const { groups = [], references = {}, rules = [], config = {} } = req;
 const enabled = new Set(rules);
 
-// Resolve the typescript-go API from the project's node_modules.
-const require = createRequire(path.join(process.cwd(), "comply-typeaware-resolver.js"));
+// Resolve the typescript-go API from the project's node_modules, near each
+// config in turn: a monorepo may install it in one package only.
+const resolveDirs = [
+  ...new Set([process.cwd(), ...groups.filter((g) => g.config).map((g) => path.dirname(g.config))]),
+];
 let apiMod, ast, TypeFlags;
-for (const pkg of [
-  "typescript",
-  "@typescript/native",
-  "@typescript/native-preview",
-]) {
-  try {
-    const apiPath = require.resolve(`${pkg}/unstable/sync`);
-    const astPath = require.resolve(`${pkg}/unstable/ast`);
-    apiMod = await import(pathToFileURL(apiPath).href);
-    ast = await import(pathToFileURL(astPath).href);
-    TypeFlags = apiMod.TypeFlags;
-    break;
-  } catch {
-    apiMod = undefined; // typescript 5 or 6 has no such subpath: try the next one.
-    if (pkg === "@typescript/native-preview") await failIfPreviewOutdated();
+resolution: for (const dir of resolveDirs) {
+  const require = createRequire(path.join(dir, "comply-typeaware-resolver.js"));
+  for (const pkg of [
+    "typescript",
+    "@typescript/native",
+    "@typescript/native-preview",
+  ]) {
+    try {
+      const apiPath = require.resolve(`${pkg}/unstable/sync`);
+      const astPath = require.resolve(`${pkg}/unstable/ast`);
+      apiMod = await import(pathToFileURL(apiPath).href);
+      ast = await import(pathToFileURL(astPath).href);
+      TypeFlags = apiMod.TypeFlags;
+      break resolution;
+    } catch {
+      apiMod = undefined; // typescript 5 or 6 has no such subpath: try the next one.
+    }
   }
 }
+if (!apiMod) await failIfPreviewOutdated();
 
 // An installed preview without `unstable/sync` predates its first build.
 async function failIfPreviewOutdated() {
   const pkg = "@typescript/native-preview";
+  const require = createRequire(path.join(process.cwd(), "comply-typeaware-resolver.js"));
   for (const nodeModules of require.resolve.paths(pkg) ?? []) {
     const dir = path.join(nodeModules, pkg);
     try {
@@ -86,16 +99,9 @@ const { SyntaxKind, computeLineStarts, getTokenPosOfNode } = ast;
 
 let session;
 try {
-  session = new API({ cwd: path.dirname(tsconfig) });
+  session = new API({ cwd: process.cwd() });
 } catch (e) {
   fail(`api-init-failed: ${e?.message ?? e}`);
-}
-
-let snapshot;
-try {
-  snapshot = session.updateSnapshot({ openProject: tsconfig });
-} catch (e) {
-  fail(`snapshot-failed: ${e?.message ?? e}`);
 }
 
 const diagnostics = [];
@@ -489,33 +495,123 @@ function ruleNoTypeofOperator(sourceFile, checker, text, lineStarts, file) {
 
 const duplicateCandidates = [];
 
-// Each project lookup is a server round trip.
-// A sole project is the snapshot's only possible answer.
-// Files outside its program then fail `getSourceFile` below.
-const projects = snapshot.getProjects();
-const soleProject = projects.length === 1 ? projects[0] : undefined;
+// ── Routing: which program checks each file ──────────────────────────────────
+// A file is checked in the program of the config that lists it, so it gets
+// that config's compiler options. Programs are opened only when a file is
+// routed to them: opening one builds it, and the API cannot close one.
 
-for (const file of files) {
-  // `getDefaultProjectForFile` throws (rather than returning null) when `file`
-  // belongs to no opened project — e.g. a repo with split tsconfigs (root +
-  // e2e + scripts) where the discovered project covers only a subset of the
-  // fed files. Treat a throw exactly like a missing project: skip type-aware
-  // for this file instead of crashing the whole run.
-  let project;
+let snapshot;
+let projects = [];
+const projectByConfig = new Map();
+
+/** The project of `configFile`, opened on first use. */
+function openProject(configFile) {
+  if (projectByConfig.has(configFile)) return projectByConfig.get(configFile);
+  projectByConfig.set(configFile, null);
   try {
-    project = soleProject ?? snapshot.getDefaultProjectForFile(file);
-  } catch {
-    continue;
+    snapshot = session.updateSnapshot({ openProject: configFile });
+  } catch (e) {
+    fail(`snapshot-failed: ${e?.message ?? e}`);
   }
-  if (!project) continue;
-  const sourceFile = project.program.getSourceFile(file);
-  if (!sourceFile) continue;
+  projects = snapshot.getProjects();
+  for (const project of projects) projectByConfig.set(project.configFileName, project);
+  return projectByConfig.get(configFile);
+}
+
+const listedFiles = new Map();
+
+/** The root files `configFile` lists, parsed without building a program. */
+function filesListedBy(configFile) {
+  if (!listedFiles.has(configFile)) {
+    let fileNames = [];
+    try {
+      fileNames = session.parseConfigFile(configFile).fileNames;
+    } catch {
+      // An unreadable config lists nothing: routing falls through to the next.
+    }
+    listedFiles.set(configFile, new Set(fileNames));
+  }
+  return listedFiles.get(configFile);
+}
+
+/** A group's search order: its nearest config, that config's references,
+ *  then transitively the references of any reached config listing no files
+ *  (a solution-style config). A config that lists files owns them; its own
+ *  references are dependencies, never the home of the group's files. */
+function searchOrder(group) {
+  if (group.order) return group.order;
+  const order = [];
+  if (group.config) {
+    const seen = new Set([group.config]);
+    const queue = [group.config];
+    while (queue.length) {
+      const configFile = queue.shift();
+      order.push(configFile);
+      if (configFile !== group.config && filesListedBy(configFile).size > 0) continue;
+      for (const ref of references[configFile] ?? []) {
+        if (!seen.has(ref)) {
+          seen.add(ref);
+          queue.push(ref);
+        }
+      }
+    }
+  }
+  return (group.order = order);
+}
+
+let universe;
+
+/** Every group's search order, in request order. */
+function universeConfigs() {
+  universe ??= [...new Set(groups.flatMap(searchOrder))];
+  return universe;
+}
+
+/** `[project, sourceFile]` when `configFile` lists `file`. */
+function listedHit(configFile, file) {
+  if (!filesListedBy(configFile).has(file)) return null;
+  const project = openProject(configFile);
+  const sourceFile = project?.program.getSourceFile(file);
+  return sourceFile ? [project, sourceFile] : null;
+}
+
+/** Route `file` of `group`: (1) a config of its search order lists it, else
+ *  (2) its nearest config, when that lists files, reaches it through imports,
+ *  else (3) any config of the request lists it. Reads parsed lists only, so
+ *  the answer does not depend on which programs are already open. */
+function route(file, group) {
+  for (const configFile of searchOrder(group)) {
+    const hit = listedHit(configFile, file);
+    if (hit) return hit;
+  }
+  if (group.config && filesListedBy(group.config).size > 0) {
+    const project = openProject(group.config);
+    const sourceFile = project?.program.getSourceFile(file);
+    if (sourceFile) return [project, sourceFile];
+  }
+  for (const configFile of universeConfigs()) {
+    const hit = listedHit(configFile, file);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/** Step 4: the first open program that reaches `file` through imports. */
+function routeToOpenProgram(file) {
+  for (const project of projects) {
+    const sourceFile = project.program.getSourceFile(file);
+    if (sourceFile) return [project, sourceFile];
+  }
+  return null;
+}
+
+function analyze(file, project, sourceFile) {
   const checker = project.checker;
   let text;
   try {
     text = fs.readFileSync(file, "utf8");
   } catch {
-    continue;
+    return;
   }
   const lineStarts = computeLineStarts(text);
 
@@ -531,6 +627,21 @@ for (const file of files) {
   if (enabled.has("ts-no-typeof-operator")) {
     ruleNoTypeofOperator(sourceFile, checker, text, lineStarts, file);
   }
+}
+
+// Step 4 runs once every file went through steps 1-3, when the most programs
+// are open. A file no config lists and no open program imports is skipped.
+const unrouted = [];
+for (const group of groups) {
+  for (const file of group.files) {
+    const hit = route(file, group);
+    if (hit) analyze(file, ...hit);
+    else unrouted.push(file);
+  }
+}
+for (const file of unrouted) {
+  const hit = routeToOpenProgram(file);
+  if (hit) analyze(file, ...hit);
 }
 
 if (enabled.has("no-duplicate-type-definition")) {
