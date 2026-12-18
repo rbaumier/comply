@@ -799,12 +799,14 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     let discovered = files::discover(&mode)?;
     timings.discovery = t_discovery.elapsed();
     let partial = partial_scan::PartialScan::new(&mode);
-    let extra_shear_roots = partial
-        .as_ref()
-        .map(|scan| scan.shear_roots(&discovered))
-        .unwrap_or_default();
+    let extra_shear_roots = match &partial {
+        Some(scan) => scan.shear_roots(&discovered, &files::deleted_paths(&mode)?),
+        None => BTreeSet::new(),
+    };
 
-    if discovered.is_empty() {
+    // A change that only deletes Rust files still runs cargo-shear: a
+    // dependency the deleted code used may now be unused.
+    if discovered.is_empty() && extra_shear_roots.is_empty() {
         if !cli.should_emit_json {
             println!("comply: no files to lint");
         } else {
@@ -973,9 +975,11 @@ fn collect_all_diagnostics(
     // In diff modes the discovered set only contains changed files.
     // Cross-file rules (unused-dependency, dead-export, unused-file) need
     // a complete import index, so walk the full project tree for the
-    // ProjectCtx when running a partial scan.
-    let project_root =
-        partial.map(|scan| scan.project_root(discovered.first().map(|f| f.path.as_path())));
+    // ProjectCtx when running a partial scan. A scan that only deleted files
+    // lints nothing, so it skips that walk.
+    let project_root = partial
+        .filter(|_| !discovered.is_empty())
+        .map(|scan| scan.project_root(discovered.first().map(|f| f.path.as_path())));
     let full_project_files: Vec<SourceFile> = match &project_root {
         Some(root) => files::discover(&cli::ScanMode::All(root.clone()))?,
         None => Vec::new(),
