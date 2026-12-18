@@ -210,22 +210,21 @@ pub fn apply_suppressions(
     source: &str,
 ) -> Vec<Diagnostic> {
     let ignore_result = parse_ignores(path, source);
-    let total = diagnostics.len() + ignore_result.bad_ignores.len();
-    let mut result: Vec<Diagnostic> = Vec::with_capacity(total);
+    let mut result = retain_unsuppressed(diagnostics, &ignore_result);
+    result.extend(ignore_result.bad_ignores);
+    result
+}
 
-    for diag in diagnostics {
-        let suppressed_at_line = ignore_result
+/// The diagnostics no directive of `ignores` suppresses.
+fn retain_unsuppressed(mut diagnostics: Vec<Diagnostic>, ignores: &IgnoreResult) -> Vec<Diagnostic> {
+    diagnostics.retain(|diag| {
+        let suppressed_at_line = ignores
             .suppressions
             .get(&diag.line)
             .is_some_and(|rules| is_suppressed(diag.rule_id.as_ref(), rules));
-        let suppressed_for_file =
-            is_suppressed(diag.rule_id.as_ref(), &ignore_result.file_suppressions);
-        if !suppressed_at_line && !suppressed_for_file {
-            result.push(diag);
-        }
-    }
-    result.extend(ignore_result.bad_ignores);
-    result
+        !suppressed_at_line && !is_suppressed(diag.rule_id.as_ref(), &ignores.file_suppressions)
+    });
+    diagnostics
 }
 
 /// Apply comply-ignore suppressions across every discovered file.
@@ -273,22 +272,18 @@ pub fn apply_to_all(
     // this reconciliation is skipped entirely when every path matched above
     // (e.g. a project with no TypeScript, where oxlint never runs), sparing
     // one syscall per discovered file.
-    let mut orphans: Vec<Diagnostic> = Vec::new();
+    let mut orphans: FxHashMap<PathBuf, Vec<Diagnostic>> = FxHashMap::default();
     if !by_raw.is_empty() {
-        let mut by_canon: FxHashMap<PathBuf, Vec<Diagnostic>> = FxHashMap::default();
         for (raw, diags) in by_raw.drain() {
-            by_canon
+            orphans
                 .entry(canonical_key(&raw))
                 .or_default()
                 .extend(diags);
         }
         for (file, file_diags) in &mut work {
-            if let Some(extra) = by_canon.remove(&canonical_key(&file.path)) {
+            if let Some(extra) = orphans.remove(&canonical_key(&file.path)) {
                 file_diags.extend(extra);
             }
-        }
-        for diags in by_canon.into_values() {
-            orphans.extend(diags);
         }
     }
 
@@ -321,9 +316,18 @@ pub fn apply_to_all(
         })
         .collect();
 
-    // Diagnostics that matched no discovered file (truly orphaned) pass through
-    // unchanged.
-    result.extend(orphans);
+    // Diagnostics on an undiscovered file (an external linter reporting on a
+    // file the scan excluded or, in a partial scan, did not change) answer to
+    // that file's own suppressions. Its malformed markers are not reported:
+    // the scan does not lint it.
+    for (path, diags) in orphans {
+        match std::fs::read_to_string(&path) {
+            Ok(src) if has_suppression_marker(&src) => {
+                result.extend(retain_unsuppressed(diags, &parse_ignores(&path, &src)));
+            }
+            _ => result.extend(diags),
+        }
+    }
     result
 }
 
@@ -851,5 +855,49 @@ mod tests {
         );
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].line, 6);
+    }
+
+    /// A manifest the scan did not discover, with a justified suppression on
+    /// line 2 and a malformed marker on line 4.
+    fn undiscovered_manifest() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[dependencies]\n\
+             cfg-if = \"1\" # // comply-ignore: rust-unused-dep — loaded through a feature\n\
+             log = \"1\"\n\
+             # // comply-ignore: other-rule\n",
+        )
+        .unwrap();
+        (dir, manifest)
+    }
+
+    fn diag_on(path: &Path, line: usize) -> Diagnostic {
+        Diagnostic {
+            path: std::sync::Arc::from(path),
+            ..diag(line, "rust-unused-dep")
+        }
+    }
+
+    #[test]
+    fn undiscovered_file_answers_to_its_own_suppressions() {
+        let (_dir, manifest) = undiscovered_manifest();
+        let lib = tempfile::NamedTempFile::with_suffix(".rs").unwrap();
+        let discovered = crate::files::SourceFile {
+            path: lib.path().to_path_buf(),
+            language: crate::files::Language::Rust,
+        };
+        // A partial scan that linted nothing, then a full-scan shape where
+        // other files were discovered.
+        for discovered in [&[][..], std::slice::from_ref(&discovered)] {
+            let kept = apply_to_all(
+                vec![diag_on(&manifest, 2), diag_on(&manifest, 3)],
+                discovered,
+                &FxHashSet::default(),
+            );
+            let lines: Vec<usize> = kept.iter().map(|d| d.line).collect();
+            assert_eq!(lines, [3], "{kept:?}");
+        }
     }
 }
