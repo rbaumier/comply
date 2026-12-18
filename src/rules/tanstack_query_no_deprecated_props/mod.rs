@@ -1,6 +1,6 @@
 //! tanstack-query-no-deprecated-props — v4 → v5 migration hints.
 
-mod typescript;
+mod oxc_typescript;
 
 use crate::diagnostic::Severity;
 use crate::rules::backend::Backend;
@@ -27,7 +27,7 @@ pub fn register() -> RuleDef {
         meta: META,
         backends: TS_FAMILY
             .iter()
-            .map(|&lang| (lang, Backend::TreeSitter(Box::new(typescript::Check))))
+            .map(|&lang| (lang, Backend::Oxc(Box::new(oxc_typescript::Check))))
             .collect(),
     }
 }

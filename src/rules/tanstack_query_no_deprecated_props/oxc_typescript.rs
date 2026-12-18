@@ -8,13 +8,16 @@
 //! - `onSuccess`/`onError`/`onSettled` on `useQuery` — removed entirely,
 //!   use `useEffect` instead.
 //!
-//! Detection: walk pairs inside object literals looking for the deprecated
-//! key names. We fire only inside a call whose function is a known query
-//! hook (useQuery / useSuspenseQuery / useInfiniteQuery) to avoid false
-//! positives on unrelated objects.
+//! Detection: walk plain `key: value` properties of object literals looking
+//! for the deprecated key names, matched on the unquoted key text. We fire
+//! only inside a call whose callee text is a known query hook (useQuery /
+//! useSuspenseQuery / useInfiniteQuery) to avoid false positives on
+//! unrelated objects.
 
-use crate::diagnostic::{Diagnostic, Severity};
-use crate::rules::backend::{AstCheck, CheckCtx};
+use crate::diagnostic::Diagnostic;
+use crate::oxc_helpers::plain_object_property;
+use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
+use oxc_span::GetSpan;
 
 const QUERY_HOOKS: &[&str] = &[
     "useQuery",
@@ -32,14 +35,11 @@ const DEPRECATED: &[(&str, &str)] = &[
     ("onSettled", "removed from useQuery in v5 — use useEffect"),
 ];
 
-const KINDS: &[&str] = &["pair"];
-
-#[derive(Debug)]
 pub struct Check;
 
-impl AstCheck for Check {
-    fn interested_kinds(&self) -> Option<&'static [&'static str]> {
-        Some(KINDS)
+impl OxcCheck for Check {
+    fn interested_kinds(&self) -> &'static [AstType] {
+        &[AstType::ObjectProperty]
     }
 
     /// A finding needs an ancestor callee whose text equals a hook name
@@ -48,55 +48,39 @@ impl AstCheck for Check {
         Some(QUERY_HOOKS)
     }
 
-    fn visit_node(
+    fn run<'a>(
         &self,
-        node: tree_sitter::Node,
+        node: &oxc_semantic::AstNode<'a>,
         ctx: &CheckCtx,
-        _state: Option<&mut dyn std::any::Any>,
+        semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let source_bytes = ctx.source.as_bytes();
-        let Some(key) = node.child_by_field_name("key") else {
+        let Some(prop) = plain_object_property(node.kind()) else {
             return;
         };
-        let Ok(key_text) = key.utf8_text(source_bytes) else {
+        let key = prop.key.span().source_text(ctx.source);
+        let Some((_, reason)) = DEPRECATED.iter().find(|(k, _)| *k == key) else {
             return;
         };
-        let Some((_, reason)) = DEPRECATED.iter().find(|(k, _)| *k == key_text) else {
-            return;
-        };
-        // The ancestor walk runs only for deprecated keys: most pairs miss above.
-        if !inside_query_hook(node, source_bytes) {
-            return;
-        }
-        let pos = node.start_position();
-        diagnostics.push(Diagnostic {
-            path: std::sync::Arc::clone(&ctx.path_arc),
-            line: pos.row + 1,
-            column: pos.column + 1,
-            rule_id: "tanstack-query-no-deprecated-props".into(),
-            message: format!("`{key_text}` is deprecated — {reason}."),
-            severity: Severity::Error,
-            span: None,
+        // The ancestor walk runs only for deprecated keys: most properties miss above.
+        let inside_query_hook = semantic.nodes().ancestors(node.id()).any(|ancestor| {
+            matches!(
+                ancestor.kind(),
+                AstKind::CallExpression(call)
+                    if QUERY_HOOKS.contains(&call.callee.span().source_text(ctx.source))
+            )
         });
-    }
-}
-
-/// True when the pair lives inside a call expression whose callee is one
-/// of the query hooks.
-fn inside_query_hook(node: tree_sitter::Node, source: &[u8]) -> bool {
-    let mut current = node;
-    while let Some(parent) = current.parent() {
-        if parent.kind() == "call_expression"
-            && let Some(function) = parent.child_by_field_name("function")
-            && let Ok(name) = function.utf8_text(source)
-            && QUERY_HOOKS.contains(&name)
-        {
-            return true;
+        if !inside_query_hook {
+            return;
         }
-        current = parent;
+        diagnostics.push(Diagnostic::error_at_byte_column(
+            std::sync::Arc::clone(&ctx.path_arc),
+            ctx.source,
+            prop.span.start,
+            super::META.id,
+            format!("`{key}` is deprecated — {reason}."),
+        ));
     }
-    false
 }
 
 #[cfg(test)]
@@ -111,9 +95,10 @@ impl crate::rules::test_helpers::RunRule for Check {
         project: &crate::project::ProjectCtx,
         file: &crate::rules::file_ctx::FileCtx,
     ) -> Vec<crate::diagnostic::Diagnostic> {
-        crate::rules::test_helpers::run_ast_check(self, src, path, project, file)
+        crate::rules::test_helpers::run_oxc_check(self, src, path, project, file)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +121,19 @@ mod tests {
             run_on("useQuery({ queryKey: ['x'], onSuccess: () => {} });").len(),
             1
         );
+    }
+
+    #[test]
+    fn ignores_quoted_computed_shorthand_and_method_keys() {
+        let src = "useQuery({ 'cacheTime': 1, ['onError']: f, onSettled, onSuccess() {} });";
+        assert!(run_on(src).is_empty(), "{:?}", run_on(src));
+    }
+
+    #[test]
+    fn reports_the_byte_column_after_a_multibyte_character() {
+        let diags = run_on("useQuery({ é: 1, cacheTime: 5 });");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].column, 19);
     }
 
     #[test]

@@ -5582,6 +5582,111 @@ pub(crate) fn span_contains(span: oxc_span::Span, inner: oxc_span::Span) -> bool
     span.start <= inner.start && inner.end <= span.end
 }
 
+/// Every descendant of `node_id` in pre-order, the node itself excluded.
+///
+/// `AstNodes` stores nodes in pre-order, so the descendants are the contiguous
+/// run of ids right after `node_id`. The run ends at the first node whose
+/// parent is a proper ancestor of `node_id`; ancestors always have smaller ids.
+pub fn descendants<'s, 'a>(
+    nodes: &'s oxc_semantic::AstNodes<'a>,
+    node_id: oxc_semantic::NodeId,
+) -> impl Iterator<Item = &'s oxc_semantic::AstNode<'a>> + 's {
+    nodes
+        .iter()
+        .skip(node_id.index() + 1)
+        .take_while(move |node| nodes.parent_id(node.id()) >= node_id)
+}
+
+/// True when the `VariableDeclarator` `declarator_id` declares the loop
+/// variable of a `for…in` / `for…of` head (`for (const x of xs)`), which
+/// tree-sitter parses as a bare pattern with no declarator.
+pub fn is_loop_head_declarator(
+    nodes: &oxc_semantic::AstNodes,
+    declarator_id: oxc_semantic::NodeId,
+) -> bool {
+    let declaration_id = nodes.parent_id(declarator_id);
+    matches!(
+        nodes.parent_kind(declaration_id),
+        oxc_ast::AstKind::ForInStatement(_) | oxc_ast::AstKind::ForOfStatement(_)
+    )
+}
+
+/// The property behind `kind` when it is a plain `key: value` entry of an
+/// object literal: not a method, getter, setter, shorthand or computed key.
+pub fn plain_object_property<'a>(
+    kind: oxc_ast::AstKind<'a>,
+) -> Option<&'a oxc_ast::ast::ObjectProperty<'a>> {
+    let oxc_ast::AstKind::ObjectProperty(prop) = kind else {
+        return None;
+    };
+    let is_plain = prop.kind == oxc_ast::ast::PropertyKind::Init
+        && !prop.method
+        && !prop.shorthand
+        && !prop.computed;
+    is_plain.then_some(prop)
+}
+
+/// Name of `node` when it is a plain identifier token: a variable, parameter,
+/// function, enum or namespace name (reference or binding), an import or
+/// export specifier name, a `typeof` operand, the leftmost name of a qualified
+/// type, or a JSX element name. `None` for property names, shorthand
+/// properties (`{ a }` in an object literal or a pattern), `undefined`, and
+/// the names of types, classes, interfaces and type parameters.
+///
+/// This is the set tree-sitter-typescript parses as `identifier`; the rules
+/// ported from tree-sitter keep their name-based heuristics with it.
+pub fn plain_identifier_name<'a>(
+    node: &oxc_semantic::AstNode<'a>,
+    nodes: &oxc_semantic::AstNodes<'a>,
+) -> Option<&'a str> {
+    use oxc_ast::AstKind;
+    let parent = nodes.parent_kind(node.id());
+    match node.kind() {
+        AstKind::IdentifierReference(reference) => match parent {
+            // tree-sitter gives `undefined` a node kind of its own.
+            _ if reference.name == "undefined" => None,
+            AstKind::ObjectProperty(prop) if prop.shorthand => None,
+            AstKind::AssignmentTargetPropertyIdentifier(_)
+            | AstKind::TSTypeReference(_)
+            | AstKind::TSClassImplements(_)
+            | AstKind::TSInterfaceHeritage(_) => None,
+            _ => Some(reference.name.as_str()),
+        },
+        AstKind::BindingIdentifier(binding) => match parent {
+            AstKind::BindingProperty(prop) if prop.shorthand => None,
+            // `{ a = 1 }`: the shorthand property wraps the default.
+            AstKind::AssignmentPattern(_)
+                if matches!(
+                    nodes.parent_kind(nodes.parent_id(node.id())),
+                    AstKind::BindingProperty(prop) if prop.shorthand
+                ) =>
+            {
+                None
+            }
+            AstKind::Class(_)
+            | AstKind::TSInterfaceDeclaration(_)
+            | AstKind::TSTypeAliasDeclaration(_)
+            | AstKind::TSTypeParameter(_)
+            | AstKind::TSMappedType(_) => None,
+            _ => Some(binding.name.as_str()),
+        },
+        AstKind::IdentifierName(name) => matches!(
+            parent,
+            AstKind::ImportSpecifier(_)
+                | AstKind::ExportSpecifier(_)
+                | AstKind::ExportAllDeclaration(_)
+                | AstKind::TSTypePredicate(_)
+        )
+        .then(|| name.name.as_str()),
+        AstKind::JSXIdentifier(name) => {
+            (!matches!(parent, AstKind::JSXAttribute(_) | AstKind::JSXMemberExpression(_)))
+                .then(|| name.name.as_str())
+        }
+        AstKind::TSIndexSignatureName(name) => Some(name.name.as_str()),
+        _ => None,
+    }
+}
+
 /// True when `expr` is the string literal `'no-verify'`.
 fn is_no_verify_string_literal(expr: &oxc_ast::ast::Expression) -> bool {
     matches!(expr, oxc_ast::ast::Expression::StringLiteral(s) if s.value.as_str() == SSLMODE_NO_VERIFY)
@@ -9632,6 +9737,26 @@ mod oxc_helpers_tests {
         byte_offset_to_line_byte_col, byte_offset_to_line_col, mask_comments, reset_file_caches,
         source_contains,
     };
+
+    /// `descendants` yields exactly the nodes whose ancestor chain holds the
+    /// start node, for every node of a file with nested functions and JSX.
+    #[test]
+    fn descendants_match_the_ancestor_relation() {
+        let src = "function f(a = () => b) { if (a) { return <X y={[1, {z}]} />; } }\nconst c = 1;";
+        super::with_semantic(src, oxc_span::SourceType::tsx(), |semantic| {
+            let nodes = semantic.nodes();
+            for start in nodes.iter() {
+                let expected: Vec<_> = nodes
+                    .iter()
+                    .filter(|node| nodes.ancestor_ids(node.id()).any(|id| id == start.id()))
+                    .map(oxc_semantic::AstNode::id)
+                    .collect();
+                let actual: Vec<_> =
+                    super::descendants(nodes, start.id()).map(oxc_semantic::AstNode::id).collect();
+                assert_eq!(actual, expected, "{:?}", start.kind().ty());
+            }
+        });
+    }
 
     #[test]
     fn byte_column_counts_bytes_where_char_column_counts_chars() {

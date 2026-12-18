@@ -43,7 +43,6 @@ pub mod jsx;
 pub mod meta;
 pub mod meta_registry;
 pub mod module_system;
-pub mod object_literal;
 pub mod path_utils;
 pub mod playwright;
 pub mod react_leak_helpers;
