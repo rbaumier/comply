@@ -23,7 +23,7 @@ anyhow = "1"
 thiserror = "2"
 tempfile = "3"
 tower-lsp = "0.20"
-tokio = { version = "1", features = ["io-std", "rt-multi-thread", "macros", "sync"] }
+tokio = { version = "1", features = ["io-std", "rt-multi-thread", "macros", "sync", "time"] }
 regex = "1.12.3"
 rayon = "1"
 tree-sitter-vue-updated = "0.1.0"
@@ -54,6 +54,9 @@ mimalloc = "0.1"
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+tower = { version = "0.4", default-features = false, features = ["util"] }
+futures = "0.3"
 
 [profile.release]
 opt-level = 3

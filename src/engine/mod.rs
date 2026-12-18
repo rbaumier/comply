@@ -269,10 +269,40 @@ pub fn lint_files_with_project(
         );
     }
 
-    diagnostics.retain(|d| !is_self_reference(d));
-    dedup_mutation_family(&mut diagnostics);
+    finish_file_diagnostics(&mut diagnostics);
 
     Ok(diagnostics)
+}
+
+/// Per-file post-passes every engine caller applies to dispatch output:
+/// drop self-references, then collapse mutation-family duplicates.
+fn finish_file_diagnostics(diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.retain(|d| !is_self_reference(d));
+    dedup_mutation_family(diagnostics);
+}
+
+/// Dispatch one file behind `catch_unwind`; `None` means the analysis
+/// panicked.
+///
+/// A linter must never let one pathological file take down the entire run.
+/// The oxc parser panics on some inputs (an `oxc_span` assertion), and a
+/// tree-sitter rule could panic too; without this net the panic unwinds past
+/// the caller (a rayon worker, the LSP's blocking task) and every other
+/// file's findings are lost. The inner oxc `catch_unwind` stays so an
+/// oxc-only panic still preserves the file's tree-sitter diagnostics; this
+/// outer net only catches what the inner one cannot.
+fn dispatch_isolated(
+    file: &SourceFile,
+    source: &str,
+    ld: &LangDispatch,
+    worker: &mut WorkerState,
+    config: &Config,
+    project: &ProjectCtx,
+) -> Option<Vec<Diagnostic>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch_with_lang(file, source, ld, worker, config, project)
+    }))
+    .ok()
 }
 
 /// Lint in-memory text against every registered rule for `language`.
@@ -317,7 +347,9 @@ pub fn lint_in_memory(
     dispatch_with_lang(&file, source, &ld, &mut worker, config, project)
 }
 
-/// Lint in-memory text using a pre-built `LangDispatch`.
+/// Lint in-memory text using a pre-built `LangDispatch`, with the same
+/// per-file post-passes as the CLI engine. `None` means the analysis
+/// panicked: the caller must not report the file as clean.
 ///
 /// Called by the LSP server, which caches the dispatch table across keystrokes
 /// so the full `LangDispatch::build` cost is paid at most once per language
@@ -330,7 +362,7 @@ pub(crate) fn lint_in_memory_with_dispatch(
     config: &Config,
     dispatch: &LangDispatch<'_>,
     project: Option<&ProjectCtx>,
-) -> Vec<Diagnostic> {
+) -> Option<Vec<Diagnostic>> {
     let file = SourceFile {
         path: path.to_path_buf(),
         language,
@@ -344,20 +376,22 @@ pub(crate) fn lint_in_memory_with_dispatch(
             &empty
         }
     };
-    dispatch_with_lang(&file, source, dispatch, &mut worker, config, project)
+    let mut diagnostics = dispatch_isolated(&file, source, dispatch, &mut worker, config, project)?;
+    finish_file_diagnostics(&mut diagnostics);
+    Some(diagnostics)
 }
 
 /// Build a `LangDispatch<'static>` for the LSP dispatch cache.
 ///
 /// Uses the globally stored rule definitions so the returned dispatch borrows
-/// `'static` data and can be held inside an `Arc` across async tasks.
-pub(crate) fn build_dispatch_for_lsp(language: Language, config: &Config) -> LangDispatch<'static> {
-    LangDispatch::build(
-        rules::all_rule_defs_static(),
-        language,
-        &ProjectCtx::empty(),
-        config,
-    )
+/// `'static` data and can be held inside an `Arc` across async tasks. The
+/// dispatch depends on `project` only through its detected frameworks.
+pub(crate) fn build_dispatch_for_lsp(
+    language: Language,
+    config: &Config,
+    project: &ProjectCtx,
+) -> LangDispatch<'static> {
+    LangDispatch::build(rules::all_rule_defs_static(), language, project, config)
 }
 
 /// Flatten `RuleDef[]` into `(meta, backend)` pairs that apply to `language`.
@@ -563,22 +597,11 @@ fn lint_one_file_with_dispatch(
         return Ok(vec![]);
     }
     let source = std::mem::take(&mut worker.source_buf);
-    // Isolate the whole per-file dispatch behind `catch_unwind`: a linter must
-    // never let one pathological file take down the entire run. The oxc parser
-    // panics on some inputs (an `oxc_span` assertion), and a tree-sitter rule
-    // could panic too; without this net the panic unwinds past the rayon worker
-    // and the `--json` writer never runs, so every successfully-analyzed file's
-    // findings are lost and stdout is empty. On panic we drop this file's
-    // diagnostics and keep going. The inner oxc `catch_unwind` stays so an
-    // oxc-only panic still preserves the file's tree-sitter diagnostics; this
-    // outer net only catches what the inner one cannot.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch_with_lang(file, &source, ld, worker, config, project)
-    }));
+    let result = dispatch_isolated(file, &source, ld, worker, config, project);
     worker.source_buf = source;
     match result {
-        Ok(diagnostics) => Ok(diagnostics),
-        Err(_) => {
+        Some(diagnostics) => Ok(diagnostics),
+        None => {
             eprintln!(
                 "comply: skipping {} (analysis panicked); other files still analyzed",
                 file.path.display()
@@ -756,6 +779,41 @@ mod tests {
         dedup_mutation_family(&mut diags);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].rule_id, "no-mutating-methods");
+    }
+
+    /// The LSP path applies the CLI's per-file post-passes: where the raw
+    /// dispatch reports `no-mutation` and `no-mutating-methods` at one site,
+    /// only the most specific survives.
+    #[test]
+    fn lint_in_memory_with_dispatch_applies_mutation_family_dedup() {
+        let source = "export function track(): string[] {\n  const entry = { actions: [] as string[] };\n  entry.actions.push(\"a\");\n  return entry.actions;\n}\n";
+        let path = Path::new("./src/add.ts");
+        let config = default_static_config();
+        let project = ProjectCtx::empty();
+        let family_at_push = |diags: &[Diagnostic]| -> Vec<String> {
+            let mut ids: Vec<String> = diags
+                .iter()
+                .filter(|d| d.line == 3 && super::MUTATION_FAMILY_PRIORITY.contains(&d.rule_id.as_ref()))
+                .map(|d| d.rule_id.to_string())
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        let raw = lint_in_memory(path, Language::TypeScript, source, config, Some(&project));
+        assert_eq!(family_at_push(&raw), ["no-mutating-methods", "no-mutation"]);
+
+        let dispatch = super::build_dispatch_for_lsp(Language::TypeScript, config, &project);
+        let finished = super::lint_in_memory_with_dispatch(
+            path,
+            Language::TypeScript,
+            source,
+            config,
+            &dispatch,
+            Some(&project),
+        )
+        .expect("analysis does not panic");
+        assert_eq!(family_at_push(&finished), ["no-mutating-methods"]);
     }
 
     #[test]
