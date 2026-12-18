@@ -13,6 +13,7 @@
 //! which is one line.
 
 use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -68,6 +69,36 @@ pub fn group_by_workspace<'a>(files: &[&'a SourceFile]) -> WorkspaceGroups<'a> {
         }
     }
     groups
+}
+
+/// The workspace roots of `paths` that a full scan would shear.
+///
+/// `paths` are changed manifests or deleted Rust paths, which may no longer
+/// exist: each maps through its nearest existing directory. A full scan shears
+/// a root only when it discovers a `.rs` file belonging to that root, so a
+/// root without one (a template, a fixture, a `.complyignore`d crate) is left
+/// out here too.
+#[must_use]
+pub fn shear_roots_of(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let mut roots = WorkspaceRoots::default();
+    let mut candidates = BTreeSet::new();
+    for path in paths {
+        let Some(dir) = path.ancestors().skip(1).find(|dir| dir.is_dir()) else {
+            continue;
+        };
+        if let Some(root) = dir.canonicalize().ok().and_then(|dir| roots.root_of(&dir)) {
+            candidates.insert(root);
+        }
+    }
+    candidates.retain(|root| {
+        crate::files::any_discovered(root, |file| {
+            file.extension().is_some_and(|ext| ext == "rs")
+                && file
+                    .parent()
+                    .is_some_and(|dir| roots.root_of(dir).as_ref() == Some(root))
+        })
+    });
+    candidates
 }
 
 /// Memo of [`ManifestAncestry`] per canonical directory.
@@ -229,6 +260,25 @@ mod tests {
                     .map(|(root, _)| root.clone())
             })
             .collect()
+    }
+
+    #[test]
+    fn shear_roots_map_manifests_and_deleted_paths_to_sheared_workspaces() {
+        let project = fixture(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"member\"]\n"),
+            ("member/Cargo.toml", "[package]\nname = \"member\"\n"),
+            ("member/src/lib.rs", ""),
+        ]);
+        let at = |rel: &str| project.path().join(rel);
+        let root = canonical(&project, "");
+        let expected = BTreeSet::from([root.clone()]);
+
+        assert_eq!(shear_roots_of(&[at("member/Cargo.toml")]), expected);
+        // A deleted file maps through its nearest existing directory.
+        assert_eq!(shear_roots_of(&[at("member/src/gone/deep.rs")]), expected);
+        // No discovered `.rs` file belongs to a template crate.
+        let template = fixture(&[("Cargo.toml", "[package]\nname = \"template\"\n")]);
+        assert!(shear_roots_of(&[template.path().join("Cargo.toml")]).is_empty());
     }
 
     #[test]

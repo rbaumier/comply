@@ -500,6 +500,130 @@ fn missing_clippy_and_shear_reports_clippy() {
         .stderr(predicate::str::contains("cargo-shear").not());
 }
 
+/// A `cargo` whose `shear` reports `cfg-if` unused in `Cargo.toml`.
+/// Each call but a probe appends its argv to `argv.log`.
+/// `probe_exit` is the exit status of the `--version` probes.
+#[cfg(unix)]
+fn shear_reporting_cargo(probe_exit: u8) -> (TempDir, std::path::PathBuf, String) {
+    path_shim(
+        "cargo",
+        &format!(
+            "case \" $* \" in *' --version '*) exit {probe_exit};; esac\n\
+             echo \"$*\" >> \"$(dirname \"$0\")/argv.log\"\n\
+             if [ \"$1\" = shear ]; then echo '{{\"findings\":[{{\"code\":\"shear/unused_dependency\",\
+             \"message\":\"unused dependency `cfg-if`\",\"file\":\"Cargo.toml\",\
+             \"location\":{{\"offset\":0,\"length\":1}}}}]}}'; fi\n"
+        ),
+    )
+}
+
+/// The cargo subcommands logged by [`shear_reporting_cargo`].
+fn cargo_subcommands(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect()
+}
+
+/// A git repository holding `one_crate_fixture`, then a commit adding
+/// `cfg-if` to its manifest and nothing else.
+#[cfg(unix)]
+fn crate_with_manifest_only_commit() -> TempDir {
+    let krate = one_crate_fixture();
+    common::git_init(krate.path());
+    common::git_commit_all(krate.path(), "init");
+    let manifest = krate.path().join("Cargo.toml");
+    let mut content = std::fs::read_to_string(&manifest).unwrap();
+    content.push_str("\n[dependencies]\ncfg-if = \"1\"\n");
+    std::fs::write(&manifest, content).unwrap();
+    common::git_commit_all(krate.path(), "add cfg-if");
+    krate
+}
+
+/// A commit that only adds a dependency runs cargo-shear, which reports it.
+/// clippy reports only on `.rs` spans, so it does not run.
+#[cfg(unix)]
+#[test]
+fn manifest_only_range_runs_cargo_shear_and_not_clippy() {
+    let krate = crate_with_manifest_only_commit();
+    let (_bin, log, path) = shear_reporting_cargo(0);
+
+    common::comply()
+        .env("PATH", path)
+        .current_dir(krate.path())
+        .args(["--range", "HEAD~1", "HEAD"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("rust-unused-dep"));
+
+    assert_eq!(cargo_subcommands(&log), ["shear"]);
+}
+
+/// A manifest-only range never needs clippy, so a missing one does not
+/// refuse it.
+#[cfg(unix)]
+#[test]
+fn manifest_only_range_runs_without_clippy() {
+    let krate = crate_with_manifest_only_commit();
+    let (_bin, _log, path) = path_shim(
+        "cargo",
+        "case \" $* \" in *' clippy --version '*) exit 1;; *' --version '*) exit 0;; esac\n",
+    );
+
+    common::comply()
+        .env("PATH", path)
+        .current_dir(krate.path())
+        .args(["--range", "HEAD~1", "HEAD"])
+        .assert()
+        .stderr(predicate::str::contains("rustup component add clippy").not())
+        .code(predicate::in_iter([0, 1]));
+}
+
+/// A manifest whose crate has no discoverable Rust source: a template, or a
+/// `.complyignore`d `src/`. A full scan never shears it, and a range touching
+/// it does not either, even without cargo-shear installed.
+#[cfg(unix)]
+#[test]
+fn manifest_without_discovered_rust_source_is_never_sheared() {
+    for complyignored_src in [false, true] {
+        let krate = TempDir::new().unwrap();
+        let root = krate.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"template\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("settings.json"), "{}\n").unwrap();
+        if complyignored_src {
+            std::fs::create_dir(root.join("src")).unwrap();
+            std::fs::write(root.join("src/lib.rs"), "pub fn one() -> u8 {\n    1\n}\n").unwrap();
+            std::fs::write(root.join(".complyignore"), "src/\n").unwrap();
+        }
+        common::git_init(root);
+        common::git_commit_all(root, "init");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"template\"\nversion = \"0.1.0\"\n\n[dependencies]\ncfg-if = \"1\"\n",
+        )
+        .unwrap();
+        common::git_commit_all(root, "add cfg-if");
+        // Every probe fails: a spawned backend would refuse the run.
+        let (_bin, log, path) = shear_reporting_cargo(1);
+
+        for args in [&["--range", "HEAD~1", "HEAD"][..], &["."][..]] {
+            common::comply()
+                .env("PATH", &path)
+                .current_dir(root)
+                .args(args)
+                .assert()
+                .stdout(predicate::str::contains("rust-unused-dep").not())
+                .code(predicate::in_iter([0, 1]));
+        }
+        assert!(cargo_subcommands(&log).is_empty(), "complyignored src: {complyignored_src}");
+    }
+}
+
 /// `one_crate_fixture` plus a TS file, `app.ts`, next to `Cargo.toml`.
 #[cfg(unix)]
 fn mixed_ts_rust_fixture(ts_source: &str, rs_source: &str) -> TempDir {
