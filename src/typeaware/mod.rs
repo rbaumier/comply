@@ -23,7 +23,7 @@
 //! the same way. Only a project without any tsconfig stays graceful.
 //! It prints a one-line stderr notice and no diagnostics.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -31,6 +31,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use oxc_ast_visit::Visit;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use wait_timeout::ChildExt;
@@ -64,9 +65,16 @@ struct SidecarDiag {
     message: String,
 }
 
-/// Run the enabled custom type-aware rules over `files`.
+/// Run the enabled custom type-aware rules over `files`. A partial scan
+/// passes the project's other TS-family files as `reference`: a changed type
+/// is compared against their types, but only `files` get diagnostics. A full
+/// scan passes none.
 #[must_use = "diagnostics from the type-aware sidecar must be reported"]
-pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnostic>> {
+pub fn lint_files(
+    files: &[&SourceFile],
+    reference: &[&SourceFile],
+    config: &Config,
+) -> Result<Vec<Diagnostic>> {
     if files.is_empty() {
         return Ok(vec![]);
     }
@@ -91,45 +99,27 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
         .into());
     }
 
-    // The sidecar identifies files by their canonical path; keep a map back to
-    // the path comply discovered so reported diagnostics match the rest of the
-    // run (config filtering, diff-only normalization all key on that path).
-    let mut canon_to_orig: rustc_hash::FxHashMap<String, PathBuf> =
-        rustc_hash::FxHashMap::default();
-    let mut abs_files: Vec<PathBuf> = Vec::with_capacity(files.len());
-    for f in files {
-        if let Ok(canon) = std::fs::canonicalize(&f.path) {
-            canon_to_orig.insert(canon.to_string_lossy().into_owned(), f.path.clone());
-            abs_files.push(canon);
-        }
-    }
-    let (groups, references) = group_by_tsconfig(&abs_files);
-    let Some(first_config) = groups.iter().find_map(|group| group.config.as_deref()) else {
-        eprintln!("comply: no tsconfig.json found — skipping type-aware rules.");
-        return Ok(vec![]);
-    };
-    let project_dir = Path::new(first_config)
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
     let rule_ids: Vec<&str> = enabled.iter().map(|m| m.id).collect();
+    let duplicate_references = if rule_ids.contains(&DUPLICATE_TYPE_RULE) {
+        type_declaring_references(files, reference)
+    } else {
+        Vec::new()
+    };
     // Thresholds the sidecar needs, resolved from the authoritative TOML so the
     // single source of truth stays Rust-side. These rules are TS-family, so the
     // language-keyed lookup uses TypeScript.
     let min_dup_properties = config.threshold(
-        "no-duplicate-type-definition",
+        DUPLICATE_TYPE_RULE,
         "min_properties",
         crate::files::Language::TypeScript,
     );
-    let request = serde_json::json!({
-        "groups": groups,
-        "references": references,
-        "rules": rule_ids,
-        "config": { "no-duplicate-type-definition": { "min_properties": min_dup_properties } },
-    })
-    .to_string();
+    let Some(request) = build_request(files, &duplicate_references, &rule_ids, min_dup_properties)
+    else {
+        eprintln!("comply: no tsconfig.json found — skipping type-aware rules.");
+        return Ok(vec![]);
+    };
 
-    let response = run_sidecar(&project_dir, &request)?;
+    let response = run_sidecar(&request.project_dir, &request.body.to_string())?;
 
     if let Some(err) = response.error.as_deref() {
         return Err(sidecar_error(err).into());
@@ -138,8 +128,137 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
     Ok(map_diagnostics(
         response.diagnostics,
         &enabled,
-        &canon_to_orig,
+        &request.canon_to_orig,
     ))
+}
+
+const DUPLICATE_TYPE_RULE: &str = "no-duplicate-type-definition";
+
+/// The `reference` files the sidecar must compare `files`' types against:
+/// those declaring an interface or a type alias, since only such a node is a
+/// duplicate-type candidate. None when no file of `files` declares one, so a
+/// change without a type declaration costs no reference file at all.
+fn type_declaring_references<'a>(
+    files: &[&SourceFile],
+    reference: &[&'a SourceFile],
+) -> Vec<&'a SourceFile> {
+    if reference.is_empty() || !files.iter().any(|f| declares_type(&f.path)) {
+        return Vec::new();
+    }
+    // Serial on purpose: this runs on the sidecar's OS thread, which rayon
+    // workers join. Waiting here on rayon jobs deadlocks once a worker that
+    // took one of them steals the engine task blocked on this thread.
+    reference
+        .iter()
+        .copied()
+        .filter(|f| declares_type(&f.path))
+        .collect()
+}
+
+/// Whether the TS-family file at `path` declares an interface or a type alias
+/// at any depth. A file that cannot be read or parsed counts as declaring one.
+fn declares_type(path: &Path) -> bool {
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    // Both declarations start with their keyword.
+    if !source.contains("interface") && !source.contains("type") {
+        return false;
+    }
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(
+        &allocator,
+        &source,
+        crate::oxc_helpers::source_type_for_path(path),
+    )
+    .parse();
+    if parsed.panicked || !parsed.errors.is_empty() {
+        return true;
+    }
+    let mut finder = TypeDeclarationFinder::default();
+    finder.visit_program(&parsed.program);
+    finder.is_found
+}
+
+/// Records whether a visited tree holds an interface or a type alias.
+#[derive(Default)]
+struct TypeDeclarationFinder {
+    is_found: bool,
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for TypeDeclarationFinder {
+    fn visit_ts_interface_declaration(&mut self, _: &oxc_ast::ast::TSInterfaceDeclaration<'a>) {
+        self.is_found = true;
+    }
+
+    fn visit_ts_type_alias_declaration(&mut self, _: &oxc_ast::ast::TSTypeAliasDeclaration<'a>) {
+        self.is_found = true;
+    }
+}
+
+/// A sidecar request and what reading its response needs.
+struct SidecarRequest {
+    body: serde_json::Value,
+    /// The first group config's directory: the sidecar's cwd.
+    project_dir: PathBuf,
+    /// Canonical path → the path comply discovered.
+    canon_to_orig: FxHashMap<String, PathBuf>,
+}
+
+/// The sidecar request over `files ∪ reference`, deduplicated on the
+/// canonical path. A non-empty `reference` adds `report`: the canonical
+/// `files`, the only ones the sidecar reports on. `None` when no file has a
+/// tsconfig above it.
+fn build_request(
+    files: &[&SourceFile],
+    reference: &[&SourceFile],
+    rule_ids: &[&str],
+    min_dup_properties: usize,
+) -> Option<SidecarRequest> {
+    // The sidecar identifies files by their canonical path; keep a map back to
+    // the path comply discovered so reported diagnostics match the rest of the
+    // run (config filtering, diff-only normalization all key on that path).
+    // `files` go last so their spelling wins over a reference spelling.
+    let mut canon_to_orig: FxHashMap<String, PathBuf> = FxHashMap::default();
+    let mut abs_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut report: Vec<String> = Vec::with_capacity(files.len());
+    for (f, is_report) in reference
+        .iter()
+        .map(|f| (f, false))
+        .chain(files.iter().map(|f| (f, true)))
+    {
+        let Ok(canon) = std::fs::canonicalize(&f.path) else {
+            continue;
+        };
+        if is_report {
+            report.push(lossy(&canon));
+        }
+        canon_to_orig.insert(lossy(&canon), f.path.clone());
+        abs_files.insert(canon);
+    }
+    let abs_files: Vec<PathBuf> = abs_files.into_iter().collect();
+    let (groups, references) = group_by_tsconfig(&abs_files);
+    let first_config = groups.iter().find_map(|group| group.config.as_deref())?;
+    let project_dir = Path::new(first_config)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut body = serde_json::json!({
+        "groups": groups,
+        "references": references,
+        "rules": rule_ids,
+        "config": { DUPLICATE_TYPE_RULE: { "min_properties": min_dup_properties } },
+    });
+    if !reference.is_empty() {
+        report.sort();
+        report.dedup();
+        body["report"] = serde_json::json!(report);
+    }
+    Some(SidecarRequest {
+        body,
+        project_dir,
+        canon_to_orig,
+    })
 }
 
 /// Whether `node` is on PATH. Cached for the process lifetime.
@@ -538,6 +657,80 @@ mod tests {
             (config("packages/a/tsconfig.json"), vec![config("tsconfig.json")]),
         ]);
         assert_eq!(references, expected);
+    }
+
+    // ── partial-scan reference set ──────────────────────────────────────────
+
+    fn ts_file(path: PathBuf) -> SourceFile {
+        SourceFile {
+            path,
+            language: crate::files::Language::TypeScript,
+        }
+    }
+
+    #[test]
+    fn only_type_declaring_files_are_duplicate_references() {
+        let (_dir, root) = fixture(&[
+            ("expressions.ts", "const typeName = 1;\nexport const x = typeName + 1;\n"),
+            ("interface.ts", "export interface A { a: number }\n"),
+            ("alias.ts", "type B = { b: number };\n"),
+            ("global.ts", "export {};\ndeclare global { interface W { w: number } }\n"),
+            ("broken.ts", "export type = ;\n"),
+        ]);
+        for (name, declares) in [
+            ("expressions.ts", false),
+            ("interface.ts", true),
+            ("alias.ts", true),
+            ("global.ts", true),
+            ("broken.ts", true),
+        ] {
+            assert_eq!(declares_type(&root.join(name)), declares, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_change_without_type_declaration_takes_no_reference() {
+        let (_dir, root) = fixture(&[
+            ("changed.ts", "export const x = 1;\n"),
+            ("declares.ts", "export interface A { a: number }\n"),
+        ]);
+        let changed = ts_file(root.join("changed.ts"));
+        // Unreadable, so probing it would keep it.
+        let unprobed = ts_file(root.join("missing.ts"));
+        assert!(type_declaring_references(&[&changed], &[&unprobed]).is_empty());
+
+        let declares = ts_file(root.join("declares.ts"));
+        let kept = type_declaring_references(&[&declares], &[&changed, &unprobed]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, unprobed.path);
+    }
+
+    #[test]
+    fn request_reports_only_the_changed_files_of_the_union() {
+        let (_dir, root) = fixture(&[
+            ("tsconfig.json", "{}"),
+            ("src/a.ts", ""),
+            ("src/b.ts", ""),
+        ]);
+        let changed = ts_file(root.join("src/./a.ts"));
+        let reference = [
+            ts_file(root.join("src/a.ts")),
+            ts_file(root.join("src/b.ts")),
+        ];
+        let reference: Vec<&SourceFile> = reference.iter().collect();
+        let a = lossy(&root.join("src/a.ts"));
+        let b = lossy(&root.join("src/b.ts"));
+
+        let request = build_request(&[&changed], &reference, &["r"], 4).unwrap();
+        assert_eq!(request.body["groups"][0]["files"], serde_json::json!([a, b]));
+        assert_eq!(request.body["report"], serde_json::json!([a]));
+        // The changed file's spelling wins over its reference spelling.
+        assert_eq!(request.canon_to_orig[&a], changed.path);
+        assert_eq!(request.project_dir, root);
+
+        let request = build_request(&[&changed], &[], &["r"], 4).unwrap();
+        assert_eq!(request.body["groups"][0]["files"], serde_json::json!([a]));
+        assert!(request.body.get("report").is_none());
     }
 
     // ── fail-loud sidecar errors (#5941, #8109) ─────────────────────────────

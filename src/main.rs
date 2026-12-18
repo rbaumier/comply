@@ -991,6 +991,8 @@ fn collect_all_diagnostics(
     } else {
         discovered_refs.clone()
     };
+    // The TS files a partial scan's changed types are compared against.
+    let ts_reference = partition_by_language(&full_project_files).ts;
     // The subprocess backends read only their files and the config.
     // They run beside the prepass, the index and the engines.
     std::thread::scope(|scope| {
@@ -1000,7 +1002,14 @@ fn collect_all_diagnostics(
         let ts_backends = (!by_lang.ts.is_empty()).then(|| {
             let project_root = crate::project::ProjectCtx::detect_root(&index_refs)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-            TsBackends::spawn(scope, &by_lang.ts, project_root, config, type_aware)
+            TsBackends::spawn(
+                scope,
+                &by_lang.ts,
+                &ts_reference,
+                project_root,
+                config,
+                type_aware,
+            )
         });
         let t_prepass = Instant::now();
         // One canonicalize per spelled path, shared by the linted/reference split,
@@ -1348,11 +1357,13 @@ struct TsBackends<'scope> {
 
 impl<'scope> TsBackends<'scope> {
     /// Start the project-free oxlint groups and the sidecar.
+    /// `ts_reference` is the project's TS files a partial scan compares against.
     /// A missing oxlint refuses the run: it would under-report.
     /// OS threads: a blocked rayon worker slows the prepass.
     fn spawn(
         scope: &'scope std::thread::Scope<'scope, '_>,
         ts_files: &'scope [&'scope SourceFile],
+        ts_reference: &'scope [&'scope SourceFile],
         project_root: std::path::PathBuf,
         config: &'scope Config,
         is_type_aware: bool,
@@ -1375,7 +1386,10 @@ impl<'scope> TsBackends<'scope> {
         let sidecar = is_type_aware.then(|| {
             scope.spawn(move || {
                 let t = Instant::now();
-                (typeaware::lint_files(ts_files, config), t.elapsed())
+                (
+                    typeaware::lint_files(ts_files, ts_reference, config),
+                    t.elapsed(),
+                )
             })
         });
         Self {
