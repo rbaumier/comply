@@ -33,7 +33,7 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
 use crate::project::ProjectCtx;
 use crate::rules::meta::RuleMeta;
-use crate::toolchain::ToolchainError;
+use crate::toolchain::{ToolchainError, require_at_least};
 use schema::{OxlintDiag, OxlintOutput};
 
 /// Argument bytes per oxlint call: ¾ of macOS's 1 MiB `ARG_MAX`.
@@ -157,45 +157,6 @@ fn package_version(bin: &Path, package: &str) -> Option<String> {
             .filter(|manifest| manifest["name"] == package)
             .or_else(|| read(dir.join("node_modules").join(package).join("package.json")))?;
         own["version"].as_str().map(str::to_owned)
-    })
-}
-
-/// `VersionReq` and `Comparator` refuse every prerelease.
-/// The floor is therefore a plain `Version`, compared by precedence.
-fn require_at_least(
-    tool: &'static str,
-    found: &str,
-    path: &Path,
-    required: &'static str,
-    install_cmd: &'static str,
-) -> Result<(), ToolchainError> {
-    let found_version = semver::Version::parse(found).map_err(|_| ToolchainError::Unusable {
-        what: format!(
-            "{tool} at {} reports version `{found}`, which is not a semantic version",
-            path.display()
-        ),
-    })?;
-    let floor = semver::Comparator::parse(&format!(">={required}")).map_err(|_| {
-        ToolchainError::Unusable {
-            what: format!("comply's {tool} floor `{required}` is not a version"),
-        }
-    })?;
-    let floor = semver::Version {
-        major: floor.major,
-        minor: floor.minor.unwrap_or(0),
-        patch: floor.patch.unwrap_or(0),
-        pre: floor.pre,
-        build: semver::BuildMetadata::EMPTY,
-    };
-    if found_version >= floor {
-        return Ok(());
-    }
-    Err(ToolchainError::Outdated {
-        tool,
-        found: found.to_owned(),
-        path: path.to_path_buf(),
-        required,
-        install_cmd,
     })
 }
 

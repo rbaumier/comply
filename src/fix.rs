@@ -29,6 +29,12 @@ pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> 
         .filter(|f| f.language == Language::Rust)
         .collect();
 
+    let run_clippy = !rs_files.is_empty() && crate::clippy::is_available();
+    // Refuse an old clippy before any fixer edits a file.
+    if run_clippy {
+        crate::clippy::require_keep_going_support()?;
+    }
+
     if !ts_files.is_empty() && oxlint_available() {
         match run_oxlint_fix(&ts_files, config) {
             Ok(()) => runs += 1,
@@ -36,7 +42,7 @@ pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> 
         }
     }
 
-    if !rs_files.is_empty() && clippy_available() {
+    if run_clippy {
         runs += run_clippy_fix(&rs_files, config)?;
     }
 
@@ -144,13 +150,6 @@ fn oxlint_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn clippy_available() -> bool {
-    Command::new("cargo")
-        .args(["clippy", "--version"])
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
 /// Spawn `oxlint --fix --config <generated> -- <files>` on the TS/JS
 /// batch. We pass the same generated oxlintrc the lint mode uses, so
 /// `--fix` only edits rules comply considers active. Without the
@@ -237,6 +236,8 @@ fn invoke_clippy_fix(workspace: &Path, packages: &[String], config: &Config) -> 
         "--fix",
         // clippy refuses dirty or staged trees without these.
         "--all-targets",
+        // One broken package must not stop the fixes of the others.
+        "--keep-going",
         "--allow-dirty",
         "--allow-staged",
         "--quiet",

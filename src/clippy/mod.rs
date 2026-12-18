@@ -4,12 +4,13 @@
 //! How it works:
 //! 1. `is_available()` checks `cargo clippy --version` works. Cached in a
 //!    `OnceLock` so we don't fork cargo on every invocation.
+//!    `require_keep_going_support()` refuses a toolchain older than 1.74.
 //! 2. `lint_files()` collects every `Backend::Clippy` binding from the
 //!    rule registry, groups the input files by their containing Cargo
 //!    workspace root, and for each workspace runs:
 //!
 //!        cargo clippy <--workspace | -p <owning package>...> \
-//!            --all-targets --message-format=json --quiet \
+//!            --all-targets --keep-going --message-format=json --quiet \
 //!            --manifest-path <workspace>/Cargo.toml \
 //!            -- -W clippy::lint1 -W clippy::lint2 ...
 //!
@@ -42,18 +43,60 @@ use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
 use crate::rules::meta::RuleMeta;
+use crate::toolchain::ToolchainError;
 use schema::{CargoMessage, RustcDiagnostic};
 
 /// Cached availability probe for `cargo clippy`. Rust toolchains usually
 /// ship clippy via rustup, but in container builds it can be missing.
 pub fn is_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("cargo")
-            .args(["clippy", "--version"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    })
+    version_output().is_some()
+}
+
+/// Cargo stabilised `--keep-going` in 1.74.
+/// Clippy `0.1.N` ships with Rust `1.N`.
+const KEEP_GOING_CLIPPY_FLOOR: &str = "0.1.74";
+
+/// Refuse a clippy older than the `--keep-going` floor.
+///
+/// An older cargo rejects the flag with an empty stdout, and `invoke_clippy`
+/// would then report zero findings. The floor reads clippy's version, not
+/// cargo's: rustup, Homebrew and Nix ship both from the same release.
+pub fn require_keep_going_support() -> Result<(), ToolchainError> {
+    // `is_available()` gates every caller.
+    let Some(output) = version_output() else {
+        return Ok(());
+    };
+    check_keep_going_floor(output)
+}
+
+/// `cargo clippy --version` prints `clippy 0.1.96 (ac68faa20c 2026-05-25)`.
+fn check_keep_going_floor(version_output: &str) -> Result<(), ToolchainError> {
+    let found = version_output
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or(version_output);
+    crate::toolchain::require_at_least(
+        "clippy",
+        found,
+        Path::new("cargo"),
+        KEEP_GOING_CLIPPY_FLOOR,
+        "rustup update",
+    )
+}
+
+/// The stdout of a successful `cargo clippy --version`, probed once.
+fn version_output() -> Option<&'static str> {
+    static PROBE: OnceLock<Option<String>> = OnceLock::new();
+    PROBE
+        .get_or_init(|| {
+            Command::new("cargo")
+                .args(["clippy", "--version"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        })
+        .as_deref()
 }
 
 /// Run clippy on every workspace touched by `files` and return the
@@ -209,6 +252,10 @@ fn build_lint_args(bindings: &[(&'static str, &'static RuleMeta, Severity)]) -> 
 ///
 /// `clippy_conf_dir` holds comply's generated `clippy.toml` (`CLIPPY_CONF_DIR`).
 /// `lint_files` refused any project `clippy.toml` beforehand.
+///
+/// `--keep-going`: one broken unit must not hide the other members' findings.
+/// Without it cargo stops scheduling on the first failure, and which members
+/// got linted depends on timing.
 fn invoke_clippy(
     workspace: &Path,
     packages: &[String],
@@ -220,6 +267,7 @@ fn invoke_clippy(
     cmd.arg("clippy").args(packages);
     cmd.args([
         "--all-targets",
+        "--keep-going",
         "--message-format=json",
         "--quiet",
         "--manifest-path",
@@ -400,6 +448,39 @@ fn canonicalize_or_self(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_going_floor_accepts_clippy_since_1_74() {
+        for output in [
+            "clippy 0.1.96 (ac68faa20c 2026-05-25)",
+            "clippy 0.1.96 (ac68faa20c 2026-05-25) (Homebrew)",
+            "clippy 0.1.98-nightly (0123456789 2026-07-01)",
+            "clippy 0.1.74 (79e9716c9 2023-11-13)",
+            // What the e2e cargo shims answer to any `--version`.
+            "cargo 1.90.0",
+        ] {
+            assert!(check_keep_going_floor(output).is_ok(), "{output}");
+        }
+    }
+
+    #[test]
+    fn keep_going_floor_refuses_clippy_1_73_with_rustup_update() {
+        let err = check_keep_going_floor("clippy 0.1.73 (cc66ad468 2023-10-03)")
+            .expect_err("1.73 has no stable --keep-going");
+        assert!(matches!(err, ToolchainError::Outdated { .. }), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "clippy 0.1.73 at cargo is too old (need >= 0.1.74). Install: rustup update"
+        );
+    }
+
+    #[test]
+    fn keep_going_floor_calls_unparseable_versions_unusable() {
+        for output in ["garbage", "clippy nightly"] {
+            let err = check_keep_going_floor(output).expect_err(output);
+            assert!(matches!(err, ToolchainError::Unusable { .. }), "{err}");
+        }
+    }
 
     #[test]
     fn parse_clippy_jsonl_extracts_diagnostics_for_filtered_files() {

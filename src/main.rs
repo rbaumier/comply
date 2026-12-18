@@ -1275,6 +1275,7 @@ impl<'scope> RustBackends<'scope> {
                     "cargo clippy is required to lint Rust but was not found",
                     "rustup component add clippy",
                 )?;
+                clippy::require_keep_going_support()?;
                 clippy::lint_files(rs_files, config, is_partial)
             };
             (run(), t.elapsed())

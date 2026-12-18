@@ -1057,6 +1057,61 @@ fn disallowed_method_from_comply_toml_is_reported_issue_8614() {
         .stdout(predicate::str::contains("read Config"));
 }
 
+/// One member failing to compile must not hide another member's lints.
+///
+/// Deterministic without timing: with one job, cargo dequeues the ready unit
+/// with the most dependents first. `a`'s lib has two (its bin and bin test),
+/// `b`'s lib none, so `a` fails first and, without `--keep-going`, cargo never
+/// starts `b`. No build script, no sleep. This relies on cargo's priority
+/// heuristic: after a toolchain bump, re-check that it fails without the flag.
+#[test]
+fn clippy_keeps_linting_members_after_one_fails_to_compile() {
+    let dir = TempDir::new().unwrap();
+    let member = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    };
+    for (path, content) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n".to_owned(),
+        ),
+        ("a/Cargo.toml", member("a")),
+        (
+            "a/src/lib.rs",
+            "pub fn f() -> u32 {\n    \"x\"\n}\n".to_owned(),
+        ),
+        (
+            "a/src/main.rs",
+            "fn main() {\n    let _ = a::f();\n}\n".to_owned(),
+        ),
+        ("b/Cargo.toml", member("b")),
+        (
+            "b/src/lib.rs",
+            "pub fn is_empty_bytes(v: &[u8]) -> bool {\n    v.len() == 0\n}\n".to_owned(),
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    let output = common::comply()
+        .current_dir(dir.path())
+        .args(["--json", "--jobs", "1", "."])
+        .output()
+        .unwrap();
+
+    let diagnostics: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stderr)));
+    assert!(
+        diagnostics.iter().any(|d| d["ruleId"] == "clippy::len_zero"
+            && d["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("b/src/lib.rs"))),
+        "{diagnostics:#?}"
+    );
+}
+
 #[test]
 fn clippy_config_from_comply_toml_applies_when_scanning_a_subdirectory() {
     let dir = rust_crate(&[
