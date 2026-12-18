@@ -11,7 +11,7 @@
 //!    like flags).
 //! 3. Parses the JSON envelope from raw bytes and remaps each diagnostic's
 //!    rule-id + severity through the comply registry so users see
-//!    `[no-explicit-any]` instead of `typescript-eslint(no-explicit-any)`.
+//!    `[no-floating-promises]` instead of `typescript(no-floating-promises)`.
 
 mod options;
 mod remap;
@@ -935,6 +935,95 @@ mod tests {
         let result = parse_json_bytes(json, b"", &remap).expect("must parse");
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].line, 3);
+    }
+
+    /// One oxlint diagnostic per `(code, file)`, in oxlint's JSON envelope.
+    fn oxlint_envelope(findings: &[(&str, &str)]) -> Vec<u8> {
+        let diagnostics: Vec<serde_json::Value> = findings
+            .iter()
+            .map(|(code, filename)| {
+                serde_json::json!({
+                    "message": "finding",
+                    "code": code,
+                    "severity": "error",
+                    "filename": filename,
+                    "labels": [{"span": {"line": 6, "column": 1}}],
+                })
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({ "diagnostics": diagnostics }))
+            .expect("serialize envelope")
+    }
+
+    fn parse_with_bindings(bindings: &[Binding], findings: &[(&str, &str)]) -> Vec<Diagnostic> {
+        let remap = remap::build_table(bindings);
+        parse_json_bytes(&oxlint_envelope(findings), b"", &remap).expect("must parse")
+    }
+
+    #[test]
+    fn override_disables_a_delegated_tsgolint_rule_on_matching_files() {
+        let diagnostics = parse_with_bindings(
+            &crate::rules::collect_tsgolint_bindings(),
+            &[
+                ("typescript(no-floating-promises)", "src/shared/a.ts"),
+                ("typescript(no-floating-promises)", "src/app/a.ts"),
+            ],
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.rule_id.as_ref() == "no-floating-promises"),
+            "oxlint codes must map to the comply id, got {diagnostics:?}"
+        );
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(
+            dir.path().join("comply.toml"),
+            "[overrides.\"src/shared/**\"]\ndisable = [\"no-floating-promises\"]\n",
+        )
+        .expect("write comply.toml");
+        let config = crate::config::Config::load_from(dir.path()).expect("load comply.toml");
+        let enabled: Vec<&Path> = diagnostics
+            .iter()
+            .filter(|d| config.is_rule_enabled(d.rule_id.as_ref(), d.path.as_ref()))
+            .map(|d| d.path.as_ref())
+            .collect();
+        assert_eq!(enabled, [Path::new("src/app/a.ts")]);
+    }
+
+    #[test]
+    fn delegated_post_filter_runs_on_a_real_oxlint_code() {
+        let diagnostics = parse_with_bindings(
+            &crate::rules::collect_tsgolint_bindings(),
+            &[("typescript(await-thenable)", "src/foo.test.ts")],
+        );
+        let filters = crate::rules::collect_delegated_post_filters();
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!("expected one diagnostic, got {diagnostics:?}");
+        };
+        let filter_vec = filters
+            .get(diagnostic.rule_id.as_ref())
+            .expect("await-thenable has a post-filter");
+        assert!(
+            !filter_vec.iter().all(|f| f.keep(diagnostic, None)),
+            "await-thenable in a test file must be dropped"
+        );
+    }
+
+    #[test]
+    fn jest_gate_runs_on_a_real_oxlint_code() {
+        let diagnostics = parse_with_bindings(
+            &crate::rules::collect_oxlint_bindings(),
+            &[("jest(no-export)", "src/api/test-helpers/tx-test.ts")],
+        );
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!("expected one diagnostic, got {diagnostics:?}");
+        };
+        assert_eq!(diagnostic.rule_id.as_ref(), "jest-no-export");
+        assert!(!keep_delegated_diagnostic(
+            diagnostic.rule_id.as_ref(),
+            diagnostic.path.as_ref()
+        ));
     }
 
     #[test]

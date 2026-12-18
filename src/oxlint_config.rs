@@ -64,7 +64,7 @@ fn build_config_json(rules: &[RuleEntry<'_>]) -> Value {
     // oxlint turns the `correctness` category on by default, so listing a
     // plugin (to enable one or two of its rules explicitly) drags in every
     // other `correctness`-category rule that plugin ships. Those extras leak
-    // out as un-remapped `eslint-plugin-foo(bar)` diagnostics with no comply
+    // out as un-remapped `foo(bar)` diagnostics with no comply
     // RuleMeta, remediation, or FP post-filter behind them. Disabling the
     // default category pins oxlint to exactly the rules comply registered;
     // an explicit `rules` entry overrides the category, so the rules we do
