@@ -425,9 +425,9 @@ impl Inner {
 }
 
 /// The `./rel` path the CLI walker would give `abs` when run from
-/// `anchor`, or `None` when `abs` lies outside it. With that path,
-/// `[overrides]` globs match against the workspace root and path
-/// heuristics see only project-relative segments.
+/// `anchor`, or `None` when `abs` lies outside it.
+/// Path heuristics then see only project-relative segments.
+/// `Config` anchors `[overrides]` globs itself.
 ///
 /// The match is textual: an editor spelling the workspace and the
 /// document through different symlinks (`/tmp` vs `/private/tmp`) gets
