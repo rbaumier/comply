@@ -156,12 +156,7 @@ fn clippy_available() -> bool {
 /// `--fix` only edits rules comply considers active. Without the
 /// config flag, oxlint would run with defaults and miss most fixes.
 fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
-    let bindings = crate::rules::collect_oxlint_bindings();
-    let rule_entries: Vec<crate::oxlint_config::RuleEntry> = bindings
-        .iter()
-        .map(|(key, _, sev)| (*key, *sev, crate::oxlint::options_for(key, config)))
-        .collect();
-    let config_file = crate::oxlint_config::generate(&rule_entries)
+    let config_file = crate::oxlint_config::generate(&fix_rule_entries(config))
         .context("failed to generate oxlintrc for --fix run")?;
 
     let mut cmd = Command::new("oxlint");
@@ -184,6 +179,16 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
     // could read it; dropping it now removes the file from disk.
     drop(config_file);
     Ok(())
+}
+
+/// The oxlint rules `--fix` may apply: those the config keeps.
+fn fix_rule_entries(config: &Config) -> Vec<crate::oxlint_config::RuleEntry<'static>> {
+    let mut bindings = crate::rules::collect_oxlint_bindings();
+    crate::rules::retain_live_bindings(&mut bindings, config);
+    bindings
+        .into_iter()
+        .map(|(key, _, sev)| (key, sev, crate::oxlint::options_for(key, config)))
+        .collect()
 }
 
 /// Run `cargo clippy --fix --allow-dirty --allow-staged` once per
@@ -252,4 +257,36 @@ fn invoke_clippy_fix(workspace: &Path, packages: &[String], config: &Config) -> 
         anyhow::bail!("cargo clippy --fix exited with status {status}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixed_rule_ids(config: &Config) -> Vec<&'static str> {
+        let bindings = crate::rules::collect_oxlint_bindings();
+        fix_rule_entries(config)
+            .iter()
+            .filter_map(|(key, _, _)| {
+                bindings
+                    .iter()
+                    .find(|(bound, _, _)| bound == key)
+                    .map(|(_, meta, _)| meta.id)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn oxlint_fix_skips_a_rule_the_config_disables() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(
+            dir.path().join("comply.toml"),
+            "[rules.no-debugger]\ndisabled = true\n",
+        )
+        .expect("write comply.toml");
+        let config = Config::load_from(dir.path()).expect("load comply.toml");
+
+        assert!(fixed_rule_ids(&Config::default()).contains(&"no-debugger"));
+        assert!(!fixed_rule_ids(&config).contains(&"no-debugger"));
+    }
 }

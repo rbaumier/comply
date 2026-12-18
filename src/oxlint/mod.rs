@@ -36,8 +36,10 @@ use crate::rules::meta::RuleMeta;
 use crate::toolchain::ToolchainError;
 use schema::{OxlintDiag, OxlintOutput};
 
-/// Path bytes per oxlint call. A quarter of macOS `ARG_MAX`, leaving room for env.
-const ARGS_BYTES_MAX: usize = 256 * 1024;
+/// Argument bytes per oxlint call: ¾ of macOS's 1 MiB `ARG_MAX`.
+/// The rest holds env, flags, and the node wrapper's re-exec.
+/// Each extra type-aware batch rebuilds the TypeScript program.
+const ARGS_BYTES_MAX: usize = 768 * 1024;
 const OXLINT_BATCH_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Older oxlint releases silently skip rules comply delegates.
@@ -197,10 +199,13 @@ fn require_at_least(
     })
 }
 
+/// A delegated rule key, its comply rule, and its severity.
+type Binding = (&'static str, &'static RuleMeta, Severity);
+
 /// The oxlint groups that need no `ProjectCtx`, ready for [`finish_with_project`].
 pub struct Projectless {
     diagnostics: Vec<Diagnostic>,
-    module_aware: Vec<(&'static str, &'static RuleMeta, Severity)>,
+    module_aware: Vec<Binding>,
 }
 
 /// Run the syntactic and type-aware oxlint groups.
@@ -214,25 +219,17 @@ pub fn lint_files_projectless(
     config: &crate::config::Config,
     backend: Option<&TypeAwareBackend>,
 ) -> Result<Projectless> {
-    let empty = || Projectless {
-        diagnostics: Vec::new(),
-        module_aware: Vec::new(),
-    };
     if files.is_empty() {
-        return Ok(empty());
+        return Ok(Projectless {
+            diagnostics: Vec::new(),
+            module_aware: Vec::new(),
+        });
     }
-    let oxlint_bindings = crate::rules::collect_oxlint_bindings();
-    let tsgolint_bindings = if backend.is_some() {
-        crate::rules::collect_tsgolint_bindings()
-    } else {
-        Vec::new()
-    };
-    if oxlint_bindings.is_empty() && tsgolint_bindings.is_empty() {
-        return Ok(empty());
-    }
-    let (module_aware, standard_oxlint): (Vec<_>, Vec<_>) = oxlint_bindings
-        .into_iter()
-        .partition(|(key, _, _)| is_require_import_rule(key));
+    let LiveGroups {
+        standard: standard_oxlint,
+        module_aware,
+        type_aware: tsgolint_bindings,
+    } = live_groups(config, backend.is_some());
 
     let type_aware_ts = type_aware_files(files);
     // The type-aware group is the long pole.
@@ -260,6 +257,37 @@ pub fn lint_files_projectless(
         diagnostics,
         module_aware,
     })
+}
+
+/// The delegated rules each oxlint group runs.
+/// An empty group spawns no oxlint process.
+struct LiveGroups {
+    standard: Vec<Binding>,
+    /// Needs the project, so it runs in [`finish_with_project`].
+    module_aware: Vec<Binding>,
+    /// Runs under `--type-aware`, where tsgolint builds the TypeScript program.
+    type_aware: Vec<Binding>,
+}
+
+/// Split the registry into the oxlint groups.
+/// Rules the config disables are left out.
+fn live_groups(config: &crate::config::Config, is_type_aware: bool) -> LiveGroups {
+    let mut oxlint_bindings = crate::rules::collect_oxlint_bindings();
+    crate::rules::retain_live_bindings(&mut oxlint_bindings, config);
+    let mut type_aware = if is_type_aware {
+        crate::rules::collect_tsgolint_bindings()
+    } else {
+        Vec::new()
+    };
+    crate::rules::retain_live_bindings(&mut type_aware, config);
+    let (module_aware, standard) = oxlint_bindings
+        .into_iter()
+        .partition(|(key, _, _)| is_require_import_rule(key));
+    LiveGroups {
+        standard,
+        module_aware,
+        type_aware,
+    }
 }
 
 /// Run the module-aware oxlint group, which needs the project.
@@ -429,7 +457,7 @@ fn type_aware_files<'a>(files: &[&'a SourceFile]) -> Vec<&'a SourceFile> {
 fn lint_files_with_bindings(
     files: &[&SourceFile],
     config: &crate::config::Config,
-    bindings: &[(&'static str, &'static RuleMeta, Severity)],
+    bindings: &[Binding],
     backend: Option<&TypeAwareBackend>,
 ) -> Result<Vec<Diagnostic>> {
     let rule_entries: Vec<crate::oxlint_config::RuleEntry> = bindings
@@ -441,21 +469,55 @@ fn lint_files_with_bindings(
 
     // Each call pays oxlint's start-up. Split at ARG_MAX only.
     // No delegated rule is cross-file.
+    let lint_batch = |batch: &[&SourceFile]| {
+        let output = invoke_oxlint(batch, Some(oxlint_config.path()), backend)?;
+        parse_json_bytes(&output.stdout, &output.stderr, &remap)
+    };
     let mut all = Vec::with_capacity(files.len());
     for batch in arg_batches(files) {
-        let output = invoke_oxlint(batch, Some(oxlint_config.path()), backend)?;
-        all.extend(parse_json_bytes(&output.stdout, &output.stderr, &remap)?);
+        all.extend(halve_past_arg_max(batch, &lint_batch)?);
     }
     Ok(all)
 }
 
-/// Fewest contiguous batches whose path bytes fit `ARGS_BYTES_MAX`.
+/// Run `lint_batch`, halving it while the OS rejects its arguments.
+/// A small `ulimit -s` on Linux lowers `ARG_MAX` below `ARGS_BYTES_MAX`.
+fn halve_past_arg_max<T>(
+    files: &[&SourceFile],
+    lint_batch: &impl Fn(&[&SourceFile]) -> Result<Vec<T>>,
+) -> Result<Vec<T>> {
+    match lint_batch(files) {
+        Err(err) if files.len() > 1 && is_arg_list_too_long(&err) => {
+            let (head, tail) = files.split_at(files.len().div_ceil(2));
+            let mut all = halve_past_arg_max(head, lint_batch)?;
+            all.extend(halve_past_arg_max(tail, lint_batch)?);
+            Ok(all)
+        }
+        result => result,
+    }
+}
+
+fn is_arg_list_too_long(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ArgumentListTooLong)
+    })
+}
+
+/// Fewest contiguous batches whose arguments fit `ARGS_BYTES_MAX`.
 fn arg_batches<'a>(files: &'a [&'a SourceFile]) -> Vec<&'a [&'a SourceFile]> {
     let mut batches = Vec::new();
     let mut start = 0;
     let mut bytes = 0_usize;
     for (index, file) in files.iter().enumerate() {
-        let cost = file.path.as_os_str().len().saturating_add(1);
+        // The kernel counts the string, its NUL, and its pointer.
+        let cost = file
+            .path
+            .as_os_str()
+            .len()
+            .saturating_add(1)
+            .saturating_add(size_of::<usize>());
         if index > start && bytes.saturating_add(cost) > ARGS_BYTES_MAX {
             batches.push(&files[start..index]);
             start = index;
@@ -1122,8 +1184,35 @@ mod tests {
     }
 
     #[test]
+    fn arg_batches_keep_a_deep_monorepo_in_one_type_aware_program() {
+        let owned = source_files_with_path_len(6001, 80);
+        let files: Vec<&SourceFile> = owned.iter().collect();
+
+        assert_eq!(arg_batches(&files).len(), 1);
+    }
+
+    #[test]
+    fn arg_batches_keep_an_absolute_path_scan_in_one_type_aware_program() {
+        let owned = source_files_with_path_len(1852, 170);
+        let files: Vec<&SourceFile> = owned.iter().collect();
+
+        assert_eq!(arg_batches(&files).len(), 1);
+    }
+
+    #[test]
+    fn arg_batches_count_the_argv_pointer_of_each_path() {
+        // Path bytes and NULs fit the budget. The pointers do not.
+        let path_len = 100;
+        let count = ARGS_BYTES_MAX / (path_len + 1);
+        let owned = source_files_with_path_len(count, path_len);
+        let files: Vec<&SourceFile> = owned.iter().collect();
+
+        assert_eq!(arg_batches(&files).len(), 2);
+    }
+
+    #[test]
     fn arg_batches_split_only_past_the_arg_budget_issue_8701() {
-        // Each path costs `len + 1` = ARGS_BYTES_MAX / 3 + 1: two fit, three do not.
+        // Each path costs `len + 1 + 8` ≈ ARGS_BYTES_MAX / 3: two fit, three do not.
         let owned = source_files_with_path_len(7, ARGS_BYTES_MAX / 3);
         let files: Vec<&SourceFile> = owned.iter().collect();
 
@@ -1134,6 +1223,68 @@ mod tests {
         let rejoined: Vec<&SourceFile> = batches.concat();
         assert!(rejoined.iter().zip(&files).all(|(a, b)| a.path == b.path));
         assert_eq!(rejoined.len(), files.len());
+    }
+
+    #[test]
+    fn a_batch_the_os_rejects_for_its_size_is_halved_until_it_fits() {
+        let owned = source_files_with_path_len(5, 10);
+        let files: Vec<&SourceFile> = owned.iter().collect();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let lint_batch = |batch: &[&SourceFile]| -> Result<Vec<PathBuf>> {
+            calls.borrow_mut().push(batch.len());
+            if batch.len() > 2 {
+                let e2big = std::io::Error::from(std::io::ErrorKind::ArgumentListTooLong);
+                return Err(anyhow::Error::new(e2big).context("failed to invoke oxlint"));
+            }
+            Ok(batch.iter().map(|file| file.path.clone()).collect())
+        };
+
+        let linted = halve_past_arg_max(&files, &lint_batch).expect("halving recovers");
+
+        let expected: Vec<PathBuf> = owned.iter().map(|file| file.path.clone()).collect();
+        assert_eq!(linted, expected);
+        assert_eq!(*calls.borrow(), [5, 3, 2, 1, 2]);
+    }
+
+    #[test]
+    fn a_batch_failing_for_another_reason_is_not_retried() {
+        let owned = source_files_with_path_len(4, 10);
+        let files: Vec<&SourceFile> = owned.iter().collect();
+        let calls = std::cell::Cell::new(0);
+        let lint_batch = |_: &[&SourceFile]| -> Result<Vec<PathBuf>> {
+            calls.set(calls.get() + 1);
+            bail!("oxlint crashed")
+        };
+
+        assert!(halve_past_arg_max(&files, &lint_batch).is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn disabling_every_type_aware_rule_skips_the_type_aware_process() {
+        let tsgolint_ids: String = crate::rules::collect_tsgolint_bindings()
+            .iter()
+            .map(|(_, meta, _)| format!("[rules.{}]\ndisabled = true\n", meta.id))
+            .collect();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(dir.path().join("comply.toml"), tsgolint_ids).expect("write comply.toml");
+        let config = crate::config::Config::load_from(dir.path()).expect("load comply.toml");
+
+        let groups = live_groups(&config, true);
+
+        assert!(groups.type_aware.is_empty());
+        assert!(!groups.standard.is_empty());
+    }
+
+    #[test]
+    fn live_groups_run_type_aware_rules_only_with_a_backend() {
+        let config = crate::config::Config::default();
+
+        assert!(live_groups(&config, false).type_aware.is_empty());
+        let with_backend = live_groups(&config, true);
+        let ids: Vec<&str> = with_backend.type_aware.iter().map(|(_, m, _)| m.id).collect();
+        assert!(ids.contains(&"no-floating-promises"));
+        assert!(!ids.contains(&"explicit-function-return-type"));
     }
 
     #[test]

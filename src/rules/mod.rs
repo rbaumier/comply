@@ -193,6 +193,18 @@ pub fn collect_tsgolint_bindings() -> Vec<(&'static str, &'static RuleMeta, Seve
     bindings
 }
 
+/// Drop the bindings of rules the config disables globally.
+///
+/// `Config` has no per-glob enable, so they never report.
+/// `[overrides]` globs do not count.
+/// Call it on a deduped list.
+pub fn retain_live_bindings(
+    bindings: &mut Vec<(&'static str, &'static RuleMeta, Severity)>,
+    config: &crate::config::Config,
+) {
+    bindings.retain(|(_, meta, _)| !config.is_rule_globally_disabled(meta.id));
+}
+
 /// Build a map from comply rule-id to the post-filters for that rule.
 ///
 /// Called once by the oxlint dispatcher (`crate::oxlint::finish_with_project`).
@@ -258,6 +270,73 @@ pub fn all_rule_defs_static() -> &'static [RuleDef] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+
+    fn config_with(comply_toml: &str) -> (tempfile::TempDir, Config) {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(dir.path().join("comply.toml"), comply_toml).expect("write comply.toml");
+        let config = Config::load_from(dir.path()).expect("load comply.toml");
+        (dir, config)
+    }
+
+    fn live_ids(
+        mut bindings: Vec<(&'static str, &'static RuleMeta, Severity)>,
+        config: &Config,
+    ) -> Vec<&'static str> {
+        retain_live_bindings(&mut bindings, config);
+        bindings.iter().map(|(_, meta, _)| meta.id).collect()
+    }
+
+    #[test]
+    fn a_globally_disabled_binding_has_no_enabled_path() {
+        let (_dir, config) = config_with(
+            "[rules.no-floating-promises]\ndisabled = true\n\n\
+             [overrides.\"src/**\"]\ndisable = [\"no-debugger\"]\n",
+        );
+        let paths = ["./src/a.ts", "lib/b.tsx", "/elsewhere/c.ts", "src/d.spec.ts"];
+        let bindings = collect_oxlint_bindings()
+            .into_iter()
+            .chain(collect_tsgolint_bindings());
+        for (_, meta, _) in bindings {
+            if config.is_rule_globally_disabled(meta.id) {
+                assert!(
+                    paths
+                        .iter()
+                        .all(|p| !config.is_rule_enabled(meta.id, std::path::Path::new(p))),
+                    "`{}` is globally disabled yet enabled on some path",
+                    meta.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retain_live_bindings_drops_a_rule_the_defaults_disable() {
+        let live = live_ids(collect_tsgolint_bindings(), &Config::default());
+
+        assert!(!live.contains(&"explicit-function-return-type"));
+        assert!(live.contains(&"no-floating-promises"));
+    }
+
+    #[test]
+    fn retain_live_bindings_drops_a_rule_the_user_disables() {
+        let (_dir, config) = config_with("[rules.no-floating-promises]\ndisabled = true\n");
+
+        let live = live_ids(collect_tsgolint_bindings(), &config);
+
+        assert!(!live.contains(&"no-floating-promises"));
+        assert!(live.contains(&"no-misused-promises"));
+    }
+
+    #[test]
+    fn retain_live_bindings_keeps_a_rule_disabled_only_by_an_override_glob() {
+        let (_dir, config) =
+            config_with("[overrides.\"src/**\"]\ndisable = [\"no-floating-promises\"]\n");
+
+        let live = live_ids(collect_tsgolint_bindings(), &config);
+
+        assert!(live.contains(&"no-floating-promises"));
+    }
 
     #[test]
     fn rule_count_and_unique_ids() {

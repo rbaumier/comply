@@ -187,13 +187,18 @@ fn path_shim(name: &str, script: &str) -> (TempDir, std::path::PathBuf, String) 
 }
 
 /// An `oxlint` logging each lint call's argv and cap variables.
+/// comply runs oxlint groups in parallel, and `echo` writes a long line in
+/// chunks, so a `mkdir` lock keeps each logged line whole.
 #[cfg(unix)]
 fn oxlint_shim() -> (TempDir, std::path::PathBuf, String) {
     path_shim(
         "oxlint",
         "if [ \"$1\" = --version ]; then echo 'Version: 1.98.0'; exit 0; fi\n\
+         dir=\"$(dirname \"$0\")\"\n\
+         while ! mkdir \"$dir/log.lock\" 2>/dev/null; do sleep 0.01; done\n\
          echo \"$* GOMAXPROCS=$GOMAXPROCS RAYON_NUM_THREADS=$RAYON_NUM_THREADS \
-         CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS\" >> \"$(dirname \"$0\")/argv.log\"\n\
+         CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS\" >> \"$dir/argv.log\"\n\
+         rmdir \"$dir/log.lock\"\n\
          echo '{\"diagnostics\":[]}'\n",
     )
 }
