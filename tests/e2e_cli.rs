@@ -508,7 +508,7 @@ fn shear_reporting_cargo(probe_exit: u8) -> (TempDir, std::path::PathBuf, String
     path_shim(
         "cargo",
         &format!(
-            "case \" $* \" in *' --version '*) exit {probe_exit};; esac\n\
+            "case \" $* \" in *' --version '*) echo 'clippy 0.1.96'; exit {probe_exit};; esac\n\
              echo \"$*\" >> \"$(dirname \"$0\")/argv.log\"\n\
              if [ \"$1\" = shear ]; then echo '{{\"findings\":[{{\"code\":\"shear/unused_dependency\",\
              \"message\":\"unused dependency `cfg-if`\",\"file\":\"Cargo.toml\",\
