@@ -467,6 +467,12 @@ mod tests {
     }
 
     #[test]
+    fn ignores_a_tagged_template() {
+        let src = "const Body = z.object({ name: z.string`x` });";
+        assert!(run_at(src, "src/routes/x.ts").is_empty());
+    }
+
+    #[test]
     fn reports_the_call_span_and_its_byte_column() {
         let src = "const Body = z.object({ é: z.string() });";
         let diags = run_at(src, "src/routes/x.ts");

@@ -95,6 +95,11 @@ mod tests {
     }
 
     #[test]
+    fn ignores_a_tagged_template() {
+        assert!(run_on("const s = z.custom`x`;").is_empty());
+    }
+
+    #[test]
     fn allows_z_custom_with_validator() {
         assert!(run_on("const s = z.custom<string>((v) => typeof v === 'string');").is_empty());
     }

@@ -125,6 +125,11 @@ mod tests {
     }
 
     #[test]
+    fn ignores_a_tagged_template() {
+        assert!(run_on("const t = timestamp`created_at`;").is_empty());
+    }
+
+    #[test]
     fn allows_timestamp_with_options() {
         assert!(run_on("const t = timestamp('created_at', { withTimezone: true });").is_empty());
     }
