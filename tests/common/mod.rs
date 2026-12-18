@@ -61,3 +61,30 @@ pub fn path_with(fake_oxlint: &TempDir) -> String {
         std::env::var("PATH").expect("PATH is set")
     )
 }
+
+/// Run git in `dir` and fail the test with its stderr if it does not succeed.
+pub fn git(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git must be on PATH");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `git init` in `dir` with a committer identity.
+pub fn git_init(dir: &std::path::Path) {
+    git(dir, &["init", "-q"]);
+    git(dir, &["config", "user.email", "t@example.com"]);
+    git(dir, &["config", "user.name", "t"]);
+}
+
+/// Stage everything in `dir` and commit it.
+pub fn git_commit_all(dir: &std::path::Path, message: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", message]);
+}

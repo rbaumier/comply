@@ -49,6 +49,7 @@ mod tui;
 mod typeaware;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::num::NonZeroUsize;
 use std::process::ExitCode;
@@ -751,6 +752,7 @@ fn lint_with_rules(
             &mut timings,
             type_aware,
             None,
+            &BTreeSet::new(),
             Some(&path),
         )?
     } else {
@@ -796,6 +798,11 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     let t_discovery = Instant::now();
     let discovered = files::discover(&mode)?;
     timings.discovery = t_discovery.elapsed();
+    let partial = partial_scan::PartialScan::new(&mode);
+    let extra_shear_roots = partial
+        .as_ref()
+        .map(|scan| scan.shear_roots(&discovered))
+        .unwrap_or_default();
 
     if discovered.is_empty() {
         if !cli.should_emit_json {
@@ -840,7 +847,8 @@ fn lint_project(cli: &Cli) -> Result<bool> {
         &config,
         &mut timings,
         type_aware_rules_active(&discovered, &config),
-        partial_scan::PartialScan::new(&mode).as_ref(),
+        partial.as_ref(),
+        &extra_shear_roots,
         match &mode {
             ScanMode::All(path) => Some(path.as_path()),
             _ => None,
@@ -948,13 +956,15 @@ fn cross_file_cache_root<'a>(
 }
 
 /// Apply every linter (oxlint + custom rules) and collect diagnostics.
-/// `scan_root` is the PATH of a full scan.
+/// `extra_shear_roots` are the workspaces cargo-shear checks beyond those of
+/// the discovered `.rs` files. `scan_root` is the PATH of a full scan.
 fn collect_all_diagnostics(
     discovered: &[SourceFile],
     config: &Config,
     timings: &mut Timings,
     type_aware: bool,
     partial: Option<&partial_scan::PartialScan>,
+    extra_shear_roots: &BTreeSet<std::path::PathBuf>,
     scan_root: Option<&std::path::Path>,
 ) -> Result<(Vec<Diagnostic>, FxHashSet<std::path::PathBuf>)> {
     let by_lang = partition_by_language(discovered);
@@ -980,8 +990,9 @@ fn collect_all_diagnostics(
     // The subprocess backends read only their files and the config.
     // They run beside the prepass, the index and the engines.
     std::thread::scope(|scope| {
-        let rust_backends = (!by_lang.rs.is_empty())
-            .then(|| RustBackends::spawn(scope, &by_lang.rs, config, is_partial));
+        let rust_backends = (!by_lang.rs.is_empty() || !extra_shear_roots.is_empty()).then(|| {
+            RustBackends::spawn(scope, &by_lang.rs, extra_shear_roots, config, is_partial)
+        });
         let ts_backends = (!by_lang.ts.is_empty()).then(|| {
             let project_root = crate::project::ProjectCtx::detect_root(&index_refs)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
@@ -1253,32 +1264,37 @@ type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
 
 /// clippy and cargo-shear, each on its own thread.
 struct RustBackends<'scope> {
-    clippy: std::thread::ScopedJoinHandle<'scope, PhaseOut>,
+    /// `None` when no `.rs` file is linted: clippy reports only on those.
+    clippy: Option<std::thread::ScopedJoinHandle<'scope, PhaseOut>>,
     shear: std::thread::ScopedJoinHandle<'scope, PhaseOut>,
 }
 
 impl<'scope> RustBackends<'scope> {
-    /// Start both subprocess backends.
+    /// Start the subprocess backends: clippy on `rs_files`, cargo-shear on
+    /// their workspaces plus `extra_shear_roots`.
     /// A missing linter refuses the run: it would under-report.
     /// OS threads: a rayon worker blocked on `cargo` slows the prepass.
     fn spawn(
         scope: &'scope std::thread::Scope<'scope, '_>,
         rs_files: &'scope [&'scope SourceFile],
+        extra_shear_roots: &'scope BTreeSet<std::path::PathBuf>,
         config: &'scope Config,
         is_partial: bool,
     ) -> Self {
-        let clippy = scope.spawn(move || {
-            let t = Instant::now();
-            let run = || -> Result<Vec<Diagnostic>> {
-                require_linter(
-                    clippy::is_available(),
-                    "cargo clippy is required to lint Rust but was not found",
-                    "rustup component add clippy",
-                )?;
-                clippy::require_keep_going_support()?;
-                clippy::lint_files(rs_files, config, is_partial)
-            };
-            (run(), t.elapsed())
+        let clippy = (!rs_files.is_empty()).then(|| {
+            scope.spawn(move || {
+                let t = Instant::now();
+                let run = || -> Result<Vec<Diagnostic>> {
+                    require_linter(
+                        clippy::is_available(),
+                        "cargo clippy is required to lint Rust but was not found",
+                        "rustup component add clippy",
+                    )?;
+                    clippy::require_keep_going_support()?;
+                    clippy::lint_files(rs_files, config, is_partial)
+                };
+                (run(), t.elapsed())
+            })
         });
         let shear = scope.spawn(move || {
             let t = Instant::now();
@@ -1288,7 +1304,7 @@ impl<'scope> RustBackends<'scope> {
                     "cargo shear is required to lint Rust but was not found",
                     "cargo install cargo-shear",
                 )?;
-                cargo_shear::lint_files(rs_files)
+                cargo_shear::lint_files(rs_files, extra_shear_roots)
             };
             (run(), t.elapsed())
         });
@@ -1297,7 +1313,10 @@ impl<'scope> RustBackends<'scope> {
 
     /// Wait for both backends.
     fn join(self) -> (PhaseOut, PhaseOut) {
-        (join_backend(self.clippy), join_backend(self.shear))
+        let clippy = self
+            .clippy
+            .map_or_else(|| (Ok(Vec::new()), Duration::ZERO), join_backend);
+        (clippy, join_backend(self.shear))
     }
 }
 

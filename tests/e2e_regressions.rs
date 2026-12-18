@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::write_ts_file;
+use common::{git, write_ts_file};
 use predicates::prelude::*;
 use std::fs;
 use tempfile::TempDir;
@@ -331,19 +331,6 @@ fn undeclared_dependency_reports_once_per_import_site_at_the_import() {
         .stderr(predicate::str::contains("comply: 5 violations found"));
 }
 
-/// Run git in `dir` and fail the test with its stderr if it does not succeed.
-fn git(dir: &std::path::Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("git must be on PATH");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
 
 #[test]
 fn diff_only_survives_a_non_utf8_file_in_the_diff_issue_8502() {

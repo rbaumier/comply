@@ -412,6 +412,17 @@ fn walk_directory(path: &Path) -> Result<Vec<SourceFile>> {
     Ok(files)
 }
 
+/// Whether a full scan of `root` would discover a file matching `is_wanted`.
+/// It walks with the scan's own exclusions and stops at the first match.
+#[must_use]
+pub fn any_discovered(root: &Path, mut is_wanted: impl FnMut(&Path) -> bool) -> bool {
+    project_walker(root).filter_map(Result::ok).any(|entry| {
+        entry.file_type().is_some_and(|ft| ft.is_file())
+            && classify(entry.path()).is_some()
+            && is_wanted(entry.path())
+    })
+}
+
 /// TypeScript declaration files (`.d.ts`, `.d.mts`, `.d.cts`, `.d.tsx`) under
 /// `path`, using the same walk exclusions as the lint scan (`project_walker`).
 /// The TypeScript-family `.eslintignore` filter lives in `walk_directory` and

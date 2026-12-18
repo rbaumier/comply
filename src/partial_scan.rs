@@ -1,9 +1,11 @@
 //! The project a git-diff scan indexes in full, so cross-file rules compare
 //! the changed files against all of it.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::cli::ScanMode;
+use crate::files::SourceFile;
 use crate::project::walk_up_finding_within;
 
 /// Where a partial scan's changed paths are spelled from, and the repository
@@ -36,6 +38,18 @@ impl PartialScan {
             changed_base,
             git_top,
         })
+    }
+
+    /// The workspace roots this scan shears beyond those of its changed `.rs`
+    /// files: the roots of its changed `Cargo.toml`s, when a full scan
+    /// shears them.
+    pub fn shear_roots(&self, changed: &[SourceFile]) -> BTreeSet<PathBuf> {
+        let manifests: Vec<PathBuf> = changed
+            .iter()
+            .filter(|file| file.path.file_name().is_some_and(|name| name == "Cargo.toml"))
+            .map(|file| self.changed_base.join(&file.path))
+            .collect();
+        crate::runner_helpers::shear_roots_of(&manifests)
     }
 
     /// The changed file's nearest package, else its repository. Spelled `.`

@@ -10,7 +10,8 @@
 //! 1. `is_available()` probes `cargo shear --version`. Cached in a
 //!    `OnceLock`.
 //! 2. `lint_files()` finds the workspace root for any `.rs` file in the
-//!    input set (the nearest `Cargo.toml` ancestor) and runs:
+//!    input set (the nearest `Cargo.toml` ancestor), adds the roots a partial
+//!    scan derived from changed manifests and deleted files, and runs:
 //!
 //!        cargo shear --format=json <workspace>
 //!
@@ -24,8 +25,9 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -43,16 +45,22 @@ pub fn is_available() -> bool {
     *AVAILABLE.get_or_init(|| runner_helpers::probe_binary("cargo", &["shear", "--version"]))
 }
 
-/// Run `cargo shear` on every workspace touched by `files` and return the
-/// remapped diagnostics. Files outside any workspace are skipped silently —
-/// shear can only operate on a real Cargo project root.
+/// Run `cargo shear` on every workspace touched by `files`, plus
+/// `extra_roots`, and return the remapped diagnostics. Files outside any
+/// workspace are skipped silently — shear can only operate on a real Cargo
+/// project root.
 #[must_use = "diagnostics from cargo-shear must be reported"]
-pub fn lint_files(files: &[&SourceFile]) -> Result<Vec<Diagnostic>> {
-    if files.is_empty() {
-        return Ok(vec![]);
-    }
+pub fn lint_files(
+    files: &[&SourceFile],
+    extra_roots: &BTreeSet<PathBuf>,
+) -> Result<Vec<Diagnostic>> {
+    let mut workspaces: BTreeSet<PathBuf> = runner_helpers::group_by_workspace(files)
+        .members
+        .into_keys()
+        .collect();
+    workspaces.extend(extra_roots.iter().cloned());
     let mut diagnostics = Vec::new();
-    for workspace in runner_helpers::group_by_workspace(files).members.into_keys() {
+    for workspace in workspaces {
         diagnostics.extend(lint_workspace(&workspace)?);
     }
     Ok(diagnostics)
