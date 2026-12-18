@@ -1391,10 +1391,10 @@ pub fn byte_offset_to_line_col(source: &str, byte_offset: usize) -> (usize, usiz
 }
 
 /// Convert a byte offset into 1-based `(line, column)` where the column counts
-/// bytes, the convention of tree-sitter's `start_position().column + 1`. A
-/// rule ported from tree-sitter keeps its reported columns with this; the
-/// char-counting [`byte_offset_to_line_col`] differs on any line with a
-/// multibyte character before the offset.
+/// bytes, the convention of tree-sitter's `start_position().column + 1`, used
+/// by rules whose reported columns count bytes. The char-counting
+/// [`byte_offset_to_line_col`] differs on any line with a multibyte character
+/// before the offset.
 pub fn byte_offset_to_line_byte_col(source: &str, byte_offset: usize) -> (usize, usize) {
     let (line, line_start) = line_of_byte_offset(source, byte_offset);
     (line, byte_offset - line_start + 1)
@@ -5633,8 +5633,8 @@ pub fn plain_object_property<'a>(
 /// properties (`{ a }` in an object literal or a pattern), `undefined`, and
 /// the names of types, classes, interfaces and type parameters.
 ///
-/// This is the set tree-sitter-typescript parses as `identifier`; the rules
-/// ported from tree-sitter keep their name-based heuristics with it.
+/// This is the set tree-sitter-typescript parses as `identifier`, used by
+/// rules whose heuristics match on plain identifier names.
 pub fn plain_identifier_name<'a>(
     node: &oxc_semantic::AstNode<'a>,
     nodes: &oxc_semantic::AstNodes<'a>,

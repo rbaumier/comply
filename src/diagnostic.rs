@@ -103,8 +103,8 @@ impl Diagnostic {
 
     /// Build an error diagnostic at byte `offset` of `source`, with a column
     /// that counts bytes like [`Self::at_node`] and no `span` (whole-line
-    /// highlight). The rules ported from tree-sitter to oxc report their
-    /// positions with this, so their line, column and span stay the same.
+    /// highlight). Used by rules whose reported columns count bytes, the
+    /// convention of tree-sitter positions.
     #[must_use]
     pub fn error_at_byte_column(
         path: impl Into<Arc<Path>>,
