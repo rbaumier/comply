@@ -9,8 +9,11 @@
 // Request:  { "groups": Group[], "references": { [config: string]: string[] },
 //             "rules": string[], "report"?: string[],
 //             "config"?: { [ruleId: string]: { [key: string]: number } } }
-//   Group:  { "config": string | null, "files": string[] } — the files whose
-//           nearest tsconfig.json is `config` (null: none above them).
+//   Group:  { "config": string | null, "files": string[], "unchecked"?: string[] }
+//           — the files whose nearest tsconfig.json is `config` (null: none
+//           above them). `unchecked` files hold no syntax an enabled rule
+//           inspects: they are only routed, to open the programs the import
+//           fallback searches.
 //   references: the project references of every config reachable from a
 //           group's config, as config file paths.
 //   report: when present, the only files diagnostics are reported on. The
@@ -647,6 +650,18 @@ function analyze(file, project, sourceFile) {
   });
 }
 
+let isUncheckedRouted = false;
+
+/** Route the unchecked files once, opening the programs they would open as
+ *  checked files, so step 4 searches the same programs either way. */
+function routeUnchecked() {
+  if (isUncheckedRouted) return;
+  isUncheckedRouted = true;
+  for (const group of groups) {
+    for (const file of group.unchecked ?? []) route(file, group);
+  }
+}
+
 /** Route every file of `files` (`[file, group]` pairs), then the unrouted
  *  ones to an open program (step 4, when the most programs are open), and
  *  run `check` on each. A file no config lists and no open program imports
@@ -658,6 +673,7 @@ function routeAll(files, check) {
     if (hit) check(file, ...hit);
     else unrouted.push(file);
   }
+  if (unrouted.length > 0) routeUnchecked();
   for (const file of unrouted) {
     const hit = routeToOpenProgram(file);
     if (hit) check(file, ...hit);

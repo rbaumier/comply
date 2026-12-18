@@ -1071,7 +1071,10 @@ impl FakeTypeAwareProject {
     }
 }
 
-const ANSWER: &str = "export const answer = 42;\n";
+/// A `??`: syntax the sidecar checks, so the probe keeps the file.
+const ANSWER: &str = "export const answer = (x: number | null) => x ?? null;\n";
+/// No syntax any sidecar rule inspects: the probe drops the file.
+const PLAIN: &str = "export const answer = 42;\n";
 
 /// Each package's file is checked in its own package's program, and a file
 /// without a tsconfig above it does not switch the phase off.
@@ -1163,13 +1166,68 @@ fn sidecar_opens_only_the_changed_package_in_a_range() {
     let root = project.dir.path();
     common::git_init(root);
     common::git_commit_all(root, "init");
-    std::fs::write(root.join("packages/a/src/a.ts"), "export const answer = 43;\n").unwrap();
+    std::fs::write(
+        root.join("packages/a/src/a.ts"),
+        "export const answer = (x: string | null) => x ?? null;\n",
+    )
+    .unwrap();
     common::git_commit_all(root, "edit a");
 
     project.run(&["--range", "HEAD~1", "HEAD"]);
 
     assert_eq!(project.calls("open"), ["packages/a/tsconfig.json"]);
     assert_eq!(project.calls("source"), ["packages/a/src/a.ts"]);
+}
+
+/// Only the files holding syntax a sidecar rule inspects are checked.
+#[cfg(unix)]
+#[test]
+fn sidecar_checks_only_files_with_rule_syntax() {
+    let project = FakeTypeAwareProject::new(&[
+        ("tsconfig.json", r#"{"files":["src/a.ts","src/b.ts"]}"#),
+        ("src/a.ts", ANSWER),
+        ("src/b.ts", PLAIN),
+    ]);
+
+    project.run(&["."]);
+
+    assert_eq!(project.calls("source"), ["src/a.ts"]);
+}
+
+/// Without any file to check, no config is parsed and no program is opened.
+#[cfg(unix)]
+#[test]
+fn sidecar_opens_no_program_when_no_file_has_rule_syntax() {
+    let project = FakeTypeAwareProject::new(&[
+        ("tsconfig.json", r#"{"files":["src/a.ts"]}"#),
+        ("src/a.ts", PLAIN),
+    ]);
+
+    project.run(&["."]);
+
+    assert!(project.calls("parse").is_empty());
+    assert!(project.calls("open").is_empty());
+}
+
+/// A checked file reached only through imports is still found when the file
+/// whose program imports it was dropped.
+#[cfg(unix)]
+#[test]
+fn sidecar_opens_the_program_of_a_dropped_file_for_an_imported_one() {
+    let project = FakeTypeAwareProject::new(&[
+        ("app/tsconfig.json", r#"{"files":["main.ts"],"imports":["../shared/x.ts"]}"#),
+        ("app/main.ts", PLAIN),
+        ("shared/x.ts", ANSWER),
+    ]);
+
+    project.run(&["."]);
+
+    assert_eq!(project.calls("open"), ["app/tsconfig.json"]);
+    assert!(
+        project.calls("source").contains(&"shared/x.ts".to_owned()),
+        "{:?}",
+        project.calls("source")
+    );
 }
 
 /// A git project whose last commit holds `src/user.ts` (a four-property

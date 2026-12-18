@@ -22,6 +22,11 @@
 //! non-zero exit, and the remedy comply knows. A sidecar timeout fails the run
 //! the same way. Only a project without any tsconfig stays graceful.
 //! It prints a one-line stderr notice and no diagnostics.
+//!
+//! The sidecar checks only the files `probe` keeps. The others still group
+//! their configs, so routing and the toolchain check see the whole request.
+
+mod probe;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
@@ -31,7 +36,6 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use oxc_ast_visit::Visit;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use wait_timeout::ChildExt;
@@ -100,11 +104,23 @@ pub fn lint_files(
     }
 
     let rule_ids: Vec<&str> = enabled.iter().map(|m| m.id).collect();
-    let duplicate_references = if rule_ids.contains(&DUPLICATE_TYPE_RULE) {
-        type_declaring_references(files, reference)
+    // Serial on purpose: this runs on the sidecar's OS thread, which rayon
+    // workers join. Waiting here on rayon jobs deadlocks once a worker that
+    // took one of them steals the engine task blocked on this thread.
+    let mut probe = probe::Probe::for_rules(&rule_ids);
+    let syntax: Vec<probe::ProbeSyntax> = files.iter().map(|f| probe.syntax(&f.path)).collect();
+    let duplicate_references = if rule_ids.contains(&DUPLICATE_TYPE_RULE)
+        && syntax.iter().any(|s| s.declares_type())
+    {
+        type_declaring_references(reference, &mut probe)
     } else {
         Vec::new()
     };
+    let files: Vec<(&SourceFile, bool)> = files
+        .iter()
+        .zip(syntax)
+        .map(|(f, s)| (*f, probe.keeps(s)))
+        .collect();
     // Thresholds the sidecar needs, resolved from the authoritative TOML so the
     // single source of truth stays Rust-side. These rules are TS-family, so the
     // language-keyed lookup uses TypeScript.
@@ -113,7 +129,7 @@ pub fn lint_files(
         "min_properties",
         crate::files::Language::TypeScript,
     );
-    let Some(request) = build_request(files, &duplicate_references, &rule_ids, min_dup_properties)
+    let Some(request) = build_request(&files, &duplicate_references, &rule_ids, min_dup_properties)
     else {
         eprintln!("comply: no tsconfig.json found — skipping type-aware rules.");
         return Ok(vec![]);
@@ -134,66 +150,17 @@ pub fn lint_files(
 
 const DUPLICATE_TYPE_RULE: &str = "no-duplicate-type-definition";
 
-/// The `reference` files the sidecar must compare `files`' types against:
-/// those declaring an interface or a type alias, since only such a node is a
-/// duplicate-type candidate. None when no file of `files` declares one, so a
-/// change without a type declaration costs no reference file at all.
+/// The `reference` files declaring an interface or a type alias: only such a
+/// node is a duplicate-type candidate.
 fn type_declaring_references<'a>(
-    files: &[&SourceFile],
     reference: &[&'a SourceFile],
+    probe: &mut probe::Probe,
 ) -> Vec<&'a SourceFile> {
-    if reference.is_empty() || !files.iter().any(|f| declares_type(&f.path)) {
-        return Vec::new();
-    }
-    // Serial on purpose: this runs on the sidecar's OS thread, which rayon
-    // workers join. Waiting here on rayon jobs deadlocks once a worker that
-    // took one of them steals the engine task blocked on this thread.
     reference
         .iter()
         .copied()
-        .filter(|f| declares_type(&f.path))
+        .filter(|f| probe.declares_type(&f.path))
         .collect()
-}
-
-/// Whether the TS-family file at `path` declares an interface or a type alias
-/// at any depth. A file that cannot be read or parsed counts as declaring one.
-fn declares_type(path: &Path) -> bool {
-    let Ok(source) = std::fs::read_to_string(path) else {
-        return true;
-    };
-    // Both declarations start with their keyword.
-    if !source.contains("interface") && !source.contains("type") {
-        return false;
-    }
-    let allocator = oxc_allocator::Allocator::default();
-    let parsed = oxc_parser::Parser::new(
-        &allocator,
-        &source,
-        crate::oxc_helpers::source_type_for_path(path),
-    )
-    .parse();
-    if parsed.panicked || !parsed.errors.is_empty() {
-        return true;
-    }
-    let mut finder = TypeDeclarationFinder::default();
-    finder.visit_program(&parsed.program);
-    finder.is_found
-}
-
-/// Records whether a visited tree holds an interface or a type alias.
-#[derive(Default)]
-struct TypeDeclarationFinder {
-    is_found: bool,
-}
-
-impl<'a> oxc_ast_visit::Visit<'a> for TypeDeclarationFinder {
-    fn visit_ts_interface_declaration(&mut self, _: &oxc_ast::ast::TSInterfaceDeclaration<'a>) {
-        self.is_found = true;
-    }
-
-    fn visit_ts_type_alias_declaration(&mut self, _: &oxc_ast::ast::TSTypeAliasDeclaration<'a>) {
-        self.is_found = true;
-    }
 }
 
 /// A sidecar request and what reading its response needs.
@@ -206,11 +173,12 @@ struct SidecarRequest {
 }
 
 /// The sidecar request over `files ∪ reference`, deduplicated on the
-/// canonical path. A non-empty `reference` adds `report`: the canonical
-/// `files`, the only ones the sidecar reports on. `None` when no file has a
-/// tsconfig above it.
+/// canonical path. Each file of `files` comes with whether the probe kept it:
+/// a dropped file groups its config and is sent as `unchecked`. A non-empty
+/// `reference` adds `report`: the canonical kept `files`, the only ones the
+/// sidecar reports on. `None` when no file has a tsconfig above it.
 fn build_request(
-    files: &[&SourceFile],
+    files: &[(&SourceFile, bool)],
     reference: &[&SourceFile],
     rule_ids: &[&str],
     min_dup_properties: usize,
@@ -222,22 +190,33 @@ fn build_request(
     let mut canon_to_orig: FxHashMap<String, PathBuf> = FxHashMap::default();
     let mut abs_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut report: Vec<String> = Vec::with_capacity(files.len());
-    for (f, is_report) in reference
+    let mut checked: FxHashSet<String> = FxHashSet::default();
+    for (f, is_report, is_checked) in reference
         .iter()
-        .map(|f| (f, false))
-        .chain(files.iter().map(|f| (f, true)))
+        .map(|f| (*f, false, true))
+        .chain(files.iter().map(|(f, is_kept)| (*f, true, *is_kept)))
     {
         let Ok(canon) = std::fs::canonicalize(&f.path) else {
             continue;
         };
-        if is_report {
-            report.push(lossy(&canon));
+        if is_checked {
+            checked.insert(lossy(&canon));
+            if is_report {
+                report.push(lossy(&canon));
+            }
         }
         canon_to_orig.insert(lossy(&canon), f.path.clone());
         abs_files.insert(canon);
     }
     let abs_files: Vec<PathBuf> = abs_files.into_iter().collect();
-    let (groups, references) = group_by_tsconfig(&abs_files);
+    let (mut groups, references) = group_by_tsconfig(&abs_files);
+    for group in &mut groups {
+        let (kept, unchecked) = std::mem::take(&mut group.files)
+            .into_iter()
+            .partition(|file| checked.contains(file));
+        group.files = kept;
+        group.unchecked = unchecked;
+    }
     let first_config = groups.iter().find_map(|group| group.config.as_deref())?;
     let project_dir = Path::new(first_config)
         .parent()
@@ -279,6 +258,10 @@ fn node_available() -> bool {
 struct TsconfigGroup {
     config: Option<String>,
     files: Vec<String>,
+    /// Files the probe dropped. The sidecar routes them only to open the
+    /// programs its import fallback searches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unchecked: Vec<String>,
 }
 
 /// Group the canonical `files` by nearest `tsconfig.json`, sorted by config
@@ -300,12 +283,14 @@ fn group_by_tsconfig(files: &[PathBuf]) -> (Vec<TsconfigGroup>, BTreeMap<String,
         .map(|(config, files)| TsconfigGroup {
             config: Some(lossy(&config)),
             files,
+            unchecked: Vec::new(),
         })
         .collect();
     if !loose.is_empty() {
         groups.push(TsconfigGroup {
             config: None,
             files: loose,
+            unchecked: Vec::new(),
         });
     }
     for group in &mut groups {
@@ -598,6 +583,7 @@ mod tests {
         TsconfigGroup {
             config: config.map(|c| lossy(&root.join(c))),
             files: files.iter().map(|f| lossy(&root.join(f))).collect(),
+            unchecked: Vec::new(),
         }
     }
 
@@ -684,23 +670,18 @@ mod tests {
             ("global.ts", true),
             ("broken.ts", true),
         ] {
-            assert_eq!(declares_type(&root.join(name)), declares, "{name}");
+            let mut probe = probe::Probe::for_rules(&[]);
+            assert_eq!(probe.declares_type(&root.join(name)), declares, "{name}");
         }
     }
 
     #[test]
-    fn a_change_without_type_declaration_takes_no_reference() {
-        let (_dir, root) = fixture(&[
-            ("changed.ts", "export const x = 1;\n"),
-            ("declares.ts", "export interface A { a: number }\n"),
-        ]);
-        let changed = ts_file(root.join("changed.ts"));
-        // Unreadable, so probing it would keep it.
+    fn an_unreadable_reference_counts_as_declaring_a_type() {
+        let (_dir, root) = fixture(&[("plain.ts", "export const x = 1;\n")]);
+        let plain = ts_file(root.join("plain.ts"));
         let unprobed = ts_file(root.join("missing.ts"));
-        assert!(type_declaring_references(&[&changed], &[&unprobed]).is_empty());
-
-        let declares = ts_file(root.join("declares.ts"));
-        let kept = type_declaring_references(&[&declares], &[&changed, &unprobed]);
+        let mut probe = probe::Probe::for_rules(&[]);
+        let kept = type_declaring_references(&[&plain, &unprobed], &mut probe);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].path, unprobed.path);
     }
@@ -721,16 +702,43 @@ mod tests {
         let a = lossy(&root.join("src/a.ts"));
         let b = lossy(&root.join("src/b.ts"));
 
-        let request = build_request(&[&changed], &reference, &["r"], 4).unwrap();
+        let request = build_request(&[(&changed, true)], &reference, &["r"], 4).unwrap();
         assert_eq!(request.body["groups"][0]["files"], serde_json::json!([a, b]));
         assert_eq!(request.body["report"], serde_json::json!([a]));
         // The changed file's spelling wins over its reference spelling.
         assert_eq!(request.canon_to_orig[&a], changed.path);
         assert_eq!(request.project_dir, root);
 
-        let request = build_request(&[&changed], &[], &["r"], 4).unwrap();
+        let request = build_request(&[(&changed, true)], &[], &["r"], 4).unwrap();
         assert_eq!(request.body["groups"][0]["files"], serde_json::json!([a]));
         assert!(request.body.get("report").is_none());
+    }
+
+    // A dropped file still groups its config, so the sidecar resolves the
+    // toolchain and routes from the same configs; it is never reported.
+    #[test]
+    fn request_sends_a_dropped_file_as_unchecked() {
+        let (_dir, root) = fixture(&[
+            ("pkg/tsconfig.json", "{}"),
+            ("pkg/a.ts", ""),
+            ("pkg/b.ts", ""),
+            ("tsconfig.json", "{}"),
+            ("c.ts", ""),
+        ]);
+        let [a, b, c] = ["pkg/a.ts", "pkg/b.ts", "c.ts"].map(|f| ts_file(root.join(f)));
+
+        let request = build_request(&[(&a, true), (&c, false)], &[&b], &["r"], 4).unwrap();
+
+        let path = |rel: &str| lossy(&root.join(rel));
+        assert_eq!(
+            request.body["groups"],
+            serde_json::json!([
+                { "config": path("pkg/tsconfig.json"), "files": [path("pkg/a.ts"), path("pkg/b.ts")] },
+                { "config": path("tsconfig.json"), "files": [], "unchecked": [path("c.ts")] },
+            ])
+        );
+        assert_eq!(request.body["report"], serde_json::json!([path("pkg/a.ts")]));
+        assert_eq!(request.project_dir, root.join("pkg"));
     }
 
     // ── fail-loud sidecar errors (#5941, #8109) ─────────────────────────────
