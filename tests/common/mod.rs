@@ -27,6 +27,7 @@ pub fn comply() -> assert_cmd::Command {
 /// A dir holding a fake `oxlint` 1.98.0 that lints nothing.
 /// Each lint call appends its arguments to `argv.log` there.
 /// Type-aware calls append `$OXLINT_TSGOLINT_PATH` to `handoff.txt`.
+/// Each lint call appends `<type-aware|syntactic> GOGC=<value|unset>` to `gogc.log`.
 #[cfg(unix)]
 pub fn fake_oxlint_dir() -> TempDir {
     use std::os::unix::fs::PermissionsExt;
@@ -38,10 +39,13 @@ pub fn fake_oxlint_dir() -> TempDir {
             "#!/bin/sh\n\
              [ \"$1\" = --version ] && {{ echo 'Version: 1.98.0'; exit 0; }}\n\
              echo \"$*\" >> '{}'\n\
-             case \" $* \" in *' --type-aware '*) echo \"$OXLINT_TSGOLINT_PATH\" >> '{}';; esac\n\
+             case \" $* \" in *' --type-aware '*) echo \"$OXLINT_TSGOLINT_PATH\" >> '{handoff}'; \
+             kind=type-aware;; *) kind=syntactic;; esac\n\
+             echo \"$kind GOGC=${{GOGC-unset}}\" >> '{gogc}'\n\
              echo '{{\"diagnostics\":[]}}'\n",
             dir.path().join("argv.log").display(),
-            dir.path().join("handoff.txt").display()
+            handoff = dir.path().join("handoff.txt").display(),
+            gogc = dir.path().join("gogc.log").display(),
         ),
     )
     .expect("failed to write fake oxlint");

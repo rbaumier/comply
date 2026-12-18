@@ -533,6 +533,125 @@ fn type_aware_batch_receives_the_resolved_backend_issue_8699() {
 
 #[cfg(unix)]
 #[test]
+fn only_the_type_aware_oxlint_call_gets_the_go_gc_target() {
+    let oxlint = common::fake_oxlint_dir();
+    let project = ts_project_with_local_tsrs();
+
+    // Exit code unchecked: the sidecar may fail afterwards.
+    common::comply()
+        .env("PATH", common::path_with(&oxlint))
+        .env_remove("GOGC")
+        .env_remove("GOMEMLIMIT")
+        .arg(project.path())
+        .output()
+        .unwrap();
+
+    let calls = std::fs::read_to_string(oxlint.path().join("gogc.log")).unwrap();
+    assert!(calls.contains("type-aware GOGC=400"), "{calls}");
+    for line in calls.lines() {
+        let expected = if line.starts_with("type-aware") {
+            "400"
+        } else {
+            "unset"
+        };
+        assert_eq!(line.split_once("GOGC=").unwrap().1, expected, "{calls}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_user_gogc_reaches_tsgolint_unchanged() {
+    let oxlint = common::fake_oxlint_dir();
+    let project = ts_project_with_local_tsrs();
+
+    common::comply()
+        .env("PATH", common::path_with(&oxlint))
+        .env("GOGC", "150")
+        .arg(project.path())
+        .output()
+        .unwrap();
+
+    let calls = std::fs::read_to_string(oxlint.path().join("gogc.log")).unwrap();
+    assert!(calls.contains("type-aware GOGC=150"), "{calls}");
+    assert!(!calls.contains("GOGC=400"), "{calls}");
+}
+
+/// Installs a fake typescript-go API with `project_count` projects.
+/// Each `getDefaultProjectForFile` call logs its file.
+/// Returns that log's path.
+#[cfg(unix)]
+fn fake_typescript_go_api(project: &std::path::Path, project_count: usize) -> std::path::PathBuf {
+    let package = project.join("node_modules/typescript");
+    std::fs::create_dir_all(&package).unwrap();
+    let lookups = project.join("default-project-lookups.log");
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"typescript","version":"7.0.0","type":"module",
+            "exports":{"./unstable/sync":"./sync.js","./unstable/ast":"./ast.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("ast.js"),
+        "export const SyntaxKind = new Proxy({}, { get: () => -2 });\n\
+         export const computeLineStarts = () => [0];\n\
+         export const getTokenPosOfNode = () => 0;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("sync.js"),
+        format!(
+            "import fs from 'node:fs';\n\
+             export const TypeFlags = new Proxy({{}}, {{ get: () => 0 }});\n\
+             const sourceFile = {{ kind: -1, forEachChild() {{}} }};\n\
+             const project = {{ program: {{ getSourceFile: () => sourceFile }}, checker: {{}} }};\n\
+             export class API {{\n\
+               updateSnapshot() {{\n\
+                 return {{\n\
+                   getProjects: () => Array({project_count}).fill(project),\n\
+                   getDefaultProjectForFile(file) {{\n\
+                     fs.appendFileSync({lookups:?}, file + '\\n');\n\
+                     return project;\n\
+                   }},\n\
+                 }};\n\
+               }}\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+    lookups
+}
+
+#[cfg(unix)]
+#[test]
+fn sidecar_skips_the_per_file_project_lookup_for_a_sole_project() {
+    for (project_count, expected_lookups) in [(1, 0), (2, 1)] {
+        let oxlint = common::fake_oxlint_dir();
+        let project = ts_project_with_local_tsrs();
+        let lookups = fake_typescript_go_api(project.path(), project_count);
+
+        let output = common::comply()
+            .env("PATH", common::path_with(&oxlint))
+            .arg(project.path())
+            .output()
+            .unwrap();
+
+        // Exit 2 would mean the sidecar failed.
+        assert!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "{project_count} project(s): {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let logged = std::fs::read_to_string(&lookups).unwrap_or_default();
+        assert_eq!(
+            logged.lines().count(),
+            expected_lookups,
+            "{project_count} project(s): {logged}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn outdated_typescript_go_package_exits_2_issue_8699() {
     let oxlint = common::fake_oxlint_dir();
     let project = ts_project_with_local_tsrs();

@@ -489,6 +489,12 @@ function ruleNoTypeofOperator(sourceFile, checker, text, lineStarts, file) {
 
 const duplicateCandidates = [];
 
+// Each project lookup is a server round trip.
+// A sole project is the snapshot's only possible answer.
+// Files outside its program then fail `getSourceFile` below.
+const projects = snapshot.getProjects();
+const soleProject = projects.length === 1 ? projects[0] : undefined;
+
 for (const file of files) {
   // `getDefaultProjectForFile` throws (rather than returning null) when `file`
   // belongs to no opened project — e.g. a repo with split tsconfigs (root +
@@ -497,7 +503,7 @@ for (const file of files) {
   // for this file instead of crashing the whole run.
   let project;
   try {
-    project = snapshot.getDefaultProjectForFile(file);
+    project = soleProject ?? snapshot.getDefaultProjectForFile(file);
   } catch {
     continue;
   }

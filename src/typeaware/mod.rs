@@ -173,7 +173,9 @@ fn run_sidecar(project_dir: &Path, request: &str) -> Result<SidecarResponse> {
         .with_context(|| format!("failed to write sidecar to {}", sidecar_path.display()))?;
     let _cleanup = TempFile(&sidecar_path);
 
-    let mut child = Command::new("node")
+    let mut command = Command::new("node");
+    crate::toolchain::tune_go_type_checker(&mut command);
+    let mut child = command
         .arg(&sidecar_path)
         .current_dir(project_dir)
         .stdin(Stdio::piped())
