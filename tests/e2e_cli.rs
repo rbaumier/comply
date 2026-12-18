@@ -366,6 +366,120 @@ fn missing_clippy_refuses_the_run() {
         .stderr(predicate::str::contains("rustup component add clippy"));
 }
 
+/// A `cargo` logging every non-probe argv, whose `clippy --version`
+/// prints `clippy_version`.
+#[cfg(unix)]
+fn cargo_shim(clippy_version: &str) -> (TempDir, std::path::PathBuf, String) {
+    path_shim(
+        "cargo",
+        &format!(
+            "case \" $* \" in *' clippy --version '*) echo '{clippy_version}'; exit 0;; \
+             *' --version '*) echo 'cargo 1.90.0'; exit 0;; esac\n\
+             echo \"$*\" >> \"$(dirname \"$0\")/argv.log\"\n"
+        ),
+    )
+}
+
+/// The clippy call a shim logged whose argv contains `marker`.
+#[cfg(unix)]
+fn logged_clippy_call(log: &std::path::Path, marker: &str) -> Option<String> {
+    let argv = std::fs::read_to_string(log).unwrap_or_default();
+    argv.lines()
+        .find(|l| l.starts_with("clippy ") && l.contains(marker))
+        .map(str::to_owned)
+}
+
+/// Without `--keep-going`, one member failing to compile stops cargo from
+/// linting the members still queued.
+#[cfg(unix)]
+#[test]
+fn clippy_lint_runs_with_keep_going() {
+    let krate = one_crate_fixture();
+    let (_bin, log, path) = cargo_shim("clippy 0.1.96 (ac68faa20c 2026-05-25)");
+
+    common::comply()
+        .env("PATH", path)
+        .arg(krate.path())
+        .assert()
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+
+    let clippy =
+        logged_clippy_call(&log, "--message-format=json").expect("no cargo clippy lint call");
+    assert!(clippy.contains(" --keep-going "), "{clippy}");
+}
+
+/// Cargo before 1.74 rejects `--keep-going` with an empty stdout.
+/// Running clippy anyway would report a false "clean".
+#[cfg(unix)]
+#[test]
+fn outdated_clippy_refuses_the_run() {
+    let krate = one_crate_fixture();
+    let (_bin, log, path) = cargo_shim("clippy 0.1.73 (cc66ad468 2023-10-03)");
+
+    common::comply()
+        .env("PATH", path)
+        .arg(krate.path())
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("too old"))
+        .stderr(predicate::str::contains("rustup update"))
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+
+    assert_eq!(logged_clippy_call(&log, ""), None);
+}
+
+/// An old clippy refuses `--fix` before oxlint or clippy edits a file.
+#[cfg(unix)]
+#[test]
+fn outdated_clippy_refuses_fix_before_editing() {
+    let ts_source = "export const a = 1;\n";
+    let rs_source = "pub fn one() -> u8 {\n    1\n}\n";
+    let krate = mixed_ts_rust_fixture(ts_source, rs_source);
+    let (_oxlint_bin, oxlint_log, oxlint_path) = oxlint_shim();
+    let (cargo_bin, cargo_log, _cargo_path) = cargo_shim("clippy 0.1.73 (cc66ad468 2023-10-03)");
+
+    common::comply()
+        .env(
+            "PATH",
+            format!("{}:{oxlint_path}", cargo_bin.path().display()),
+        )
+        .arg("--fix")
+        .arg(krate.path())
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("too old"))
+        .stderr(predicate::str::contains("rustup update"));
+
+    let oxlint_argv = std::fs::read_to_string(&oxlint_log).unwrap_or_default();
+    assert!(
+        !oxlint_argv.lines().any(|l| l.starts_with("--fix ")),
+        "{oxlint_argv}"
+    );
+    assert_eq!(logged_clippy_call(&cargo_log, "--fix"), None);
+    let read = |rel: &str| std::fs::read_to_string(krate.path().join(rel)).unwrap();
+    assert_eq!(read("app.ts"), ts_source);
+    assert_eq!(read("src/lib.rs"), rs_source);
+}
+
+#[cfg(unix)]
+#[test]
+fn clippy_fix_runs_with_keep_going() {
+    let krate = one_crate_fixture();
+    let (_bin, log, path) = cargo_shim("clippy 0.1.96 (ac68faa20c 2026-05-25)");
+
+    common::comply()
+        .env("PATH", path)
+        .arg("--fix")
+        .arg(krate.path())
+        .assert()
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+
+    let clippy = logged_clippy_call(&log, "--fix").expect("no cargo clippy --fix call");
+    assert!(clippy.contains(" --keep-going "), "{clippy}");
+}
+
 /// With both clippy and cargo-shear missing, the clippy error wins.
 #[cfg(unix)]
 #[test]

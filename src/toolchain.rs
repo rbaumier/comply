@@ -8,6 +8,8 @@
 //! A refusal is a diagnosis, not a crash. This type is what every refusal
 //! raises, so `main` can answer with the remedy instead of a bug-report banner.
 
+use std::path::Path;
+
 /// A toolchain comply requires but cannot use.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolchainError {
@@ -32,6 +34,45 @@ pub enum ToolchainError {
         required: &'static str,
         install_cmd: &'static str,
     },
+}
+
+/// `VersionReq` and `Comparator` refuse every prerelease.
+/// The floor is therefore a plain `Version`, compared by precedence.
+pub(crate) fn require_at_least(
+    tool: &'static str,
+    found: &str,
+    path: &Path,
+    required: &'static str,
+    install_cmd: &'static str,
+) -> Result<(), ToolchainError> {
+    let found_version = semver::Version::parse(found).map_err(|_| ToolchainError::Unusable {
+        what: format!(
+            "{tool} at {} reports version `{found}`, which is not a semantic version",
+            path.display()
+        ),
+    })?;
+    let floor = semver::Comparator::parse(&format!(">={required}")).map_err(|_| {
+        ToolchainError::Unusable {
+            what: format!("comply's {tool} floor `{required}` is not a version"),
+        }
+    })?;
+    let floor = semver::Version {
+        major: floor.major,
+        minor: floor.minor.unwrap_or(0),
+        patch: floor.patch.unwrap_or(0),
+        pre: floor.pre,
+        build: semver::BuildMetadata::EMPTY,
+    };
+    if found_version >= floor {
+        return Ok(());
+    }
+    Err(ToolchainError::Outdated {
+        tool,
+        found: found.to_owned(),
+        path: path.to_path_buf(),
+        required,
+        install_cmd,
+    })
 }
 
 /// `GOGC` for the Go type checkers: tsgolint and typescript-go.
