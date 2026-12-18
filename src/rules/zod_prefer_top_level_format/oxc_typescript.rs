@@ -12,11 +12,9 @@
 //! path segment, and files in the `classic/` re-export layer of the zod package
 //! itself, where the chained API is the one being maintained.
 
-use crate::diagnostic::{Diagnostic, Severity};
-use crate::rules::backend::{AstCheck, CheckCtx};
-use crate::rules::zod_helpers::zod_is_v4_or_later;
-
-const KINDS: &[&str] = &["call_expression"];
+use crate::diagnostic::Diagnostic;
+use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
+use crate::rules::zod_helpers::{chained_call_method, zod_is_v4_or_later};
 
 const STRING_CHAIN_METHODS: &[(&str, &str)] = &[
     ("email", "z.email()"),
@@ -30,12 +28,11 @@ const STRING_CHAIN_METHODS: &[(&str, &str)] = &[
     ("ip", "z.ipv4() or z.ipv6()"),
 ];
 
-#[derive(Debug)]
 pub struct Check;
 
-impl AstCheck for Check {
-    fn interested_kinds(&self) -> Option<&'static [&'static str]> {
-        Some(KINDS)
+impl OxcCheck for Check {
+    fn interested_kinds(&self) -> &'static [AstType] {
+        &[AstType::CallExpression]
     }
 
     /// A finding needs the inner callee text to equal `z.string` or
@@ -44,38 +41,34 @@ impl AstCheck for Check {
         Some(&["z.string", "z.number"])
     }
 
-    fn visit_node(
+    fn run<'a>(
         &self,
-        node: tree_sitter::Node,
+        node: &oxc_semantic::AstNode<'a>,
         ctx: &CheckCtx,
-        _state: Option<&mut dyn std::any::Any>,
+        _semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let source_bytes = ctx.source.as_bytes();
-        let Some(function) = node.child_by_field_name("function") else {
+        let AstKind::CallExpression(call) = node.kind() else {
             return;
         };
-        if function.kind() != "member_expression" {
-            return;
-        }
-        let Some(property) = function.child_by_field_name("property") else {
+        let Some((method, inner_callee)) = chained_call_method(call, ctx.source) else {
             return;
         };
-        let Some(object) = function.child_by_field_name("object") else {
-            return;
+        let message = match inner_callee {
+            "z.string" => {
+                let Some((_, replacement)) =
+                    STRING_CHAIN_METHODS.iter().find(|(m, _)| *m == method)
+                else {
+                    return;
+                };
+                format!(
+                    "`z.string().{method}()` — use `{replacement}` directly. Top-level format \
+                     helpers are shorter, faster, and tree-shakeable."
+                )
+            }
+            "z.number" if method == "int" => "`z.number().int()` — use `z.int()` directly.".into(),
+            _ => return,
         };
-        let Ok(method_name) = property.utf8_text(source_bytes) else {
-            return;
-        };
-        let string_replacement = STRING_CHAIN_METHODS
-            .iter()
-            .find(|(m, _)| *m == method_name)
-            .map(|(_, replacement)| *replacement)
-            .filter(|_| is_z_string_call(object, source_bytes));
-        let is_number_int = method_name == "int" && is_z_number_call(object, source_bytes);
-        if string_replacement.is_none() && !is_number_int {
-            return;
-        }
         // The file gates below are per-file constants; they run after the
         // syntactic match so a call that cannot match never pays for them.
         // Top-level format helpers (`z.email()` etc.) only exist in zod v4.
@@ -88,58 +81,14 @@ impl AstCheck for Check {
         if !zod_is_v4_or_later(ctx) {
             return;
         }
-
-        // Check z.string().<method>()
-        if let Some(replacement) = string_replacement {
-            let pos = node.start_position();
-            diagnostics.push(Diagnostic {
-                path: std::sync::Arc::clone(&ctx.path_arc),
-                line: pos.row + 1,
-                column: pos.column + 1,
-                rule_id: "zod-prefer-top-level-format".into(),
-                message: format!(
-                    "`z.string().{method_name}()` — use `{replacement}` \
-                     directly. Top-level format helpers are shorter, \
-                     faster, and tree-shakeable."
-                ),
-                severity: Severity::Error,
-                span: None,
-            });
-        }
-        // Check z.number().int()
-        if is_number_int {
-            let pos = node.start_position();
-            diagnostics.push(Diagnostic {
-                path: std::sync::Arc::clone(&ctx.path_arc),
-                line: pos.row + 1,
-                column: pos.column + 1,
-                rule_id: "zod-prefer-top-level-format".into(),
-                message: "`z.number().int()` — use `z.int()` directly.".into(),
-                severity: Severity::Error,
-                span: None,
-            });
-        }
+        diagnostics.push(Diagnostic::error_at_byte_column(
+            std::sync::Arc::clone(&ctx.path_arc),
+            ctx.source,
+            call.span.start,
+            super::META.id,
+            message,
+        ));
     }
-}
-
-fn is_z_string_call(node: tree_sitter::Node, source: &[u8]) -> bool {
-    is_z_method_call(node, "string", source)
-}
-
-fn is_z_number_call(node: tree_sitter::Node, source: &[u8]) -> bool {
-    is_z_method_call(node, "number", source)
-}
-
-fn is_z_method_call(node: tree_sitter::Node, method: &str, source: &[u8]) -> bool {
-    if node.kind() != "call_expression" {
-        return false;
-    }
-    let Some(function) = node.child_by_field_name("function") else {
-        return false;
-    };
-    function
-        .utf8_text(source)
-        .is_ok_and(|t| t == format!("z.{method}"))
 }
 
 /// True when the file path contains a `/v3/` segment — zod ships its v3-compat
@@ -183,9 +132,10 @@ impl crate::rules::test_helpers::RunRule for Check {
         project: &crate::project::ProjectCtx,
         file: &crate::rules::file_ctx::FileCtx,
     ) -> Vec<crate::diagnostic::Diagnostic> {
-        crate::rules::test_helpers::run_ast_check(self, src, path, project, file)
+        crate::rules::test_helpers::run_oxc_check(self, src, path, project, file)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

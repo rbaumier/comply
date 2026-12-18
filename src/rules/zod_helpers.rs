@@ -9,6 +9,8 @@
 
 use crate::project::PackageJson;
 use crate::rules::backend::CheckCtx;
+use oxc_ast::ast::{CallExpression, Expression};
+use oxc_span::GetSpan;
 
 /// True when the nearest `package.json` proves zod resolves to v4 or later.
 ///
@@ -55,6 +57,27 @@ fn first_numeric_run(s: &str) -> Option<u32> {
         .find(|c: char| !c.is_ascii_digit())
         .map_or(s.len(), |offset| start + offset);
     s[start..end].parse().ok()
+}
+
+/// `(method, inner_callee)` for a chained call `<inner_callee>().<method>()`,
+/// both read from the source text: `z.string().email()` gives
+/// `("email", "z.string")`. The member access may be optional (`?.`); a
+/// computed (`a['int']`) or private (`a.#int`) member, or a parenthesized or
+/// non-null-asserted inner call, gives `None`.
+pub fn chained_call_method<'s>(
+    call: &CallExpression,
+    source: &'s str,
+) -> Option<(&'s str, &'s str)> {
+    let Expression::StaticMemberExpression(member) = &call.callee else {
+        return None;
+    };
+    let Expression::CallExpression(inner) = &member.object else {
+        return None;
+    };
+    Some((
+        member.property.span.source_text(source),
+        inner.callee.span().source_text(source),
+    ))
 }
 
 #[cfg(test)]

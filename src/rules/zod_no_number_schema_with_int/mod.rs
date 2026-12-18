@@ -1,6 +1,6 @@
 //! zod-no-number-schema-with-int — prefer `z.int()` over `z.number().int()`.
 
-mod typescript;
+mod oxc_typescript;
 
 use crate::diagnostic::Severity;
 use crate::rules::backend::Backend;
@@ -24,7 +24,7 @@ pub fn register() -> RuleDef {
         meta: META,
         backends: TS_FAMILY
             .iter()
-            .map(|&lang| (lang, Backend::TreeSitter(Box::new(typescript::Check))))
+            .map(|&lang| (lang, Backend::Oxc(Box::new(oxc_typescript::Check))))
             .collect(),
     }
 }

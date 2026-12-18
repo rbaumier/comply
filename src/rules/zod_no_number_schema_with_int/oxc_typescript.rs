@@ -8,41 +8,46 @@
 //! nearest `package.json` proves zod resolves to v4+; on zod v3 (or an
 //! unresolvable version) `z.int()` does not exist and the nudge is suppressed.
 
-use crate::diagnostic::{Diagnostic, Severity};
+use crate::diagnostic::Diagnostic;
+use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
+use crate::rules::zod_helpers::{chained_call_method, zod_is_v4_or_later};
 
-crate::ast_check! { on ["call_expression"] prefilter = ["z.number"] => |node, source, ctx, diagnostics|
-    // The outer call must be `<something>.int()`.
-    let Some(callee) = node.child_by_field_name("function") else { return; };
-    if callee.kind() != "member_expression" { return; }
-    let Some(prop) = callee.child_by_field_name("property") else { return; };
-    let Ok("int") = prop.utf8_text(source) else { return; };
+pub struct Check;
 
-    // The object being `.int()`-ed must itself be `z.number()`.
-    let Some(object) = callee.child_by_field_name("object") else { return; };
-    if object.kind() != "call_expression" { return; }
-    let Some(inner_fn) = object.child_by_field_name("function") else { return; };
-    let Ok(inner_text) = inner_fn.utf8_text(source) else { return; };
-    if inner_text != "z.number" { return; }
+impl OxcCheck for Check {
+    fn interested_kinds(&self) -> &'static [AstType] {
+        &[AstType::CallExpression]
+    }
 
-    // `z.int()` exists only in Zod v4. On a project pinned to zod < 4 (or where
-    // the version is unresolvable) it does not exist, so the suggested `z.int()`
-    // would be a runtime error. Fire only when the nearest package.json proves
-    // zod resolves to v4+.
-    if !crate::rules::zod_helpers::zod_is_v4_or_later(ctx) { return; }
+    fn prefilter(&self) -> Option<&'static [&'static str]> {
+        Some(&["z.number"])
+    }
 
-    let pos = node.start_position();
-    diagnostics.push(Diagnostic {
-        path: std::sync::Arc::clone(&ctx.path_arc),
-        line: pos.row + 1,
-        column: pos.column + 1,
-        rule_id: "zod-no-number-schema-with-int".into(),
-        message: "`z.number().int()` can be replaced by `z.int()` in Zod v4+."
-            .into(),
-        severity: Severity::Error,
-        span: None,
-    });
+    fn run<'a>(
+        &self,
+        node: &oxc_semantic::AstNode<'a>,
+        ctx: &CheckCtx,
+        _semantic: &'a oxc_semantic::Semantic<'a>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let AstKind::CallExpression(call) = node.kind() else {
+            return;
+        };
+        if chained_call_method(call, ctx.source) != Some(("int", "z.number")) {
+            return;
+        }
+        if !zod_is_v4_or_later(ctx) {
+            return;
+        }
+        diagnostics.push(Diagnostic::error_at_byte_column(
+            std::sync::Arc::clone(&ctx.path_arc),
+            ctx.source,
+            call.span.start,
+            super::META.id,
+            "`z.number().int()` can be replaced by `z.int()` in Zod v4+.".into(),
+        ));
+    }
 }
-
 
 #[cfg(test)]
 impl crate::rules::test_helpers::RunRule for Check {
@@ -56,9 +61,10 @@ impl crate::rules::test_helpers::RunRule for Check {
         project: &crate::project::ProjectCtx,
         file: &crate::rules::file_ctx::FileCtx,
     ) -> Vec<crate::diagnostic::Diagnostic> {
-        crate::rules::test_helpers::run_ast_check(self, src, path, project, file)
+        crate::rules::test_helpers::run_oxc_check(self, src, path, project, file)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

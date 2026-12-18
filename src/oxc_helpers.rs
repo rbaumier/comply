@@ -1377,6 +1377,32 @@ fn is_cyclomatic_decision(kind: oxc_ast::AstKind) -> bool {
 /// binary-search it: O(log lines) to find the line, then O(line length) to
 /// count the column (chars, skipping `\r`).
 pub fn byte_offset_to_line_col(source: &str, byte_offset: usize) -> (usize, usize) {
+    let (line, line_start) = line_of_byte_offset(source, byte_offset);
+    let mut col = 1;
+    for (i, ch) in source[line_start..].char_indices() {
+        if line_start + i >= byte_offset {
+            break;
+        }
+        if ch != '\r' {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Convert a byte offset into 1-based `(line, column)` where the column counts
+/// bytes, the convention of tree-sitter's `start_position().column + 1`. A
+/// rule ported from tree-sitter keeps its reported columns with this; the
+/// char-counting [`byte_offset_to_line_col`] differs on any line with a
+/// multibyte character before the offset.
+pub fn byte_offset_to_line_byte_col(source: &str, byte_offset: usize) -> (usize, usize) {
+    let (line, line_start) = line_of_byte_offset(source, byte_offset);
+    (line, byte_offset - line_start + 1)
+}
+
+/// 1-based line of `byte_offset` and the byte offset where that line starts,
+/// from the per-file line index cached in [`LINE_INDEX`].
+fn line_of_byte_offset(source: &str, byte_offset: usize) -> (usize, usize) {
     LINE_INDEX.with(|c| {
         let mut c = c.borrow_mut();
         let ptr = source.as_ptr() as usize;
@@ -1397,17 +1423,7 @@ pub fn byte_offset_to_line_col(source: &str, byte_offset: usize) -> (usize, usiz
             Ok(i) => i,
             Err(i) => i - 1,
         };
-        let line_start = c.starts[line_idx];
-        let mut col = 1;
-        for (i, ch) in source[line_start..].char_indices() {
-            if line_start + i >= byte_offset {
-                break;
-            }
-            if ch != '\r' {
-                col += 1;
-            }
-        }
-        (line_idx + 1, col)
+        (line_idx + 1, c.starts[line_idx])
     })
 }
 
@@ -9612,7 +9628,18 @@ fn member_key_name<'a>(key: &'a oxc_ast::ast::PropertyKey<'a>) -> Option<&'a str
 
 #[cfg(test)]
 mod oxc_helpers_tests {
-    use super::{byte_offset_to_line_col, mask_comments, reset_file_caches, source_contains};
+    use super::{
+        byte_offset_to_line_byte_col, byte_offset_to_line_col, mask_comments, reset_file_caches,
+        source_contains,
+    };
+
+    #[test]
+    fn byte_column_counts_bytes_where_char_column_counts_chars() {
+        let src = "a\nconst é = 1;\n";
+        let offset = src.find('=').unwrap();
+        assert_eq!(byte_offset_to_line_byte_col(src, offset), (2, 10));
+        assert_eq!(byte_offset_to_line_col(src, offset), (2, 9));
+    }
 
     /// `.mts`/`.cts` parse as TypeScript: a generic arrow and an angle-bracket
     /// assertion, both fatal in TSX mode, parse with no error.
