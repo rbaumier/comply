@@ -1116,9 +1116,8 @@ mod tests {
         assert!(diags.is_empty(), "scripts/ files are entry points: {diags:?}");
     }
 
-    // Regression for #496: unused-file diagnostics must carry absolute paths
-    // (from the import index, which canonicalizes all paths). is_rule_enabled
-    // must be able to match those absolute paths against relative override globs.
+    // Regression for #496: diagnostics carry canonical absolute paths.
+    // `Config::is_rule_enabled` maps them onto the override globs.
     #[test]
     fn diagnostic_paths_are_absolute() {
         let files: Vec<(&str, &str)> = vec![
@@ -1131,7 +1130,7 @@ mod tests {
         assert!(
             diags[0].path.is_absolute(),
             "unused-file diagnostic path must be absolute so that is_rule_enabled \
-             can relativize it against CWD for override glob matching: {:?}",
+             can relativize it against the config directory: {:?}",
             diags[0].path
         );
     }

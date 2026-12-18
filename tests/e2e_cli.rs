@@ -680,3 +680,136 @@ fn outdated_typescript_go_package_exits_2_issue_8699() {
             .and(predicate::str::contains("need >= 7.0.0-dev.20260515.1"))),
         );
 }
+
+/// A git repository with every file staged.
+/// Its `comply.toml` disables three rules under `src/gen/**`.
+/// They are native TS, delegated oxlint and native Rust.
+/// `src/gen` and `src/app` hold the same violations.
+#[cfg(unix)]
+fn overrides_fixture() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "comply.toml",
+        "[overrides.\"src/gen/**\"]\ndisable = [\"boolean-naming\", \"no-debugger\", \"rust-no-unwrap\"]\n",
+    );
+    write(
+        "Cargo.toml",
+        "[package]\nname = \"overridden\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let rust = "pub fn first(v: Option<u8>) -> u8 {\n    v.unwrap()\n}\n";
+    write("src/lib.rs", &format!("mod gen;\n{rust}"));
+    write("src/gen/mod.rs", rust);
+    let ts = "export function pick(a: boolean, b: boolean): number {\n  debugger;\n  return a ? (b ? 1 : 2) : 3;\n}\n";
+    write("src/gen/a.ts", ts);
+    write("src/app/b.ts", ts);
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "t"],
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+        &["add", "-A"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .expect("git must be on PATH");
+        assert!(status.success(), "git {args:?}");
+    }
+    dir
+}
+
+/// Runs comply with `args` from `cwd`, returning `(rule, path)` pairs.
+/// The fake oxlint flags `no-debugger` in every `.ts` file.
+/// It reports canonical paths, like the real one.
+#[cfg(unix)]
+fn overrides_scan(cwd: &std::path::Path, args: &[&std::ffi::OsStr]) -> Vec<(String, String)> {
+    let (oxlint_bin, _oxlint_log, _) = path_shim(
+        "oxlint",
+        "[ \"$1\" = --version ] && { echo 'Version: 1.98.0'; exit 0; }\n\
+         sep=''; printf '{\"diagnostics\":['\n\
+         for f in \"$@\"; do case \"$f\" in *.ts)\n\
+           abs=\"$(cd \"$(dirname \"$f\")\" && pwd -P)/$(basename \"$f\")\"\n\
+           printf '%s{\"message\":\"debugger\",\"code\":\"eslint(no-debugger)\",\"filename\":\"%s\",\
+         \"labels\":[{\"span\":{\"line\":2,\"column\":3}}]}' \"$sep\" \"$abs\"; sep=',';;\n\
+         esac; done\n\
+         echo ']}'\n",
+    );
+    let (_cargo_bin, _cargo_log, path) = path_shim(
+        "cargo",
+        "case \" $* \" in *' --version '*) echo 'cargo 1.90.0'; exit 0;; esac\n",
+    );
+    let output = common::comply()
+        .env("PATH", format!("{}:{path}", oxlint_bin.path().display()))
+        .current_dir(cwd)
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    let diagnostics: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stderr)));
+    diagnostics
+        .iter()
+        .map(|d| {
+            let field = |key: &str| d[key].as_str().unwrap().to_owned();
+            (field("ruleId"), field("path"))
+        })
+        .collect()
+}
+
+/// Asserts `rules` fire outside `src/gen` and are silenced inside it.
+/// Ids compare exactly.
+/// The ESM oxlint group reports a raw `eslint(no-debugger)`.
+/// No comply id can disable that raw code.
+#[cfg(unix)]
+fn assert_overrides_honoured(found: &[(String, String)], rules: &[&str]) {
+    for rule in rules {
+        let in_dir = |dir: &str| found.iter().any(|(r, p)| r == rule && p.contains(dir));
+        assert!(!in_dir("gen/"), "{rule} leaked into src/gen: {found:?}");
+        assert!(
+            in_dir("app/") || in_dir("lib.rs"),
+            "{rule} no longer fires outside src/gen: {found:?}"
+        );
+    }
+}
+
+const OVERRIDDEN_RULES: [&str; 3] = ["boolean-naming", "no-debugger", "rust-no-unwrap"];
+
+#[cfg(unix)]
+#[test]
+fn overrides_apply_to_an_absolute_path_scan_from_another_cwd() {
+    let project = overrides_fixture();
+    let elsewhere = TempDir::new().unwrap();
+    let found = overrides_scan(elsewhere.path(), &[project.path().as_os_str()]);
+    assert_overrides_honoured(&found, &OVERRIDDEN_RULES);
+}
+
+#[cfg(unix)]
+#[test]
+fn overrides_apply_to_an_absolute_path_scan_from_the_root() {
+    let project = overrides_fixture();
+    let found = overrides_scan(project.path(), &[project.path().as_os_str()]);
+    assert_overrides_honoured(&found, &OVERRIDDEN_RULES);
+}
+
+#[cfg(unix)]
+#[test]
+fn overrides_apply_to_a_relative_scan_from_a_subdirectory() {
+    let project = overrides_fixture();
+    let found = overrides_scan(&project.path().join("src"), &[".".as_ref()]);
+    assert_overrides_honoured(&found, &OVERRIDDEN_RULES);
+}
+
+#[cfg(unix)]
+#[test]
+fn overrides_apply_to_staged_from_a_subdirectory() {
+    let project = overrides_fixture();
+    let found = overrides_scan(&project.path().join("src"), &["--staged".as_ref()]);
+    assert_overrides_honoured(&found, &OVERRIDDEN_RULES);
+}
