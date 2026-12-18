@@ -2,30 +2,38 @@
 //! as an LSP server on stdio so editors can show diagnostics inline
 //! while the user types.
 //!
-//! Scope (intentional limits):
-//!   - Only the in-process tree-sitter and text rules run. Oxlint and
-//!     clippy are subprocess-based; spawning them on every keystroke
-//!     would freeze the editor. Users still get them on the next
-//!     `comply` CLI run (e.g. on save via an editor task).
-//!   - Diagnostics are recomputed on every `didOpen` / `didChange` /
-//!     `didSave`. There's no incremental parsing yet — comply re-runs
-//!     the rule pass on the full document text. With ~80 rules and
-//!     tree-sitter parsing being microseconds-fast, this is well
-//!     under the editor's perceptual threshold for files up to a
-//!     few thousand lines.
-//!   - Config is loaded once at `initialize` from the workspace root.
-//!     Editing `comply.toml` mid-session does not reload it — restart
-//!     the LSP server. Live config reload is a v2.11 nicety.
+//! Scope:
+//!   - Every in-process rule runs (oxc, tree-sitter and text backends),
+//!     with the CLI's per-file post-passes and `comply-ignore` handling.
+//!     Oxlint, clippy, the type-aware checkers and cross-file rules (they
+//!     need the whole-project import index) do not run in the editor.
+//!   - Edits are debounced: a lint starts once the buffer has been quiet
+//!     for `LINT_DEBOUNCE`, and a result superseded by a newer edit is
+//!     dropped, so the last edit always wins. `didOpen` lints at once.
+//!   - Config is loaded once at `initialize` from the workspace root;
+//!     editing `comply.toml` mid-session needs a server restart. Project
+//!     facts (package.json, tsconfig, frameworks) are re-read on every
+//!     lint, so manifest edits apply on the next lint.
+//!
+//! On save, run `comply --working-tree` from an editor task: it lints the
+//! files with unstaged changes, with whole-project context and every
+//! delegated tool. It only sees `git diff` (unstaged changes to tracked
+//! files): an untracked file is skipped until `git add`, and a staged file
+//! with no further edit is covered by `comply --staged` (pre-commit).
+//! Keep the full `comply` run for CI. `comply <file>` is not a substitute:
+//! project-level rules then see only that file and report false positives.
 //!
 //! Wire format: stdio is the canonical LSP transport. Editors that
 //! prefer TCP can wrap us in `socat` if needed; we don't ship a TCP
 //! mode because every editor we care about supports stdio.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::Duration;
 
 use rustc_hash::FxHashMap;
-use tokio::sync::RwLock;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tower_lsp::jsonrpc::Result as LspResult;
 use tower_lsp::lsp_types::{
     Diagnostic as LspDiagnostic, DiagnosticSeverity, DidChangeTextDocumentParams,
@@ -39,65 +47,193 @@ use crate::config::Config;
 use crate::diagnostic::{Diagnostic as ComplyDiagnostic, Severity};
 use crate::engine::{self, LangDispatch};
 use crate::files::Language;
+use crate::ignore_comments;
+use crate::project::ProjectCtx;
+
+/// Quiet period after the last `didChange` before the buffer is linted.
+const LINT_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// Lints running at once. Caps the blocking threads an editor restoring
+/// many tabs (one `didOpen` each) can start.
+const LINT_CONCURRENCY_MAX: usize = 2;
 
 /// Spin up the LSP server on stdio. Blocks until the editor closes
 /// the channel; called from `main` when the user runs `comply lsp`.
 pub async fn run() {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
-    let (service, socket) = LspService::new(|client| Backend {
-        client,
-        config: RwLock::new(Arc::new(Config::default())),
-        dispatch_cache: RwLock::new(FxHashMap::default()),
-    });
+    let (service, socket) = LspService::new(Backend::new);
     Server::new(stdin, stdout, socket).serve(service).await;
 }
 
-/// Server state shared between LSP request handlers. The Client lets
-/// us push notifications back to the editor (publishDiagnostics, log
-/// messages); the Config is loaded once at `initialize` and held
-/// behind an RwLock so a future "reload config" command can swap it
-/// in without restarting the server.
-///
-/// `dispatch_cache` holds a pre-built `LangDispatch` per language, keyed by
-/// `Language`. Built lazily on first use and invalidated when the config
-/// changes. This avoids rebuilding the full dispatch table and prefilter
-/// finders on every keystroke.
 struct Backend {
+    inner: Arc<Inner>,
+}
+
+/// State shared by the LSP handlers and the lint tasks they spawn.
+struct Inner {
     client: Client,
-    config: RwLock<Arc<Config>>,
-    dispatch_cache: RwLock<FxHashMap<Language, Arc<LangDispatch<'static>>>>,
+    session: RwLock<Arc<Session>>,
+    /// Messages produced during `initialize`, when tower-lsp still drops
+    /// client notifications; sent from `initialized`.
+    startup_log: Mutex<Vec<(MessageType, String)>>,
+    /// Built once per language and set of detected frameworks: the
+    /// framework gate is the only project input of `LangDispatch::build`.
+    dispatch_cache: Mutex<FxHashMap<DispatchKey, Arc<LangDispatch<'static>>>>,
+    docs: Mutex<DocTable>,
+    /// Serializes every publish for a URI. Kept across close and reopen so
+    /// a task of a closed incarnation still orders with the reopened one.
+    uri_locks: Mutex<FxHashMap<Url, Arc<tokio::sync::Mutex<()>>>>,
+    lint_slots: Semaphore,
+    /// Debounce, lint and clear tasks. Each spawn reaps the finished ones,
+    /// so a panic outside the lint's own isolation still reaches stderr.
+    tasks: Mutex<JoinSet<()>>,
+}
+
+type DispatchKey = (Language, Vec<&'static str>);
+
+/// Settings fixed at `initialize`.
+struct Session {
+    config: Config,
+    /// The workspace root the process cwd was moved to. `None` when the
+    /// move failed: paths then stay absolute and no project facts load.
+    anchor: Option<PathBuf>,
+}
+
+/// Latest text of every open document, stamped with a session-wide
+/// generation so a lint task can tell whether its text is still current.
+#[derive(Default)]
+struct DocTable {
+    docs: FxHashMap<Url, DocState>,
+    next_generation: u64,
+}
+
+struct DocState {
+    generation: u64,
+    version: i32,
+    text: Arc<str>,
+}
+
+impl DocTable {
+    /// Store the opened text and return its generation.
+    fn open(&mut self, uri: Url, version: i32, text: String) -> u64 {
+        self.store(uri, version, text)
+    }
+
+    /// Store the changed text and return its generation, or `None` when
+    /// `version` is not newer than the stored one (an out-of-order change).
+    fn change(&mut self, uri: Url, version: i32, text: String) -> Option<u64> {
+        if self.docs.get(&uri).is_some_and(|doc| version <= doc.version) {
+            return None;
+        }
+        Some(self.store(uri, version, text))
+    }
+
+    fn close(&mut self, uri: &Url) {
+        self.docs.remove(uri);
+    }
+
+    fn is_open(&self, uri: &Url) -> bool {
+        self.docs.contains_key(uri)
+    }
+
+    /// The text and version stored under `generation`, if no later edit
+    /// or close replaced them.
+    fn current(&self, uri: &Url, generation: u64) -> Option<(Arc<str>, i32)> {
+        let doc = self.docs.get(uri).filter(|doc| doc.generation == generation)?;
+        Some((Arc::clone(&doc.text), doc.version))
+    }
+
+    fn store(&mut self, uri: Url, version: i32, text: String) -> u64 {
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        self.docs.insert(
+            uri,
+            DocState {
+                generation,
+                version,
+                text: Arc::from(text),
+            },
+        );
+        generation
+    }
+}
+
+impl Backend {
+    fn new(client: Client) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                client,
+                session: RwLock::new(Arc::new(Session {
+                    config: Config::default(),
+                    anchor: None,
+                })),
+                startup_log: Mutex::new(Vec::new()),
+                dispatch_cache: Mutex::new(FxHashMap::default()),
+                docs: Mutex::new(DocTable::default()),
+                uri_locks: Mutex::new(FxHashMap::default()),
+                lint_slots: Semaphore::new(LINT_CONCURRENCY_MAX),
+                tasks: Mutex::new(JoinSet::new()),
+            }),
+        }
+    }
+
+    /// Spawn the lint of `generation` after `delay`. The handlers call it
+    /// right after their synchronous bookkeeping, so generations follow the
+    /// order the editor sent the notifications in.
+    fn schedule_lint(&self, uri: Url, generation: u64, delay: Duration) {
+        let inner = Arc::clone(&self.inner);
+        self.inner.spawn(async move {
+            tokio::time::sleep(delay).await;
+            inner.lint_if_current(uri, generation).await;
+        });
+    }
 }
 
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> LspResult<InitializeResult> {
-        // Resolve the workspace root from the editor's initialize
-        // params and load `comply.toml` from there. We prefer
-        // workspace_folders (modern LSP), fall back to root_uri
-        // (legacy), and finally to the cwd.
-        let anchor = workspace_anchor(&params)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        match Config::load_from(&anchor) {
+        let mut log = Vec::new();
+        let (root, anchor) = match workspace_anchor(&params) {
+            // Lint paths take the CLI's `./rel` shape, which only resolves
+            // against the right files once the cwd is the workspace root.
+            Some(root) => match std::env::set_current_dir(&root) {
+                Ok(()) => (root.clone(), Some(root)),
+                Err(e) => {
+                    log.push((
+                        MessageType::WARNING,
+                        format!(
+                            "comply: cannot enter workspace {} ({e}); paths stay absolute and project facts are not loaded",
+                            root.display()
+                        ),
+                    ));
+                    (root, None)
+                }
+            },
+            None => match std::env::current_dir() {
+                Ok(cwd) => (cwd.clone(), Some(cwd)),
+                Err(_) => (PathBuf::new(), None),
+            },
+        };
+        let config = match Config::load_from(&root) {
             Ok(cfg) => {
-                *self.config.write().await = Arc::new(cfg);
-                self.dispatch_cache.write().await.clear();
-                self.client
-                    .log_message(
-                        MessageType::INFO,
-                        format!("comply: loaded config from {}", anchor.display()),
-                    )
-                    .await;
+                log.push((
+                    MessageType::INFO,
+                    format!("comply: loaded config from {}", root.display()),
+                ));
+                cfg
             }
             Err(e) => {
-                self.client
-                    .log_message(
-                        MessageType::WARNING,
-                        format!("comply: config load failed ({e:#}); using defaults"),
-                    )
-                    .await;
+                log.push((
+                    MessageType::WARNING,
+                    format!("comply: config load failed ({e:#}); using defaults"),
+                ));
+                Config::default()
             }
-        }
+        };
+        *write_lock(&self.inner.session) = Arc::new(Session { config, anchor });
+        lock(&self.inner.dispatch_cache).clear();
+        lock(&self.inner.startup_log).extend(log);
 
         Ok(InitializeResult {
             server_info: Some(ServerInfo {
@@ -105,11 +241,6 @@ impl LanguageServer for Backend {
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
             }),
             capabilities: ServerCapabilities {
-                // We need the full document text on every change so we
-                // can re-lint it. Incremental sync would require us to
-                // maintain a rope and apply diffs, which isn't worth
-                // it for files small enough that a full re-lint is
-                // already sub-millisecond.
                 text_document_sync: Some(TextDocumentSyncCapability::Kind(
                     TextDocumentSyncKind::FULL,
                 )),
@@ -119,7 +250,12 @@ impl LanguageServer for Backend {
     }
 
     async fn initialized(&self, _: InitializedParams) {
-        self.client
+        let startup_log = std::mem::take(&mut *lock(&self.inner.startup_log));
+        for (kind, message) in startup_log {
+            self.inner.client.log_message(kind, message).await;
+        }
+        self.inner
+            .client
             .log_message(MessageType::INFO, "comply LSP server initialized")
             .await;
     }
@@ -129,82 +265,184 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        self.publish_for(&params.text_document.uri, &params.text_document.text)
-            .await;
+        let doc = params.text_document;
+        let generation = lock(&self.inner.docs).open(doc.uri.clone(), doc.version, doc.text);
+        self.schedule_lint(doc.uri, generation, Duration::ZERO);
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        // With FULL sync the editor always sends us the entire new
-        // text in a single `content_changes` entry — pull it out and
-        // re-lint.
-        if let Some(change) = params.content_changes.into_iter().next() {
-            self.publish_for(&params.text_document.uri, &change.text)
-                .await;
+        // FULL sync: each entry is the whole text, the last one is current.
+        let Some(change) = params.content_changes.into_iter().last() else {
+            return;
+        };
+        let doc = params.text_document;
+        let generation = lock(&self.inner.docs).change(doc.uri.clone(), doc.version, change.text);
+        if let Some(generation) = generation {
+            self.schedule_lint(doc.uri, generation, LINT_DEBOUNCE);
         }
     }
 
-    async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        // The save notification carries the post-save text only when
-        // the editor opted in via TextDocumentSaveRegistrationOptions
-        // with `include_text = true`. We don't request that, so the
-        // best we can do here is fall back to the disk read — but the
-        // didChange handler already pushed fresh diagnostics from the
-        // in-memory text, so didSave is essentially a no-op for us.
-        let _ = params;
+    async fn did_save(&self, _: DidSaveTextDocumentParams) {
+        // didChange already linted the saved text from the buffer.
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        // Clear our diagnostics for the closed document so the editor
-        // doesn't keep showing stale squiggles after the buffer is gone.
-        self.client
-            .publish_diagnostics(params.text_document.uri, Vec::new(), None)
-            .await;
+        let uri = params.text_document.uri;
+        lock(&self.inner.docs).close(&uri);
+        let inner = Arc::clone(&self.inner);
+        self.inner.spawn(async move { inner.clear_if_closed(uri).await });
     }
 }
 
-impl Backend {
-    /// Run the in-memory lint pass on `text` and push the resulting
-    /// LSP diagnostics for the document at `uri`. Skips files whose
-    /// extension comply doesn't recognize so we don't pollute the
-    /// editor with empty `publishDiagnostics` for unrelated buffers.
-    ///
-    /// The `LangDispatch` for `language` is built lazily and cached so the
-    /// full dispatch-table construction cost is paid at most once per language
-    /// per session, not on every keystroke.
-    async fn publish_for(&self, uri: &Url, text: &str) {
-        let Some(path) = uri_to_path(uri) else { return };
-        let Some(language) = Language::from_path(&path) else {
+impl Inner {
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = lock(&self.tasks);
+        while let Some(outcome) = tasks.try_join_next() {
+            if let Err(e) = outcome
+                && e.is_panic()
+            {
+                eprintln!("comply lsp: a background task panicked: {e}");
+            }
+        }
+        tasks.spawn(task);
+    }
+
+    fn session(&self) -> Arc<Session> {
+        Arc::clone(&self.session.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn uri_lock(&self, uri: &Url) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(lock(&self.uri_locks).entry(uri.clone()).or_default())
+    }
+
+    /// Lint and publish the text stored under `generation`, unless a later
+    /// edit or a close supersedes it before the publish.
+    async fn lint_if_current(self: Arc<Self>, uri: Url, generation: u64) {
+        if lock(&self.docs).current(&uri, generation).is_none() {
+            return;
+        }
+        let Some(abs) = uri_to_path(&uri) else { return };
+        let Some(language) = Language::from_path(&abs) else {
             return;
         };
-        let cfg = self.config.read().await.clone();
-
-        // Fast path: read-lock lookup (common case after first keystroke).
-        let dispatch = {
-            let cache = self.dispatch_cache.read().await;
-            cache.get(&language).cloned()
+        let uri_lock = self.uri_lock(&uri);
+        let _publish_order = uri_lock.lock().await;
+        let Ok(_slot) = self.lint_slots.acquire().await else {
+            return;
         };
-
-        // Slow path: build and store the dispatch table (first time per language).
-        let dispatch = match dispatch {
-            Some(d) => d,
-            None => {
-                let mut cache = self.dispatch_cache.write().await;
-                // Double-check: another task may have inserted while we waited.
-                cache
-                    .entry(language)
-                    .or_insert_with(|| Arc::new(engine::build_dispatch_for_lsp(language, &cfg)))
-                    .clone()
-            }
+        let Some((text, version)) = lock(&self.docs).current(&uri, generation) else {
+            return;
         };
-
-        let diagnostics =
-            engine::lint_in_memory_with_dispatch(&path, language, text, &cfg, &dispatch, None);
-        let lsp_diagnostics: Vec<LspDiagnostic> =
-            diagnostics.iter().map(comply_to_lsp_diagnostic).collect();
+        let inner = Arc::clone(&self);
+        let lint_file = abs.clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || inner.lint_text(&lint_file, language, &text))
+                .await;
+        let Ok(Some(diagnostics)) = outcome else {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!(
+                        "comply: analysis panicked on {}; diagnostics not updated",
+                        abs.display()
+                    ),
+                )
+                .await;
+            return;
+        };
+        if lock(&self.docs).current(&uri, generation).is_none() {
+            return;
+        }
         self.client
-            .publish_diagnostics(uri.clone(), lsp_diagnostics, None)
+            .publish_diagnostics(uri, diagnostics, Some(version))
             .await;
     }
+
+    /// Lint `text` as the file at `abs` sees it in a CLI run from the
+    /// workspace root. `None` means the analysis panicked.
+    fn lint_text(&self, abs: &Path, language: Language, text: &str) -> Option<Vec<LspDiagnostic>> {
+        #[cfg(test)]
+        assert!(!text.contains(tests::PANIC_MARKER), "test-induced lint panic");
+        let session = self.session();
+        let relative = workspace_relative(abs, session.anchor.as_deref());
+        // Project facts belong to the anchor: a file outside it (another
+        // root, another repo) keeps the empty context, as before.
+        let project = match relative {
+            Some(_) => {
+                ProjectCtx::load_root(ProjectCtx::detect_root_from(Path::new(".")), &session.config)
+            }
+            None => ProjectCtx::empty(),
+        };
+        let path = relative.unwrap_or_else(|| abs.to_path_buf());
+        let dispatch = self.dispatch_for(language, &session.config, &project);
+        let diagnostics = engine::lint_in_memory_with_dispatch(
+            &path,
+            language,
+            text,
+            &session.config,
+            &dispatch,
+            Some(&project),
+        )?;
+        let diagnostics = if ignore_comments::has_suppression_marker(text) {
+            ignore_comments::apply_suppressions(diagnostics, &path, text)
+        } else {
+            diagnostics
+        };
+        Some(diagnostics.iter().map(comply_to_lsp_diagnostic).collect())
+    }
+
+    fn dispatch_for(
+        &self,
+        language: Language,
+        config: &Config,
+        project: &ProjectCtx,
+    ) -> Arc<LangDispatch<'static>> {
+        let frameworks = project
+            .detected_frameworks
+            .iter()
+            .map(|f| -> &'static str { &f.name })
+            .collect();
+        Arc::clone(
+            lock(&self.dispatch_cache)
+                .entry((language, frameworks))
+                .or_insert_with(|| {
+                    Arc::new(engine::build_dispatch_for_lsp(language, config, project))
+                }),
+        )
+    }
+
+    /// Clear the diagnostics of a closed document. Waits out a lint that
+    /// already passed its last check, and skips the clear when the editor
+    /// reopened the document meanwhile (its own lint publishes next).
+    async fn clear_if_closed(self: Arc<Self>, uri: Url) {
+        let uri_lock = self.uri_lock(&uri);
+        let _publish_order = uri_lock.lock().await;
+        if lock(&self.docs).is_open(&uri) {
+            return;
+        }
+        self.client.publish_diagnostics(uri, Vec::new(), None).await;
+    }
+}
+
+/// The `./rel` path the CLI walker would give `abs` when run from
+/// `anchor`, or `None` when `abs` lies outside it. With that path,
+/// `[overrides]` globs match against the workspace root and path
+/// heuristics see only project-relative segments.
+///
+/// The match is textual: an editor spelling the workspace and the
+/// document through different symlinks (`/tmp` vs `/private/tmp`) gets
+/// `None`, the outside-the-anchor behaviour.
+fn workspace_relative(abs: &Path, anchor: Option<&Path>) -> Option<PathBuf> {
+    let rel = abs.strip_prefix(anchor?).ok()?;
+    Some(Path::new(".").join(rel))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_lock<T>(rw: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Pull the workspace root out of the LSP `initialize` params,
@@ -265,45 +503,4 @@ fn comply_to_lsp_diagnostic(d: &ComplyDiagnostic) -> LspDiagnostic {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn comply_diag_maps_to_one_indexed_lsp_position() {
-        let d = ComplyDiagnostic {
-            path: std::sync::Arc::from(std::path::Path::new("/tmp/x.ts")),
-            line: 10,
-            column: 5,
-            rule_id: "no-throw".into(),
-            message: "uses throw".into(),
-            severity: Severity::Error,
-            span: None,
-        };
-        let lsp = comply_to_lsp_diagnostic(&d);
-        assert_eq!(lsp.range.start.line, 9);
-        assert_eq!(lsp.range.start.character, 4);
-        assert_eq!(lsp.severity, Some(DiagnosticSeverity::ERROR));
-    }
-
-    #[test]
-    fn line_zero_does_not_underflow() {
-        let d = ComplyDiagnostic {
-            path: std::sync::Arc::from(std::path::Path::new("/tmp/x.ts")),
-            line: 0,
-            column: 0,
-            rule_id: "x".into(),
-            message: "y".into(),
-            severity: Severity::Error,
-            span: None,
-        };
-        let lsp = comply_to_lsp_diagnostic(&d);
-        assert_eq!(lsp.range.start.line, 0);
-        assert_eq!(lsp.range.start.character, 0);
-    }
-
-    #[test]
-    fn non_file_scheme_returns_none() {
-        let url = Url::parse("untitled:Untitled-1").unwrap();
-        assert!(uri_to_path(&url).is_none());
-    }
-}
+mod tests;

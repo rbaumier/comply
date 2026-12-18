@@ -140,9 +140,9 @@ pub enum Command {
     },
     /// Run as a Language Server Protocol server on stdio. Editors
     /// connect to this to display comply diagnostics inline as the
-    /// user types. Skips oxlint and clippy (subprocess overhead is
-    /// too high for per-keystroke linting); the in-process tree-sitter
-    /// rules still fire.
+    /// user types. Runs every in-process rule once typing pauses;
+    /// oxlint, clippy, the type-aware checkers and cross-file rules
+    /// stay with the CLI (`comply --working-tree` on save).
     Lsp,
 }
 

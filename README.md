@@ -254,7 +254,9 @@ comply also honors the inline ESLint directives your project already wrote, for 
 
 ## Editor integration
 
-comply ships a Language Server. Point your editor at `comply lsp` (stdio transport) to get diagnostics inline as you type. The LSP path skips the oxlint/clippy subprocesses for responsiveness and runs the in-process tree-sitter rules only.
+comply ships a Language Server. Point your editor at `comply lsp` (stdio transport) to get diagnostics inline as you type. It runs every in-process rule (oxc, tree-sitter and text) with your `comply.toml` and `comply-ignore` comments, and lints a buffer once you pause typing for 200 ms. Oxlint, clippy, the type-aware checkers and cross-file rules do not run in the editor.
+
+For the rest, run `comply --working-tree` on save from an editor task: it lints the files with unstaged changes, with whole-project context, for a fraction of a full run. It reads `git diff`, so an untracked file is skipped until `git add`, and a staged file with no further edit is covered by `comply --staged` (the pre-commit hook). Keep the full `comply` run for CI. Avoid `comply <file>` on save: project-level rules then see only that file.
 
 ## Status & feedback
 

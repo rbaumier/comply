@@ -3471,19 +3471,45 @@ impl ProjectCtx {
     /// ancestor. A pure function of the file list, so a backend can start
     /// before the project loads.
     pub(crate) fn detect_root(files: &[&SourceFile]) -> Option<PathBuf> {
-        let start = common_ancestor(files)?;
-        if let Some(dir) = walk_up_finding(&start, "package.json") {
+        Self::detect_root_from(&common_ancestor(files)?)
+    }
+
+    /// The nearest directory holding a `package.json`, else a `.git`, at or
+    /// above `start`, else `start` itself. A relative `start` never climbs
+    /// above the cwd: `Path::new(".").parent()` is `""`, whose parent is
+    /// `None`.
+    pub(crate) fn detect_root_from(start: &Path) -> Option<PathBuf> {
+        if let Some(dir) = walk_up_finding(start, "package.json") {
             return Some(dir);
         }
-        if let Some(dir) = walk_up_finding(&start, ".git") {
+        if let Some(dir) = walk_up_finding(start, ".git") {
             return Some(dir);
         }
-        Some(start)
+        Some(start.to_path_buf())
     }
 
     /// `load` with an import index already built from `files`.
     pub fn load_with_index(files: &[&SourceFile], config: &Config, index: ImportIndex) -> Self {
-        let root = Self::detect_root(files);
+        let ctx = Self::load_root(Self::detect_root(files), config);
+
+        // Eager cross-file index. Building here (instead of lazily on first
+        // access) means the cost is paid once in the main thread before rule
+        // dispatch fans out across rayon workers — rules see an already-built
+        // `ImportIndex` and never contend on `OnceLock::get_or_init`.
+        let _ = ctx.import_index.set(index);
+
+        // Cross-file Kubernetes index. Same eager-build rationale as
+        // `import_index`: pay the cost once before rule dispatch fans
+        // out so consumers never contend on `OnceLock::get_or_init`.
+        let k8s_idx = K8sIndex::build(files);
+        let _ = ctx.k8s_index.set(k8s_idx);
+        ctx
+    }
+
+    /// The root-level project facts (package.json, tsconfig, frameworks,
+    /// workspace roots) read from `root`, without any cross-file index. The
+    /// LSP builds one per lint so an edited manifest is seen on the next lint.
+    pub fn load_root(root: Option<PathBuf>, config: &Config) -> Self {
         let pkg = root
             .as_ref()
             .and_then(|r| load_manifest_at(r, "package.json", PackageJson::parse))
@@ -3524,18 +3550,6 @@ impl ProjectCtx {
                 .unwrap()
                 .insert(r.clone(), Arc::clone(t));
         }
-
-        // Eager cross-file index. Building here (instead of lazily on first
-        // access) means the cost is paid once in the main thread before rule
-        // dispatch fans out across rayon workers — rules see an already-built
-        // `ImportIndex` and never contend on `OnceLock::get_or_init`.
-        let _ = ctx.import_index.set(index);
-
-        // Cross-file Kubernetes index. Same eager-build rationale as
-        // `import_index`: pay the cost once before rule dispatch fans
-        // out so consumers never contend on `OnceLock::get_or_init`.
-        let k8s_idx = K8sIndex::build(files);
-        let _ = ctx.k8s_index.set(k8s_idx);
         ctx
     }
 
@@ -11962,5 +11976,27 @@ model Envelope {
 
         assert_eq!(root.as_deref(), Some(app.as_path()));
         assert_eq!(root, ProjectCtx::load(&refs, &Config::default()).project_root);
+    }
+
+    /// The LSP derives its root with `detect_root_from` on the workspace
+    /// directory: it must match what the CLI derives from the files under it.
+    #[test]
+    fn detect_root_from_matches_detect_root() {
+        use crate::files::Language;
+        let dir = TempDir::new().unwrap();
+        let tmp = dir.path();
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("package.json"), r#"{"name":"w"}"#).unwrap();
+        let sources: Vec<SourceFile> = ["src/a.ts", "b.ts"]
+            .into_iter()
+            .map(|rel| SourceFile {
+                path: tmp.join(rel),
+                language: Language::TypeScript,
+            })
+            .collect();
+        let refs: Vec<&SourceFile> = sources.iter().collect();
+
+        assert_eq!(ProjectCtx::detect_root_from(tmp), ProjectCtx::detect_root(&refs));
+        assert_eq!(ProjectCtx::detect_root_from(tmp).as_deref(), Some(tmp));
     }
 }
