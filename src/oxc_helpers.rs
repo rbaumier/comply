@@ -1221,6 +1221,10 @@ pub fn is_worker_script<'a>(source: &str, semantic: &'a Semantic<'a>) -> bool {
 pub fn source_type_for_path(path: &Path) -> SourceType {
     match path.extension().and_then(|e| e.to_str()) {
         Some("ts") => SourceType::ts(),
+        // `.mts`/`.cts` are TypeScript: the tsx fallback would make a generic
+        // arrow `<T>(x: T) => x` a fatal parse error.
+        Some("mts") => SourceType::mjs().with_typescript(true),
+        Some("cts") => SourceType::cjs().with_typescript(true),
         Some("tsx") => SourceType::tsx(),
         Some("mjs") => SourceType::mjs(),
         Some("cjs") => SourceType::cjs(),
@@ -9609,6 +9613,31 @@ fn member_key_name<'a>(key: &'a oxc_ast::ast::PropertyKey<'a>) -> Option<&'a str
 #[cfg(test)]
 mod oxc_helpers_tests {
     use super::{byte_offset_to_line_col, mask_comments, reset_file_caches, source_contains};
+
+    /// `.mts`/`.cts` parse as TypeScript: a generic arrow and an angle-bracket
+    /// assertion, both fatal in TSX mode, parse with no error.
+    #[test]
+    fn module_typescript_extensions_parse_generic_arrows() {
+        let src = "export const id = <T>(x: T): T => x;\nexport const n = <number>id(1);\n";
+        for name in ["m.mts", "m.cts"] {
+            let source_type = super::source_type_for_path(std::path::Path::new(name));
+            let allocator = oxc_allocator::Allocator::default();
+            let ret = oxc_parser::Parser::new(&allocator, src, source_type).parse();
+            assert!(ret.errors.is_empty() && !ret.panicked, "{name}: {:?}", ret.errors);
+            assert_eq!(ret.program.body.len(), 2, "{name}");
+        }
+    }
+
+    /// An oxc rule still fires through the engine after a generic arrow in a
+    /// `.mts` file.
+    #[test]
+    fn oxc_rule_fires_after_generic_arrow_in_mts() {
+        let src = "export const id = <T>(x: T): T => x;\n\
+                   export function g() {\n  try {\n    id(1);\n  } catch {}\n}\n";
+        let diagnostics =
+            crate::rules::test_helpers::engine_diagnostics_of("no-empty-catch", src, "src/m.mts");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
 
     /// Reference O(byte_offset) scan that `byte_offset_to_line_col` must agree
     /// with for every offset.
