@@ -38,6 +38,12 @@ impl AstCheck for Check {
         Some(KINDS)
     }
 
+    /// A finding needs the inner callee text to equal `z.string` or
+    /// `z.number`, so a file without either cannot produce one.
+    fn prefilter(&self) -> Option<&'static [&'static str]> {
+        Some(&["z.string", "z.number"])
+    }
+
     fn visit_node(
         &self,
         node: tree_sitter::Node,
@@ -45,17 +51,6 @@ impl AstCheck for Check {
         _state: Option<&mut dyn std::any::Any>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        // Top-level format helpers (`z.email()` etc.) only exist in zod v4.
-        // Skip zod's own backward-compat sources, where the chained API is the
-        // one being maintained, not a consumer choosing an inferior form.
-        if path_has_v3_segment(ctx.path) || is_zod_classic_compat_source(ctx) {
-            return;
-        }
-        // Only fire when the nearest package.json proves zod resolves to v4+.
-        if !zod_is_v4_or_later(ctx) {
-            return;
-        }
-
         let source_bytes = ctx.source.as_bytes();
         let Some(function) = node.child_by_field_name("function") else {
             return;
@@ -72,11 +67,30 @@ impl AstCheck for Check {
         let Ok(method_name) = property.utf8_text(source_bytes) else {
             return;
         };
+        let string_replacement = STRING_CHAIN_METHODS
+            .iter()
+            .find(|(m, _)| *m == method_name)
+            .map(|(_, replacement)| *replacement)
+            .filter(|_| is_z_string_call(object, source_bytes));
+        let is_number_int = method_name == "int" && is_z_number_call(object, source_bytes);
+        if string_replacement.is_none() && !is_number_int {
+            return;
+        }
+        // The file gates below are per-file constants; they run after the
+        // syntactic match so a call that cannot match never pays for them.
+        // Top-level format helpers (`z.email()` etc.) only exist in zod v4.
+        // Skip zod's own backward-compat sources, where the chained API is the
+        // one being maintained, not a consumer choosing an inferior form.
+        if path_has_v3_segment(ctx.path) || is_zod_classic_compat_source(ctx) {
+            return;
+        }
+        // Only fire when the nearest package.json proves zod resolves to v4+.
+        if !zod_is_v4_or_later(ctx) {
+            return;
+        }
 
         // Check z.string().<method>()
-        if let Some((_, replacement)) = STRING_CHAIN_METHODS.iter().find(|(m, _)| *m == method_name)
-            && is_z_string_call(object, source_bytes)
-        {
+        if let Some(replacement) = string_replacement {
             let pos = node.start_position();
             diagnostics.push(Diagnostic {
                 path: std::sync::Arc::clone(&ctx.path_arc),
@@ -93,7 +107,7 @@ impl AstCheck for Check {
             });
         }
         // Check z.number().int()
-        if method_name == "int" && is_z_number_call(object, source_bytes) {
+        if is_number_int {
             let pos = node.start_position();
             diagnostics.push(Diagnostic {
                 path: std::sync::Arc::clone(&ctx.path_arc),
@@ -363,5 +377,33 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    /// Lint `source` through the engine at `app.ts` of a temp project whose
+    /// manifest declares `zod` at `zod_range`.
+    fn engine_run_with_zod(zod_range: &str, source: &str) -> Vec<Diagnostic> {
+        let dir = TempDir::new().unwrap();
+        let pkg = format!(
+            r#"{{"name":"app","version":"1.0.0","dependencies":{{"zod":"{zod_range}"}}}}"#
+        );
+        fs::write(dir.path().join("package.json"), pkg).unwrap();
+        crate::rules::test_helpers::engine_diagnostics_of(
+            super::super::META.id,
+            source,
+            dir.path().join("app.ts"),
+        )
+    }
+
+    #[test]
+    fn fires_through_the_engine_on_v4() {
+        let src = "const a = z.string().email();\nconst b = z.number().int();\n";
+        assert_eq!(engine_run_with_zod("^4.0.0", src).len(), 2);
+    }
+
+    #[test]
+    fn engine_stays_silent_on_v3_for_every_call() {
+        let src = "const a = z.string().email();\nconst b = z.number().int();\n\
+                   const c = z.string().url().min(1);\nconst d = z.object({ e: z.string().uuid() });\n";
+        assert!(engine_run_with_zod("^3.22.0", src).is_empty());
     }
 }

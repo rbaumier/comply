@@ -121,7 +121,7 @@ fn goto_next(cursor: &mut tree_sitter::TreeCursor, root_id: usize) -> bool {
     }
 }
 
-crate::ast_check! { on ["pair"] => |node, source, ctx, diagnostics|
+crate::ast_check! { on ["pair"] prefilter = ["queryFn"] => |node, source, ctx, diagnostics|
     // Key must be queryFn.
     let Some(key_node) = node.child_by_field_name("key") else { return; };
     let Ok(key_text) = key_node.utf8_text(source) else { return; };
@@ -585,5 +585,15 @@ mod tests {
             "useQuery({ queryKey: ['user', { id: userId }], queryFn: () => fetchUser(userId) });",
         );
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn fires_through_the_engine_with_the_prefilter_active() {
+        let diagnostics = crate::rules::test_helpers::engine_diagnostics_of(
+            super::super::META.id,
+            "useQuery({ queryKey: ['user'], queryFn: () => fetchUser(userId) });\n",
+            "src/hooks.ts",
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     }
 }

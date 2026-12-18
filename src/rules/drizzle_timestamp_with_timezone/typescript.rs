@@ -46,6 +46,11 @@ impl AstCheck for Check {
         Some(&["call_expression"])
     }
 
+    /// A finding needs the callee text to equal `timestamp`.
+    fn prefilter(&self) -> Option<&'static [&'static str]> {
+        Some(&["timestamp"])
+    }
+
     fn visit_node(
         &self,
         node: tree_sitter::Node,
@@ -184,5 +189,15 @@ mod tests {
             });
         "#;
         assert!(run_on(src).is_empty(), "{:?}", run_on(src));
+    }
+
+    #[test]
+    fn fires_through_the_engine_with_the_prefilter_active() {
+        let diagnostics = crate::rules::test_helpers::engine_diagnostics_of(
+            super::super::META.id,
+            "export const users = pgTable('users', { at: timestamp('at') });\n",
+            "src/schema.ts",
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     }
 }

@@ -169,20 +169,11 @@ mod tests {
 
     #[test]
     fn fires_through_the_engine_with_the_prefilter_active() {
-        let mut project = crate::project::ProjectCtx::empty();
-        project.detected_frameworks = crate::frameworks::all();
-        let diagnostics = crate::engine::lint_in_memory(
-            std::path::Path::new("src/hooks.ts"),
-            crate::files::Language::TypeScript,
+        let diagnostics = crate::rules::test_helpers::engine_diagnostics_of(
+            super::super::META.id,
             "useSuspenseInfiniteQuery({ cacheTime: 1 });\n",
-            crate::config::default_static_config(),
-            Some(&project),
+            "src/hooks.ts",
         );
-        assert!(
-            diagnostics
-                .iter()
-                .any(|d| d.rule_id.as_ref() == "tanstack-query-no-deprecated-props"),
-            "expected `cacheTime` to be flagged, got: {diagnostics:?}",
-        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     }
 }

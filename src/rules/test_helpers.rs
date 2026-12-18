@@ -330,6 +330,29 @@ pub fn run_rule_by_id(id: &str, src: &str, path: impl AsRef<Path>) -> Vec<Diagno
     }
 }
 
+/// Lint `source` at `path` through the production engine (prefilters,
+/// framework gating, backend dispatch) on a project that reports every
+/// framework as present, and keep the diagnostics of rule `id`. The language
+/// comes from the path. `nearest_package_json` still reads disk, so a path
+/// inside a temp project picks up that project's manifest.
+#[must_use]
+pub fn engine_diagnostics_of(id: &str, source: &str, path: impl AsRef<Path>) -> Vec<Diagnostic> {
+    let path = path.as_ref();
+    let language = Language::from_path(path).unwrap_or(Language::TypeScript);
+    let mut project = ProjectCtx::empty();
+    project.detected_frameworks = crate::frameworks::all();
+    crate::engine::lint_in_memory(
+        path,
+        language,
+        source,
+        crate::config::default_static_config(),
+        Some(&project),
+    )
+    .into_iter()
+    .filter(|d| d.rule_id == id)
+    .collect()
+}
+
 // ── Retained utility helpers ───────────────────────────────────────────
 
 /// Build a temporary K8s project from in-memory YAML fixtures.

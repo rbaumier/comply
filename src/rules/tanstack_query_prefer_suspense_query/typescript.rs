@@ -26,7 +26,7 @@ use crate::diagnostic::{Diagnostic, Severity};
 
 const PENDING_FLAGS: &[&str] = &["isPending", "isLoading"];
 
-crate::ast_check! { on ["variable_declarator"] => |node, source, ctx, diagnostics|
+crate::ast_check! { on ["variable_declarator"] prefilter = ["useQuery"] => |node, source, ctx, diagnostics|
     // Anchor on the variable_declarator `<pattern> = useQuery(…)`.
     let Some(value) = node.child_by_field_name("value") else { return; };
     if value.kind() != "call_expression" { return; }
@@ -397,5 +397,16 @@ mod tests {
             }",
         );
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn fires_through_the_engine_with_the_prefilter_active() {
+        let diagnostics = crate::rules::test_helpers::engine_diagnostics_of(
+            super::super::META.id,
+            "function C() {\n  const q = useQuery({ queryKey: ['x'], queryFn: f });\n  \
+             if (q.isPending) return null;\n  return q.data;\n}\n",
+            "src/c.ts",
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     }
 }
