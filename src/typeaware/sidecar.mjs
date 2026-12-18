@@ -7,12 +7,15 @@
 // rules against them, and writes a single JSON response on stdout.
 //
 // Request:  { "groups": Group[], "references": { [config: string]: string[] },
-//             "rules": string[],
+//             "rules": string[], "report"?: string[],
 //             "config"?: { [ruleId: string]: { [key: string]: number } } }
 //   Group:  { "config": string | null, "files": string[] } — the files whose
 //           nearest tsconfig.json is `config` (null: none above them).
 //   references: the project references of every config reachable from a
 //           group's config, as config file paths.
+//   report: when present, the only files diagnostics are reported on. The
+//           other files are read only for the types `no-duplicate-type-definition`
+//           compares the report files' types against.
 // Response: { "diagnostics": Diag[], "error"?: string }
 //   Diag:   { "file": string, "line": number, "column": number,
 //             "rule": string, "message": string }
@@ -45,7 +48,7 @@ async function readStdin() {
 }
 
 const req = JSON.parse(await readStdin());
-const { groups = [], references = {}, rules = [], config = {} } = req;
+const { groups = [], references = {}, rules = [], config = {}, report } = req;
 const enabled = new Set(rules);
 
 // Resolve the typescript-go API from the project's node_modules, near each
@@ -296,20 +299,29 @@ function ruleRedundantNullishCoalescing(sourceFile, checker, text, lineStarts, f
 // doesn't run, consistent with the sidecar never crashing the linter run.
 const MIN_DUP_PROPERTIES = config["no-duplicate-type-definition"]?.min_properties;
 
-function structuralFingerprint(checker, type) {
+/** `{ nameKey, fingerprint }` of an object type with enough properties.
+ *  Both encode their sorted parts as JSON, so a property name holding `:` or
+ *  `;` cannot make two different shapes collide. An equal fingerprint implies
+ *  an equal name key, so when `nameKeys` is given, a type whose names are
+ *  not among them cannot join a group and is dropped before any
+ *  `typeToString` call. */
+function structuralFingerprint(checker, type, nameKeys) {
   if (!Number.isInteger(MIN_DUP_PROPERTIES)) return null;
   const props = checker.getPropertiesOfType(type) || [];
   if (props.length < MIN_DUP_PROPERTIES) return null;
+  const nameKey = JSON.stringify(props.map((p) => p.name).sort());
+  if (nameKeys && !nameKeys.has(nameKey)) return null;
   const parts = props.map((p) => {
     const t = checker.getTypeOfSymbol(p);
-    return `${p.name}:${t ? checker.typeToString(t) : "?"}`;
+    return JSON.stringify([p.name, t ? checker.typeToString(t) : "?"]);
   });
   parts.sort();
-  return parts.join(";");
+  return { nameKey, fingerprint: parts.join(",") };
 }
 
-/** Collect duplicate-type candidates from one file into `acc`. */
-function collectDuplicateTypeCandidates(sourceFile, checker, text, lineStarts, file, acc) {
+/** Collect duplicate-type candidates from one file into `acc`, keeping only
+ *  name sets among `nameKeys` when given. */
+function collectDuplicateTypeCandidates(sourceFile, checker, text, lineStarts, file, acc, nameKeys) {
   const slice = (n) => text.slice(getTokenPosOfNode(n, sourceFile), n.end);
   walk(sourceFile, (node) => {
     // Only object shapes: an interface, or a `type X = { … }` type literal.
@@ -321,11 +333,11 @@ function collectDuplicateTypeCandidates(sourceFile, checker, text, lineStarts, f
     const sym = checker.getSymbolAtLocation(node.name);
     if (!sym) return;
     const type = checker.getDeclaredTypeOfSymbol(sym);
-    const fingerprint = type ? structuralFingerprint(checker, type) : null;
-    if (!fingerprint) return;
+    const shape = type ? structuralFingerprint(checker, type, nameKeys) : null;
+    if (!shape) return;
     const start = getTokenPosOfNode(node.name, sourceFile);
     const { line, column } = lineColAt(lineStarts, start);
-    acc.push({ file, name: slice(node.name), line, column, fingerprint });
+    acc.push({ file, name: slice(node.name), line, column, ...shape });
   });
 }
 
@@ -347,6 +359,7 @@ function emitDuplicateTypeDiagnostics(candidates) {
     // flagged, since there extraction is the right fix.
     if (members.every((m) => isTestSpecFile(m.file))) continue;
     for (const m of members) {
+      if (!isReported(m.file)) continue;
       const others = members
         .filter((o) => o !== m)
         .map((o) => `\`${o.name}\``)
@@ -605,43 +618,67 @@ function routeToOpenProgram(file) {
   return null;
 }
 
-function analyze(file, project, sourceFile) {
-  const checker = project.checker;
+/** Run `check(sourceFile, checker, text, lineStarts)` on `file`. */
+function withSource(file, project, sourceFile, check) {
   let text;
   try {
     text = fs.readFileSync(file, "utf8");
   } catch {
     return;
   }
-  const lineStarts = computeLineStarts(text);
-
-  if (enabled.has("no-redundant-nullish-coalescing-null")) {
-    ruleRedundantNullishCoalescing(sourceFile, checker, text, lineStarts, file);
-  }
-  if (enabled.has("no-duplicate-type-definition")) {
-    collectDuplicateTypeCandidates(sourceFile, checker, text, lineStarts, file, duplicateCandidates);
-  }
-  if (enabled.has("ts-no-in-operator")) {
-    ruleNoInOperator(sourceFile, checker, text, lineStarts, file);
-  }
-  if (enabled.has("ts-no-typeof-operator")) {
-    ruleNoTypeofOperator(sourceFile, checker, text, lineStarts, file);
-  }
+  check(sourceFile, project.checker, text, computeLineStarts(text));
 }
 
-// Step 4 runs once every file went through steps 1-3, when the most programs
-// are open. A file no config lists and no open program imports is skipped.
-const unrouted = [];
-for (const group of groups) {
-  for (const file of group.files) {
+/** Every enabled rule on a reported file. */
+function analyze(file, project, sourceFile) {
+  withSource(file, project, sourceFile, (sourceFile, checker, text, lineStarts) => {
+    if (enabled.has("no-redundant-nullish-coalescing-null")) {
+      ruleRedundantNullishCoalescing(sourceFile, checker, text, lineStarts, file);
+    }
+    if (enabled.has("no-duplicate-type-definition")) {
+      collectDuplicateTypeCandidates(sourceFile, checker, text, lineStarts, file, duplicateCandidates);
+    }
+    if (enabled.has("ts-no-in-operator")) {
+      ruleNoInOperator(sourceFile, checker, text, lineStarts, file);
+    }
+    if (enabled.has("ts-no-typeof-operator")) {
+      ruleNoTypeofOperator(sourceFile, checker, text, lineStarts, file);
+    }
+  });
+}
+
+/** Route every file of `files` (`[file, group]` pairs), then the unrouted
+ *  ones to an open program (step 4, when the most programs are open), and
+ *  run `check` on each. A file no config lists and no open program imports
+ *  is skipped. */
+function routeAll(files, check) {
+  const unrouted = [];
+  for (const [file, group] of files) {
     const hit = route(file, group);
-    if (hit) analyze(file, ...hit);
+    if (hit) check(file, ...hit);
     else unrouted.push(file);
   }
+  for (const file of unrouted) {
+    const hit = routeToOpenProgram(file);
+    if (hit) check(file, ...hit);
+  }
 }
-for (const file of unrouted) {
-  const hit = routeToOpenProgram(file);
-  if (hit) analyze(file, ...hit);
+
+const reportSet = report ? new Set(report) : null;
+const isReported = (file) => !reportSet || reportSet.has(file);
+const allFiles = groups.flatMap((group) => group.files.map((file) => [file, group]));
+routeAll(allFiles.filter(([file]) => isReported(file)), analyze);
+
+// The other files only matter as types a reported type may copy, and only
+// when a reported file declared a candidate.
+const others = allFiles.filter(([file]) => !isReported(file));
+if (enabled.has("no-duplicate-type-definition") && duplicateCandidates.length > 0 && others.length > 0) {
+  const nameKeys = new Set(duplicateCandidates.map((c) => c.nameKey));
+  routeAll(others, (file, project, sourceFile) =>
+    withSource(file, project, sourceFile, (sourceFile, checker, text, lineStarts) =>
+      collectDuplicateTypeCandidates(sourceFile, checker, text, lineStarts, file, duplicateCandidates, nameKeys),
+    ),
+  );
 }
 
 if (enabled.has("no-duplicate-type-definition")) {

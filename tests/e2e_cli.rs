@@ -924,8 +924,10 @@ fn a_user_gogc_reaches_tsgolint_unchanged() {
 /// Installs a fake typescript-go API in `project` and returns its call log.
 ///
 /// A config lists its `files` and reaches its `imports` too (both relative to
-/// the config). The log records `parse <config>`, `open <config>`,
-/// `default <file>` and, for each file a program returns, `source <file>`.
+/// the config). A file mentioning `interface` declares one interface whose
+/// properties are its `name: type` pairs. The log records `parse <config>`,
+/// `open <config>`, `default <file>`, `source <file>` for each file a program
+/// returns, and `type <file>` for each property type printed.
 #[cfg(unix)]
 fn fake_typescript_go_api(project: &std::path::Path) -> std::path::PathBuf {
     let package = project.join("node_modules/typescript");
@@ -939,7 +941,9 @@ fn fake_typescript_go_api(project: &std::path::Path) -> std::path::PathBuf {
     .unwrap();
     std::fs::write(
         package.join("ast.js"),
-        "export const SyntaxKind = new Proxy({}, { get: () => -2 });\n\
+        "export const SyntaxKind = new Proxy({}, {\n\
+           get: (_, kind) => (kind === 'InterfaceDeclaration' ? 1 : -2),\n\
+         });\n\
          export const computeLineStarts = () => [0];\n\
          export const getTokenPosOfNode = () => 0;\n",
     )
@@ -951,7 +955,24 @@ fn fake_typescript_go_api(project: &std::path::Path) -> std::path::PathBuf {
              import path from 'node:path';\n\
              const log = (line) => fs.appendFileSync({log:?}, line + '\\n');\n\
              export const TypeFlags = new Proxy({{}}, {{ get: () => 0 }});\n\
-             const sourceFile = {{ kind: -1, forEachChild() {{}} }};\n\
+             function sourceFile(file) {{\n\
+               const text = fs.readFileSync(file, 'utf8');\n\
+               const props = [...text.matchAll(/(\\w+): (\\w+)/g)].map(([, name, type]) => ({{ name, type, file }}));\n\
+               const declaration = {{ kind: 1, name: {{ props, end: 0 }}, end: 0, forEachChild() {{}} }};\n\
+               const forEachChild = (visit) => text.includes('interface') && visit(declaration);\n\
+               return {{ kind: -1, end: text.length, forEachChild }};\n\
+             }}\n\
+             const checker = {{\n\
+               getSymbolAtLocation: (name) => name.props && {{ props: name.props }},\n\
+               getDeclaredTypeOfSymbol: (symbol) => symbol,\n\
+               getPropertiesOfType: (type) => type.props,\n\
+               getTypeOfSymbol: (prop) => prop,\n\
+               typeToString(prop) {{\n\
+                 log('type ' + prop.file);\n\
+                 return prop.type;\n\
+               }},\n\
+               getTypeAtLocation: () => ({{ flags: 0 }}),\n\
+             }};\n\
              function read(config) {{\n\
                const json = JSON.parse(fs.readFileSync(config, 'utf8'));\n\
                const resolve = (list) => (list ?? []).map((f) => path.join(path.dirname(config), f));\n\
@@ -963,9 +984,9 @@ fn fake_typescript_go_api(project: &std::path::Path) -> std::path::PathBuf {
                const getSourceFile = (file) => {{\n\
                  if (!reached.has(file)) return undefined;\n\
                  log('source ' + file);\n\
-                 return sourceFile;\n\
+                 return sourceFile(file);\n\
                }};\n\
-               return {{ configFileName: config, program: {{ getSourceFile }}, checker: {{}} }};\n\
+               return {{ configFileName: config, program: {{ getSourceFile }}, checker }};\n\
              }}\n\
              const opened = [];\n\
              export class API {{\n\
@@ -1149,6 +1170,92 @@ fn sidecar_opens_only_the_changed_package_in_a_range() {
 
     assert_eq!(project.calls("open"), ["packages/a/tsconfig.json"]);
     assert_eq!(project.calls("source"), ["packages/a/src/a.ts"]);
+}
+
+/// A git project whose last commit holds `src/user.ts` (a four-property
+/// interface), `src/helpers.ts` (no type) and `committed`, with `staged`
+/// then staged.
+#[cfg(unix)]
+fn project_staging(committed: &[(&str, &str)], staged: &[(&str, &str)]) -> FakeTypeAwareProject {
+    let project = FakeTypeAwareProject::new(&[
+        (".gitignore", "node_modules/\ntypescript-go.log\n"),
+        ("tsconfig.json", r#"{"files":["src/user.ts","src/helpers.ts","src/person.ts",
+            "src/renamed.ts","src/retyped.ts","src/util.ts"]}"#),
+        (
+            "src/user.ts",
+            "export interface User { id: number; name: string; email: string; age: number }\n",
+        ),
+        ("src/helpers.ts", ANSWER),
+    ]);
+    let root = project.dir.path();
+    for (rel, content) in committed {
+        std::fs::write(root.join(rel), content).unwrap();
+    }
+    common::git_init(root);
+    common::git_commit_all(root, "init");
+    for (rel, content) in staged {
+        std::fs::write(root.join(rel), content).unwrap();
+    }
+    common::git(root, &["add", "-A"]);
+    project
+}
+
+/// The `no-duplicate-type-definition` paths of a `--json` run.
+fn duplicate_type_paths(output: &std::process::Output) -> Vec<String> {
+    let diagnostics: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    diagnostics
+        .iter()
+        .filter(|d| d["ruleId"] == "no-duplicate-type-definition")
+        .map(|d| d["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A staged type copying an unchanged one is reported, on the staged file
+/// only. Unchanged files declaring no type are never read; an unchanged type
+/// whose property names differ is dropped before its types are printed.
+#[cfg(unix)]
+#[test]
+fn staged_type_copy_of_an_unchanged_type_is_reported() {
+    let project = project_staging(
+        &[
+            (
+                "src/renamed.ts",
+                "export interface Renamed { a: number; b: string; c: string; d: number }\n",
+            ),
+            (
+                "src/retyped.ts",
+                "export interface Retyped { id: string; name: string; email: string; age: number }\n",
+            ),
+        ],
+        &[(
+            "src/person.ts",
+            "export interface Person { id: number; name: string; email: string; age: number }\n",
+        )],
+    );
+
+    let output = project.run(&["--staged", "--json"]);
+
+    assert_eq!(duplicate_type_paths(&output), ["src/person.ts"]);
+    assert_eq!(
+        project.calls("source"),
+        ["src/person.ts", "src/renamed.ts", "src/retyped.ts", "src/user.ts"]
+    );
+    assert_eq!(
+        project.calls("type"),
+        ["src/person.ts", "src/retyped.ts", "src/user.ts"]
+    );
+}
+
+/// A staged change that declares no type reads no unchanged file.
+#[cfg(unix)]
+#[test]
+fn staged_change_without_a_type_reads_no_unchanged_file() {
+    let project = project_staging(&[], &[("src/util.ts", ANSWER)]);
+
+    let output = project.run(&["--staged", "--json"]);
+
+    assert!(duplicate_type_paths(&output).is_empty());
+    assert_eq!(project.calls("source"), ["src/util.ts"]);
 }
 
 #[cfg(unix)]
