@@ -67,21 +67,23 @@ pub fn register() -> RuleDef {
 /// When an occurrence's clause position cannot be determined, it is treated as
 /// a non-filter (not flagged): the rule is performance advice, so a missed
 /// filter `LIKE` is preferable to a false positive on a projection column.
+///
+/// The system-catalog exemption is evaluated only once a filter occurrence is
+/// found: it costs ~20x the byte scan and almost every string has no match.
 pub(super) fn has_filter_leading_wildcard_like(text: &str) -> bool {
-    if crate::rules::sql_helpers::targets_system_catalog(text) {
-        return false;
-    }
     filter_occurrences(text.as_bytes()).next().is_some()
+        && !crate::rules::sql_helpers::targets_system_catalog(text)
 }
 
 /// Byte offset of every filter-position leading-wildcard `LIKE` keyword in
 /// `text`. Used by the line-agnostic text backend, which scans the whole source
 /// so it retains full clause context (multi-line predicates included).
 pub(super) fn filter_leading_wildcard_like_offsets(text: &str) -> Vec<usize> {
-    if crate::rules::sql_helpers::targets_system_catalog(text) {
+    let offsets: Vec<usize> = filter_occurrences(text.as_bytes()).collect();
+    if offsets.is_empty() || crate::rules::sql_helpers::targets_system_catalog(text) {
         return Vec::new();
     }
-    filter_occurrences(text.as_bytes()).collect()
+    offsets
 }
 
 /// Iterator over the keyword-start offset of each leading-wildcard `LIKE` in
@@ -213,4 +215,29 @@ fn string_literal_end(bytes: &[u8], quote_pos: usize) -> Option<usize> {
 
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offsets_empty_for_system_catalog_filter_like() {
+        let text = "SELECT relname FROM pg_class WHERE relname LIKE '%idx%'";
+        assert_eq!(filter_leading_wildcard_like_offsets(text), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn offsets_lists_every_filter_like_in_order() {
+        let text = "SELECT * FROM t WHERE a LIKE '%x' AND b LIKE '%y'";
+        let first = text.find("LIKE").expect("first LIKE");
+        let second = text.rfind("LIKE").expect("second LIKE");
+        assert_eq!(filter_leading_wildcard_like_offsets(text), vec![first, second]);
+    }
+
+    #[test]
+    fn offsets_empty_without_wildcard() {
+        let text = "SELECT * FROM t WHERE a LIKE 'x'";
+        assert_eq!(filter_leading_wildcard_like_offsets(text), Vec::<usize>::new());
+    }
 }

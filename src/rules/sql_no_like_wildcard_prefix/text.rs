@@ -65,4 +65,10 @@ mod tests {
         let src = "SELECT *\nFROM t\nWHERE a = 1\n  AND col LIKE '%y%'";
         assert_eq!(run(src).len(), 1);
     }
+
+    #[test]
+    fn allows_system_catalog_multiline() {
+        let src = "SELECT *\nFROM pg_namespace\nWHERE nspname LIKE '%foo'";
+        assert!(run(src).is_empty());
+    }
 }
