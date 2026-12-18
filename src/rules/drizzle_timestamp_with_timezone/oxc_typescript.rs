@@ -10,40 +10,40 @@
 //! `mysqlTable` / `sqliteTable` timestamps reject it (it is a TypeScript
 //! type error there), so a `timestamp(...)` enclosed by one of those table
 //! constructors is never flagged.
+//!
+//! A comment is not an argument: `timestamp('c' /* utc */)` is flagged.
 
-use crate::diagnostic::{Diagnostic, Severity};
-use crate::rules::backend::{AstCheck, CheckCtx};
+use crate::diagnostic::Diagnostic;
+use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
+use oxc_ast::ast::{Argument, Expression};
+use oxc_span::GetSpan;
 
 /// Non-PostgreSQL Drizzle table constructors. Their `timestamp` columns do
 /// not accept `{ withTimezone: true }`, so the advice must not fire there.
 const NON_PG_TABLE_CTORS: &[&str] = &["mysqlTable", "sqliteTable"];
 
-/// Walks up from a `timestamp(...)` call to the nearest enclosing table
-/// constructor and returns `true` when it is a non-PostgreSQL dialect
-/// (`mysqlTable` / `sqliteTable`). A `pgTable` enclosure or no enclosing
-/// table at all returns `false`, leaving the diagnostic active.
-fn in_non_pg_table(node: tree_sitter::Node, source: &[u8]) -> bool {
-    let mut current = node.parent();
-    while let Some(ancestor) = current {
-        if ancestor.kind() == "call_expression"
-            && let Some(function) = ancestor.child_by_field_name("function")
-            && function.kind() == "identifier"
-            && let Ok(name) = function.utf8_text(source)
-            && NON_PG_TABLE_CTORS.contains(&name)
-        {
-            return true;
-        }
-        current = ancestor.parent();
-    }
-    false
+/// True when an enclosing call is a non-PostgreSQL table constructor
+/// (`mysqlTable` / `sqliteTable`, called by bare name).
+fn in_non_pg_table(
+    node: &oxc_semantic::AstNode,
+    semantic: &oxc_semantic::Semantic,
+    source: &str,
+) -> bool {
+    semantic.nodes().ancestors(node.id()).any(|ancestor| {
+        matches!(
+            ancestor.kind(),
+            AstKind::CallExpression(call)
+                if matches!(&call.callee, Expression::Identifier(_))
+                    && NON_PG_TABLE_CTORS.contains(&call.callee.span().source_text(source))
+        )
+    })
 }
 
-#[derive(Debug)]
 pub struct Check;
 
-impl AstCheck for Check {
-    fn interested_kinds(&self) -> Option<&'static [&'static str]> {
-        Some(&["call_expression"])
+impl OxcCheck for Check {
+    fn interested_kinds(&self) -> &'static [AstType] {
+        &[AstType::CallExpression]
     }
 
     /// A finding needs the callee text to equal `timestamp`.
@@ -51,57 +51,42 @@ impl AstCheck for Check {
         Some(&["timestamp"])
     }
 
-    fn visit_node(
+    fn run<'a>(
         &self,
-        node: tree_sitter::Node,
+        node: &oxc_semantic::AstNode<'a>,
         ctx: &CheckCtx,
-        _state: Option<&mut dyn std::any::Any>,
+        semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let source_bytes = ctx.source.as_bytes();
-        let Some(function) = node.child_by_field_name("function") else {
+        let AstKind::CallExpression(call) = node.kind() else {
             return;
         };
-        let Ok(name) = function.utf8_text(source_bytes) else {
+        if call.callee.span().source_text(ctx.source) != "timestamp" {
             return;
-        };
-        if name != "timestamp" {
+        }
+        // 2+ args: timestamp('col', { withTimezone: true }) — options present.
+        // 1 object arg: timestamp({ withTimezone: true }) — options passed
+        // directly (Drizzle infers the column name from the JS property key).
+        let has_options = call.arguments.len() >= 2
+            || matches!(call.arguments.as_slice(), [Argument::ObjectExpression(_)]);
+        if has_options {
             return;
         }
         // `withTimezone` is a `pg-core` option; skip `mysqlTable` /
         // `sqliteTable` columns, where it is not a valid Drizzle option.
-        if in_non_pg_table(node, source_bytes) {
+        if in_non_pg_table(node, semantic, ctx.source) {
             return;
         }
-        let Some(args) = node.child_by_field_name("arguments") else {
-            return;
-        };
-        let arg_count = args.named_child_count();
-        // 2+ args: timestamp('col', { withTimezone: true }) — options present.
-        if arg_count >= 2 {
-            return;
-        }
-        // 1 arg: could be timestamp('col') OR timestamp({ withTimezone: true }).
-        // If the single arg is an object, the user passed options directly
-        // (Drizzle infers column name from the JS property key).
-        if arg_count == 1
-            && let Some(arg) = args.named_child(0)
-                && arg.kind() == "object" {
-                    return;
-                }
-        let pos = node.start_position();
-        diagnostics.push(Diagnostic {
-            path: std::sync::Arc::clone(&ctx.path_arc),
-            line: pos.row + 1,
-            column: pos.column + 1,
-            rule_id: "drizzle-timestamp-with-timezone".into(),
-            message: "`timestamp('col')` without `{ withTimezone: true }` \
-                      — ambiguous across time zones. Always use \
-                      `timestamp('col', { withTimezone: true })`."
+        diagnostics.push(Diagnostic::error_at_byte_column(
+            std::sync::Arc::clone(&ctx.path_arc),
+            ctx.source,
+            call.span.start,
+            super::META.id,
+            "`timestamp('col')` without `{ withTimezone: true }` \
+             — ambiguous across time zones. Always use \
+             `timestamp('col', { withTimezone: true })`."
                 .into(),
-            severity: Severity::Error,
-            span: None,
-        });
+        ));
     }
 }
 
@@ -117,9 +102,10 @@ impl crate::rules::test_helpers::RunRule for Check {
         project: &crate::project::ProjectCtx,
         file: &crate::rules::file_ctx::FileCtx,
     ) -> Vec<crate::diagnostic::Diagnostic> {
-        crate::rules::test_helpers::run_ast_check(self, src, path, project, file)
+        crate::rules::test_helpers::run_oxc_check(self, src, path, project, file)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +117,11 @@ mod tests {
     #[test]
     fn flags_bare_timestamp() {
         assert_eq!(run_on("const t = timestamp('created_at');").len(), 1);
+    }
+
+    #[test]
+    fn flags_timestamp_whose_second_argument_is_a_comment() {
+        assert_eq!(run_on("const t = timestamp('c' /* utc */);").len(), 1);
     }
 
     #[test]
