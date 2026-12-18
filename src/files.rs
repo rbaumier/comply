@@ -225,13 +225,10 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
             };
             return Ok(drop_complyignored(files, &working_directory()?, &top));
         }
-        ScanMode::WorkingTree => git_diff_files(&[])?,
-        ScanMode::Staged => git_diff_files(&["--cached"])?,
-        // `HEAD~1 HEAD` — without the second `HEAD`, git diffs against the
-        // working tree and mixes unstaged changes into "last commit" results.
-        ScanMode::LastCommit => git_diff_files(&["HEAD~1", "HEAD"])?,
-        ScanMode::Commit(sha) => git_show_files(sha)?,
-        ScanMode::Range(from, to) => git_diff_files(&[from.as_str(), to.as_str()])?,
+        _ => git_listed_paths(mode, "d")?
+            .iter()
+            .filter_map(|path| classify(path))
+            .collect(),
     };
     let top = git_toplevel(Path::new("."))?;
     let base = if lists_repo_relative_paths(mode) {
@@ -451,28 +448,45 @@ pub fn discover_declaration_files(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `git diff --name-only` with the given args. Used for working-tree, staged,
-/// last-commit, and range modes.
-fn git_diff_files(args: &[&str]) -> Result<Vec<SourceFile>> {
-    let mut cmd = Command::new("git");
-    cmd.arg("diff")
-        .args(args)
-        .args(["--name-only", "--diff-filter=d", "--relative"]);
-    capture_git_output(cmd, "git diff")
+/// The paths a git scan mode deleted, spelled as [`discover`] spells the
+/// paths it lists. Empty for a full scan.
+pub fn deleted_paths(mode: &ScanMode) -> Result<Vec<PathBuf>> {
+    if matches!(mode, ScanMode::All(_)) {
+        return Ok(Vec::new());
+    }
+    git_listed_paths(mode, "D")
 }
 
-/// `git show --name-only` for a single commit — handles initial and merge
-/// commits, which `git diff <sha>~1 <sha>` cannot.
-fn git_show_files(sha: &str) -> Result<Vec<SourceFile>> {
+/// The paths git lists for a git scan `mode`, keeping the change types
+/// `diff_filter` selects (`--diff-filter`). `git diff --relative` lists them
+/// from the working directory, `git show` (which, unlike `git diff <sha>~1
+/// <sha>`, handles initial and merge commits) from the repository root.
+fn git_listed_paths(mode: &ScanMode, diff_filter: &str) -> Result<Vec<PathBuf>> {
+    let diff_filter = format!("--diff-filter={diff_filter}");
     let mut cmd = Command::new("git");
-    cmd.args(["show", "--name-only", "--pretty=format:", "--diff-filter=d"])
-        .arg(sha);
-    capture_git_output(cmd, "git show")
-}
-
-/// Spawn git, validate exit status, then classify the output paths.
-/// Centralizes the bail-on-error pattern so future git modes can't forget it.
-fn capture_git_output(mut cmd: Command, label: &str) -> Result<Vec<SourceFile>> {
+    let label = if let ScanMode::Commit(sha) = mode {
+        cmd.args(["show", "--name-only", "--pretty=format:", &diff_filter])
+            .arg(sha);
+        "git show"
+    } else {
+        cmd.arg("diff");
+        match mode {
+            ScanMode::All(_) | ScanMode::WorkingTree | ScanMode::Commit(_) => {}
+            ScanMode::Staged => {
+                cmd.arg("--cached");
+            }
+            // `HEAD~1 HEAD` — without the second `HEAD`, git diffs against the
+            // working tree and mixes unstaged changes into "last commit" results.
+            ScanMode::LastCommit => {
+                cmd.args(["HEAD~1", "HEAD"]);
+            }
+            ScanMode::Range(from, to) => {
+                cmd.args([from, to]);
+            }
+        }
+        cmd.args(["--name-only", &diff_filter, "--relative"]);
+        "git diff"
+    };
     let output = cmd
         .output()
         .context("failed to invoke git — is git installed and on PATH?")?;
@@ -488,13 +502,13 @@ fn capture_git_output(mut cmd: Command, label: &str) -> Result<Vec<SourceFile>> 
 
 /// Parse git output line-by-line. Strict UTF-8 — non-UTF-8 paths bail loudly
 /// rather than being silently corrupted by `from_utf8_lossy`.
-fn parse_git_output(stdout: &[u8]) -> Result<Vec<SourceFile>> {
+fn parse_git_output(stdout: &[u8]) -> Result<Vec<PathBuf>> {
     let text = std::str::from_utf8(stdout)
         .context("git output contained non-UTF-8 bytes — paths cannot be safely processed")?;
     Ok(text
         .lines()
         .filter(|l| !l.is_empty())
-        .filter_map(|l| classify(Path::new(l)))
+        .map(PathBuf::from)
         .collect())
 }
 

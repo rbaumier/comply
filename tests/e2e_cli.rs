@@ -624,6 +624,102 @@ fn manifest_without_discovered_rust_source_is_never_sheared() {
     }
 }
 
+/// A git repository holding `one_crate_fixture` plus `src/legacy.rs`, the
+/// only user of `cfg-if`.
+#[cfg(unix)]
+fn crate_with_a_deletable_dependency_user() -> TempDir {
+    let krate = one_crate_fixture();
+    let root = krate.path();
+    let manifest = root.join("Cargo.toml");
+    let mut content = std::fs::read_to_string(&manifest).unwrap();
+    content.push_str("\n[dependencies]\ncfg-if = \"1\"\n");
+    std::fs::write(&manifest, content).unwrap();
+    std::fs::write(root.join("src/legacy.rs"), "cfg_if::cfg_if! {}\n").unwrap();
+    common::git_init(root);
+    common::git_commit_all(root, "init");
+    krate
+}
+
+/// Each git scan mode sees a commit or a change that only deletes the last
+/// user of a dependency, and cargo-shear reports it. Nothing is linted, so
+/// the project is not walked: an unreadable directory, which fails a walk,
+/// does not fail the run.
+#[cfg(unix)]
+#[test]
+fn deletion_only_change_runs_cargo_shear_in_every_git_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_bin, log, path) = shear_reporting_cargo(0);
+    let modes: [(&str, &[&str]); 5] = [
+        ("staged", &["--staged"]),
+        ("working-tree", &["--working-tree"]),
+        ("last-commit", &["--last-commit"]),
+        ("range", &["--range", "HEAD~1", "HEAD"]),
+        ("commit", &["--commit", "HEAD"]),
+    ];
+    for (mode, args) in modes {
+        let krate = crate_with_a_deletable_dependency_user();
+        let root = krate.path();
+        let mut cwd = root.to_path_buf();
+        match mode {
+            "staged" => common::git(root, &["rm", "-q", "src/legacy.rs"]),
+            "working-tree" => std::fs::remove_file(root.join("src/legacy.rs")).unwrap(),
+            _ => {
+                common::git(root, &["rm", "-q", "src/legacy.rs"]);
+                common::git(root, &["commit", "-qm", "drop legacy"]);
+                // `git show` lists paths from the repository root.
+                cwd = root.join("src");
+            }
+        }
+        let _ = std::fs::remove_file(&log);
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let assert = common::comply()
+            .env("PATH", &path)
+            .current_dir(&cwd)
+            .args(args)
+            .assert();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert
+            .code(1)
+            .stdout(predicate::str::contains("rust-unused-dep"));
+        assert_eq!(cargo_subcommands(&log), ["shear"], "{mode}");
+    }
+}
+
+/// `--diff-only` keeps only findings on changed lines. A shear finding on an
+/// unchanged manifest line is dropped whether or not the commit also edits a
+/// `.rs` file, and reported in both cases without `--diff-only`.
+#[cfg(unix)]
+#[test]
+fn deletion_only_shear_finding_follows_diff_only_like_a_mixed_commit() {
+    let (_bin, _log, path) = shear_reporting_cargo(0);
+    for also_edits_rust in [false, true] {
+        let krate = crate_with_a_deletable_dependency_user();
+        let root = krate.path();
+        common::git(root, &["rm", "-q", "src/legacy.rs"]);
+        if also_edits_rust {
+            std::fs::write(root.join("src/lib.rs"), "pub fn one() -> u8 {\n    2\n}\n").unwrap();
+        }
+        common::git_commit_all(root, "drop legacy");
+
+        let run = |diff_only: bool| {
+            let mut command = common::comply();
+            command
+                .env("PATH", &path)
+                .current_dir(root)
+                .args(["--range", "HEAD~1", "HEAD", "--json"]);
+            if diff_only {
+                command.arg("--diff-only");
+            }
+            String::from_utf8(command.output().unwrap().stdout).unwrap()
+        };
+        assert!(run(false).contains("rust-unused-dep"), "also edits rust: {also_edits_rust}");
+        assert!(!run(true).contains("rust-unused-dep"), "also edits rust: {also_edits_rust}");
+    }
+}
+
 /// `one_crate_fixture` plus a TS file, `app.ts`, next to `Cargo.toml`.
 #[cfg(unix)]
 fn mixed_ts_rust_fixture(ts_source: &str, rs_source: &str) -> TempDir {

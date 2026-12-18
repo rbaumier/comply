@@ -41,15 +41,19 @@ impl PartialScan {
     }
 
     /// The workspace roots this scan shears beyond those of its changed `.rs`
-    /// files: the roots of its changed `Cargo.toml`s, when a full scan
-    /// shears them.
-    pub fn shear_roots(&self, changed: &[SourceFile]) -> BTreeSet<PathBuf> {
-        let manifests: Vec<PathBuf> = changed
+    /// files: the roots of its changed `Cargo.toml`s and of its `deleted`
+    /// `.rs` files and manifests, when a full scan shears them.
+    pub fn shear_roots(&self, changed: &[SourceFile], deleted: &[PathBuf]) -> BTreeSet<PathBuf> {
+        let is_manifest = |path: &Path| path.file_name().is_some_and(|name| name == "Cargo.toml");
+        let is_rust = |path: &Path| path.extension().is_some_and(|ext| ext == "rs");
+        let paths: Vec<PathBuf> = changed
             .iter()
-            .filter(|file| file.path.file_name().is_some_and(|name| name == "Cargo.toml"))
-            .map(|file| self.changed_base.join(&file.path))
+            .map(|file| file.path.as_path())
+            .filter(|path| is_manifest(path))
+            .chain(deleted.iter().map(PathBuf::as_path).filter(|path| is_manifest(path) || is_rust(path)))
+            .map(|path| self.changed_base.join(path))
             .collect();
-        crate::runner_helpers::shear_roots_of(&manifests)
+        crate::runner_helpers::shear_roots_of(&paths)
     }
 
     /// The changed file's nearest package, else its repository. Spelled `.`
