@@ -453,6 +453,7 @@ fn dispatch_with_lang(
     // reused, so two consecutive files can share a `(ptr, len)`; this reset
     // guarantees no stale entry regardless of which backends run.
     crate::oxc_helpers::reset_file_caches();
+    let rules = config.rules_for(path);
 
     let needs_ast = ld.has_ts_rules
         && ld
@@ -461,7 +462,7 @@ fn dispatch_with_lang(
             .zip(&ld.applicable_prefilters)
             .any(|((meta, b), pf)| match b {
                 Backend::TreeSitter(_) => {
-                    meta.applies_to(&file_ctx, path, config)
+                    meta.applies_to(&file_ctx, &rules)
                         && pf
                             .as_ref()
                             .is_none_or(|f| source_matches_prefilter(source, f))
@@ -491,7 +492,7 @@ fn dispatch_with_lang(
     let mut diagnostics = Vec::new();
 
     for (&(meta, ref backend), pf) in ld.applicable.iter().zip(&ld.applicable_prefilters) {
-        if !meta.applies_to(&file_ctx, path, config) {
+        if !meta.applies_to(&file_ctx, &rules) {
             continue;
         }
         let produced = match backend {
@@ -519,7 +520,7 @@ fn dispatch_with_lang(
     let oxc_pre = if ld.oxc_rules.is_empty() {
         Vec::new()
     } else {
-        oxc_pre_enabled(ld, &ctx)
+        oxc_pre_enabled(ld, &ctx, &rules)
     };
     let needs_oxc = oxc_pre.iter().any(|&e| e);
 
@@ -546,9 +547,9 @@ fn dispatch_with_lang(
 
     if let Some(ref t) = tree {
         if !ld.multiplexed.is_empty() {
-            run_multiplexed_walk(ld, t, &ctx, source, path, config, worker, &mut diagnostics);
+            run_multiplexed_walk(ld, t, &ctx, source, &rules, worker, &mut diagnostics);
         }
-        run_legacy_checks(ld, t, &ctx, source, path, config, &mut diagnostics);
+        run_legacy_checks(ld, t, &ctx, source, &rules, &mut diagnostics);
     }
 
     diagnostics
@@ -1235,5 +1236,52 @@ key = "válue é 💡"
             diagnostics.iter().any(|d| d.path.as_ref() == normal_path),
             "the non-panicking file's diagnostics must survive a sibling's panic, got {diagnostics:?}",
         );
+    }
+
+    /// Overrides silence the text, oxc and tree-sitter backends.
+    /// Relative and absolute spellings behave the same.
+    #[test]
+    fn overrides_silence_each_backend_for_relative_and_absolute_paths() {
+        let project = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            project.path().join("comply.toml"),
+            r#"
+            [overrides."src/legacy/**"]
+            disable = ["eslint-comments-no-unlimited-disable", "top-level-function", "rust-no-unwrap"]
+            "#,
+        )
+        .unwrap();
+        let config = crate::config::Config::load_from(project.path()).unwrap();
+        let ts = "// eslint-disable-next-line\n\
+                  export const a = (b: number) => b ? 1 : 3;\n\
+                  export async function g() { for (const i of [1]) { await fetch(String(i)); } }\n";
+        let rs = "pub fn f(x: Option<u8>) -> u8 {\n    assert_eq!(x.is_some(), true);\n    x.unwrap()\n}\n";
+        let fired = |path: &Path, language: Language, source: &str| -> Vec<String> {
+            lint_in_memory(path, language, source, &config, None)
+                .iter()
+                .map(|d| d.rule_id.to_string())
+                .collect()
+        };
+        let silenced = ["eslint-comments-no-unlimited-disable", "top-level-function", "rust-no-unwrap"];
+        let siblings = ["eslint-comments-require-description", "timeout-on-io", "rust-assert-eq-with-bool-literal"];
+        let spellings = [
+            std::path::PathBuf::from("./src/legacy/m"),
+            project.path().join("src/legacy/m"),
+        ];
+        for base in &spellings {
+            let mut ids = fired(&base.with_extension("ts"), Language::TypeScript, ts);
+            ids.extend(fired(&base.with_extension("rs"), Language::Rust, rs));
+            for id in silenced {
+                assert!(!ids.iter().any(|f| f == id), "{id} fired on {}: {ids:?}", base.display());
+            }
+            for id in siblings {
+                assert!(ids.iter().any(|f| f == id), "{id} missing on {}: {ids:?}", base.display());
+            }
+        }
+        let mut outside = fired(&project.path().join("src/app/m.ts"), Language::TypeScript, ts);
+        outside.extend(fired(&project.path().join("src/app/m.rs"), Language::Rust, rs));
+        for id in silenced {
+            assert!(outside.iter().any(|f| f == id), "{id} must fire outside the glob: {outside:?}");
+        }
     }
 }

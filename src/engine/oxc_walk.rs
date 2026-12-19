@@ -14,7 +14,11 @@ use oxc_semantic::Semantic;
 /// prefilter — everything that does not need the parsed AST. Computed once per
 /// file and shared between the `needs_oxc` parse gate and `run_oxc_checks`,
 /// which layers the file's AST-type bitset on top.
-pub(super) fn oxc_pre_enabled(ld: &LangDispatch, ctx: &CheckCtx) -> Vec<bool> {
+pub(super) fn oxc_pre_enabled(
+    ld: &LangDispatch,
+    ctx: &CheckCtx,
+    rules: &crate::config::PathRules,
+) -> Vec<bool> {
     ld.oxc_rules
         .iter()
         .zip(&ld.oxc_prefilters)
@@ -25,7 +29,7 @@ pub(super) fn oxc_pre_enabled(ld: &LangDispatch, ctx: &CheckCtx) -> Vec<bool> {
             let config_enabled = if ld.globs_empty {
                 ld.oxc_config_enabled[i]
             } else {
-                ctx.config.is_rule_enabled(meta.id, ctx.path)
+                rules.is_enabled(meta.id)
             };
             config_enabled
                 && meta.applies_to_file(ctx.file)
