@@ -150,16 +150,21 @@ pub fn lint_files(
 
 const DUPLICATE_TYPE_RULE: &str = "no-duplicate-type-definition";
 
+/// A duplicate-type reference and its object shapes (`None`: any shape).
+type TypeReference<'a> = (&'a SourceFile, Option<Vec<probe::TypeShape>>);
+
 /// The `reference` files declaring an interface or a type alias: only such a
 /// node is a duplicate-type candidate.
 fn type_declaring_references<'a>(
     reference: &[&'a SourceFile],
     probe: &mut probe::Probe,
-) -> Vec<&'a SourceFile> {
+) -> Vec<TypeReference<'a>> {
     reference
         .iter()
-        .copied()
-        .filter(|f| probe.declares_type(&f.path))
+        .filter_map(|f| match probe.reference(&f.path) {
+            probe::Reference::Skip => None,
+            probe::Reference::Keep { shapes } => Some((*f, shapes)),
+        })
         .collect()
 }
 
@@ -176,10 +181,11 @@ struct SidecarRequest {
 /// canonical path. Each file of `files` comes with whether the probe kept it:
 /// a dropped file groups its config and is sent as `unchecked`. A non-empty
 /// `reference` adds `report`: the canonical kept `files`, the only ones the
-/// sidecar reports on. `None` when no file has a tsconfig above it.
+/// sidecar reports on. It adds `shapes` too: each reference's known shapes.
+/// `None` when no file has a tsconfig above it.
 fn build_request(
     files: &[(&SourceFile, bool)],
-    reference: &[&SourceFile],
+    reference: &[TypeReference<'_>],
     rule_ids: &[&str],
     min_dup_properties: usize,
 ) -> Option<SidecarRequest> {
@@ -191,14 +197,18 @@ fn build_request(
     let mut abs_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut report: Vec<String> = Vec::with_capacity(files.len());
     let mut checked: FxHashSet<String> = FxHashSet::default();
-    for (f, is_report, is_checked) in reference
+    let mut shapes: BTreeMap<String, &[probe::TypeShape]> = BTreeMap::new();
+    for (f, is_report, is_checked, file_shapes) in reference
         .iter()
-        .map(|f| (*f, false, true))
-        .chain(files.iter().map(|(f, is_kept)| (*f, true, *is_kept)))
+        .map(|(f, file_shapes)| (*f, false, true, file_shapes.as_deref()))
+        .chain(files.iter().map(|(f, is_kept)| (*f, true, *is_kept, None)))
     {
         let Ok(canon) = std::fs::canonicalize(&f.path) else {
             continue;
         };
+        if let Some(file_shapes) = file_shapes {
+            shapes.insert(lossy(&canon), file_shapes);
+        }
         if is_checked {
             checked.insert(lossy(&canon));
             if is_report {
@@ -232,6 +242,7 @@ fn build_request(
         report.sort();
         report.dedup();
         body["report"] = serde_json::json!(report);
+        body["shapes"] = serde_json::json!(shapes);
     }
     Some(SidecarRequest {
         body,
@@ -671,7 +682,8 @@ mod tests {
             ("broken.ts", true),
         ] {
             let mut probe = probe::Probe::for_rules(&[]);
-            assert_eq!(probe.declares_type(&root.join(name)), declares, "{name}");
+            let reference = probe.reference(&root.join(name));
+            assert_eq!(reference != probe::Reference::Skip, declares, "{name}");
         }
     }
 
@@ -683,7 +695,8 @@ mod tests {
         let mut probe = probe::Probe::for_rules(&[]);
         let kept = type_declaring_references(&[&plain, &unprobed], &mut probe);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].path, unprobed.path);
+        assert_eq!(kept[0].0.path, unprobed.path);
+        assert!(kept[0].1.is_none(), "an unprobed reference may hold any shape");
     }
 
     #[test]
@@ -691,20 +704,37 @@ mod tests {
         let (_dir, root) = fixture(&[
             ("tsconfig.json", "{}"),
             ("src/a.ts", ""),
-            ("src/b.ts", ""),
+            ("src/b.ts", "export interface B { y: 1; x: 1 }\n"),
+            ("src/c.ts", "export type = ;\n"),
         ]);
         let changed = ts_file(root.join("src/./a.ts"));
         let reference = [
             ts_file(root.join("src/a.ts")),
-            ts_file(root.join("src/b.ts")),
+            ts_file(root.join("src/./b.ts")),
+            ts_file(root.join("src/c.ts")),
         ];
         let reference: Vec<&SourceFile> = reference.iter().collect();
+        let reference = type_declaring_references(&reference, &mut probe::Probe::for_rules(&[]));
         let a = lossy(&root.join("src/a.ts"));
         let b = lossy(&root.join("src/b.ts"));
+        let c = lossy(&root.join("src/c.ts"));
 
+        let request = build_request(&[(&changed, true)], &reference, &["r"], 4).unwrap();
+        assert_eq!(request.body["groups"][0]["files"], serde_json::json!([a, b, c]));
+        assert_eq!(request.body["report"], serde_json::json!([a]));
+        // Keyed by the spelling of `groups`, or the sidecar misses them.
+        // An unparsable reference has no entry: any shape.
+        assert_eq!(
+            request.body["shapes"],
+            serde_json::json!({ b.clone(): [{ "names": ["x", "y"], "is_open": true }] })
+        );
+
+        let reference = [ts_file(root.join("src/a.ts")), ts_file(root.join("src/b.ts"))];
+        let reference: Vec<TypeReference<'_>> = reference.iter().map(|f| (f, None)).collect();
         let request = build_request(&[(&changed, true)], &reference, &["r"], 4).unwrap();
         assert_eq!(request.body["groups"][0]["files"], serde_json::json!([a, b]));
         assert_eq!(request.body["report"], serde_json::json!([a]));
+        assert_eq!(request.body["shapes"], serde_json::json!({}));
         // The changed file's spelling wins over its reference spelling.
         assert_eq!(request.canon_to_orig[&a], changed.path);
         assert_eq!(request.project_dir, root);
@@ -727,7 +757,7 @@ mod tests {
         ]);
         let [a, b, c] = ["pkg/a.ts", "pkg/b.ts", "c.ts"].map(|f| ts_file(root.join(f)));
 
-        let request = build_request(&[(&a, true), (&c, false)], &[&b], &["r"], 4).unwrap();
+        let request = build_request(&[(&a, true), (&c, false)], &[(&b, None)], &["r"], 4).unwrap();
 
         let path = |rel: &str| lossy(&root.join(rel));
         assert_eq!(
