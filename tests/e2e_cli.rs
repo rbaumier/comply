@@ -1268,13 +1268,11 @@ fn duplicate_type_paths(output: &std::process::Output) -> Vec<String> {
         .collect()
 }
 
-/// A staged type copying an unchanged one is reported, on the staged file
-/// only. Unchanged files declaring no type are never read; an unchanged type
-/// whose property names differ is dropped before its types are printed.
+/// The R5a project: the staged `src/person.ts` copies `src/user.ts`.
+/// One committed interface differs in names, one in types.
 #[cfg(unix)]
-#[test]
-fn staged_type_copy_of_an_unchanged_type_is_reported() {
-    let project = project_staging(
+fn project_staging_a_type_copy() -> FakeTypeAwareProject {
+    project_staging(
         &[
             (
                 "src/renamed.ts",
@@ -1289,19 +1287,40 @@ fn staged_type_copy_of_an_unchanged_type_is_reported() {
             "src/person.ts",
             "export interface Person { id: number; name: string; email: string; age: number }\n",
         )],
-    );
+    )
+}
+
+/// A staged copy of an unchanged type is reported, on the staged file only.
+/// An unchanged file declaring no type is never read.
+/// Nor is one whose own names cannot resolve to the staged type's.
+#[cfg(unix)]
+#[test]
+fn staged_type_copy_of_an_unchanged_type_is_reported() {
+    let project = project_staging_a_type_copy();
 
     let output = project.run(&["--staged", "--json"]);
 
     assert_eq!(duplicate_type_paths(&output), ["src/person.ts"]);
     assert_eq!(
         project.calls("source"),
-        ["src/person.ts", "src/renamed.ts", "src/retyped.ts", "src/user.ts"]
+        ["src/person.ts", "src/retyped.ts", "src/user.ts"]
     );
     assert_eq!(
         project.calls("type"),
         ["src/person.ts", "src/retyped.ts", "src/user.ts"]
     );
+}
+
+/// A committed range compares its types against the unchanged ones too.
+#[cfg(unix)]
+#[test]
+fn range_type_copy_of_an_unchanged_type_is_reported() {
+    let project = project_staging_a_type_copy();
+    common::git_commit_all(project.dir.path(), "add person");
+
+    let output = project.run(&["--range", "HEAD~1", "HEAD", "--json"]);
+
+    assert_eq!(duplicate_type_paths(&output), ["src/person.ts"]);
 }
 
 /// A staged change that declares no type reads no unchanged file.
@@ -1314,6 +1333,172 @@ fn staged_change_without_a_type_reads_no_unchanged_file() {
 
     assert!(duplicate_type_paths(&output).is_empty());
     assert_eq!(project.calls("source"), ["src/util.ts"]);
+}
+
+/// A four-property interface whose names differ from `src/user.ts`'s.
+const RENAMED: &str = "export interface Renamed { a: number; b: string; c: string; d: number }\n";
+/// An interface identical to `src/user.ts`'s.
+const PERSON: &str = "export interface Person { id: number; name: string; email: string; age: number }\n";
+
+/// A changed file is reported in full.
+/// An edit outside its types still reports its copy of an unchanged type.
+#[cfg(unix)]
+#[test]
+fn staged_edit_outside_any_type_still_reports_the_file_s_duplicate() {
+    let project = project_staging(
+        &[
+            ("src/renamed.ts", RENAMED),
+            ("src/person.ts", &format!("{PERSON}export const v = 1;\n")),
+        ],
+        &[("src/person.ts", &format!("{PERSON}export const v = 2;\n"))],
+    );
+
+    let output = project.run(&["--staged", "--json"]);
+
+    assert_eq!(duplicate_type_paths(&output), ["src/person.ts"]);
+    assert_eq!(project.calls("source"), ["src/person.ts", "src/user.ts"]);
+}
+
+/// An interface turned into a copy by an edit in its body is reported.
+/// The edit adds or renames a property.
+#[cfg(unix)]
+#[test]
+fn staged_edit_inside_an_interface_body_is_compared() {
+    for committed in [
+        "export interface Person { id: number; name: string; email: string }\n",
+        "export interface Person { id: number; name: string; mail: string; age: number }\n",
+    ] {
+        let project = project_staging(&[("src/person.ts", committed)], &[("src/person.ts", PERSON)]);
+
+        let output = project.run(&["--staged", "--json"]);
+
+        assert_eq!(duplicate_type_paths(&output), ["src/person.ts"], "{committed}");
+    }
+}
+
+/// A new interface is compared by the names the checker resolves.
+/// The fake resolves the trailing comment's names too.
+/// A real checker resolves inherited names the same way.
+#[cfg(unix)]
+#[test]
+fn staged_new_interface_is_compared() {
+    for (reference, staged) in [
+        (RENAMED, PERSON),
+        (
+            "export interface R { aa: number; bb: string; cc: string; dd: number }\n",
+            "export interface N { cc: string; dd: number } // aa: number; bb: string\n",
+        ),
+    ] {
+        let project = project_staging(
+            &[("src/renamed.ts", reference), ("src/person.ts", "export const v = 1;\n")],
+            &[("src/person.ts", &format!("export const v = 1;\n{staged}"))],
+        );
+
+        let output = project.run(&["--staged", "--json"]);
+
+        assert_eq!(duplicate_type_paths(&output), ["src/person.ts"], "{staged}");
+    }
+}
+
+/// An unchanged interface may resolve to more names than its own.
+/// So one whose own names are a subset of the changed type's is read.
+#[cfg(unix)]
+#[test]
+fn reference_interface_whose_resolved_names_exceed_its_own_is_kept() {
+    let project = project_staging(
+        &[(
+            "src/renamed.ts",
+            "export interface B { cc: string; dd: number } // aa: number; bb: string\n",
+        )],
+        &[(
+            "src/person.ts",
+            "export interface P { aa: number; bb: string; cc: string; dd: number }\n",
+        )],
+    );
+
+    let output = project.run(&["--staged", "--json"]);
+
+    assert_eq!(duplicate_type_paths(&output), ["src/person.ts"]);
+    assert!(
+        project.calls("source").contains(&"src/renamed.ts".to_owned()),
+        "{:?}",
+        project.calls("source")
+    );
+}
+
+/// A staged four-property interface listed by the root config.
+const CHANGED: &str =
+    "export interface C { id: number; name: string; email: string; age: number }\n";
+/// An interface whose names no changed type can resolve to.
+const UNRELATED: &str = "export interface F { x: number; y: number }\n";
+
+/// A git project holding `committed`, with `staged` then staged.
+#[cfg(unix)]
+fn project_staged(committed: &[(&str, &str)], staged: &[(&str, &str)]) -> FakeTypeAwareProject {
+    let project = FakeTypeAwareProject::new(committed);
+    let root = project.dir.path();
+    std::fs::write(root.join(".gitignore"), "node_modules/\ntypescript-go.log\n").unwrap();
+    common::git_init(root);
+    common::git_commit_all(root, "init");
+    for (rel, content) in staged {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    common::git(root, &["add", "-A"]);
+    project
+}
+
+/// An unchanged file none of whose types can match opens no program.
+#[cfg(unix)]
+#[test]
+fn reference_with_unrelated_names_opens_no_program() {
+    let project = project_staged(
+        &[
+            ("tsconfig.json", r#"{"files":["src/changed.ts"]}"#),
+            ("src/changed.ts", "export const v = 1;\n"),
+            ("other/tsconfig.json", r#"{"files":["g.ts"]}"#),
+            ("other/g.ts", UNRELATED),
+        ],
+        &[("src/changed.ts", CHANGED)],
+    );
+
+    project.run(&["--staged", "--json"]);
+
+    assert_eq!(project.calls("open"), ["tsconfig.json"]);
+    assert_eq!(project.calls("source"), ["src/changed.ts"]);
+}
+
+/// A reference no config lists is found through a skipped reference.
+/// The skipped reference's program imports it.
+/// The second run adds `src/orphan.ts`, listed nowhere.
+/// Its report pass then routes the unchecked files first.
+#[cfg(unix)]
+#[test]
+fn unlisted_reference_is_found_through_a_filtered_out_reference_s_program() {
+    let orphan: &[(&str, &str)] = &[("src/orphan.ts", "export interface O { p: string; q: string }\n")];
+    for extra_staged in [&[][..], orphan] {
+        let staged = [&[("src/changed.ts", CHANGED)][..], extra_staged].concat();
+        let project = project_staged(
+            &[
+                ("tsconfig.json", r#"{"files":["src/changed.ts"]}"#),
+                ("src/changed.ts", "export const v = 1;\n"),
+                ("src/u.ts", "export interface U { id: number; name: string; email: string; age: number }\n"),
+                ("sub/tsconfig.json", r#"{"files":["f.ts"],"imports":["../src/u.ts"]}"#),
+                ("sub/f.ts", UNRELATED),
+            ],
+            &staged,
+        );
+
+        let output = project.run(&["--staged", "--json"]);
+
+        assert_eq!(duplicate_type_paths(&output), ["src/changed.ts"], "{extra_staged:?}");
+        assert!(
+            project.calls("open").contains(&"sub/tsconfig.json".to_owned()),
+            "{extra_staged:?}: {:?}",
+            project.calls("open")
+        );
+    }
 }
 
 #[cfg(unix)]

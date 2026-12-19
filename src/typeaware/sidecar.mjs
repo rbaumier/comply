@@ -8,6 +8,7 @@
 //
 // Request:  { "groups": Group[], "references": { [config: string]: string[] },
 //             "rules": string[], "report"?: string[],
+//             "shapes"?: { [file: string]: Shape[] },
 //             "config"?: { [ruleId: string]: { [key: string]: number } } }
 //   Group:  { "config": string | null, "files": string[], "unchecked"?: string[] }
 //           — the files whose nearest tsconfig.json is `config` (null: none
@@ -19,6 +20,11 @@
 //   report: when present, the only files diagnostics are reported on. The
 //           other files are read only for the types `no-duplicate-type-definition`
 //           compares the report files' types against.
+//   shapes: the object shapes each other file declares.
+//   Shape:  { "names": string[], "is_open": boolean }, own names, sorted.
+//           The checker resolves a closed shape to exactly `names`.
+//           It resolves an open one to a superset.
+//           A file without an entry may hold any shape.
 // Response: { "diagnostics": Diag[], "error"?: string }
 //   Diag:   { "file": string, "line": number, "column": number,
 //             "rule": string, "message": string }
@@ -51,7 +57,7 @@ async function readStdin() {
 }
 
 const req = JSON.parse(await readStdin());
-const { groups = [], references = {}, rules = [], config = {}, report } = req;
+const { groups = [], references = {}, rules = [], config = {}, report, shapes = {} } = req;
 const enabled = new Set(rules);
 
 // Resolve the typescript-go API from the project's node_modules, near each
@@ -665,15 +671,20 @@ function routeUnchecked() {
 /** Route every file of `files` (`[file, group]` pairs), then the unrouted
  *  ones to an open program (step 4, when the most programs are open), and
  *  run `check` on each. A file no config lists and no open program imports
- *  is skipped. */
-function routeAll(files, check) {
+ *  is skipped. Step 4 first routes `extraRoutes` pairs, unchecked.
+ *  It then searches the programs they open. */
+function routeAll(files, check, extraRoutes = []) {
   const unrouted = [];
   for (const [file, group] of files) {
     const hit = route(file, group);
     if (hit) check(file, ...hit);
     else unrouted.push(file);
   }
-  if (unrouted.length > 0) routeUnchecked();
+  if (unrouted.length > 0) {
+    routeUnchecked();
+    // Not inside `routeUnchecked`: the report pass may already have run it.
+    for (const [file, group] of extraRoutes) route(file, group);
+  }
   for (const file of unrouted) {
     const hit = routeToOpenProgram(file);
     if (hit) check(file, ...hit);
@@ -690,10 +701,29 @@ routeAll(allFiles.filter(([file]) => isReported(file)), analyze);
 const others = allFiles.filter(([file]) => !isReported(file));
 if (enabled.has("no-duplicate-type-definition") && duplicateCandidates.length > 0 && others.length > 0) {
   const nameKeys = new Set(duplicateCandidates.map((c) => c.nameKey));
-  routeAll(others, (file, project, sourceFile) =>
-    withSource(file, project, sourceFile, (sourceFile, checker, text, lineStarts) =>
-      collectDuplicateTypeCandidates(sourceFile, checker, text, lineStarts, file, duplicateCandidates, nameKeys),
-    ),
+  const keySets = Array.from(nameKeys, (key) => new Set(JSON.parse(key)));
+  // Only a declaration resolving to a changed name set joins a group.
+  // So a file whose shapes cannot is neither routed nor read.
+  // Exception, on invalid code: a redeclared script type takes earlier names.
+  const mayMatch = ([file]) => {
+    const own = shapes[file];
+    if (!own) return true;
+    return own.some(({ names, is_open: isOpen }) =>
+      keySets.some(
+        (keys) =>
+          (isOpen ? names.length <= keys.size : names.length === keys.size) && names.every((name) => keys.has(name)),
+      ),
+    );
+  };
+  const kept = others.filter(mayMatch);
+  const skipped = others.filter((pair) => !mayMatch(pair));
+  routeAll(
+    kept,
+    (file, project, sourceFile) =>
+      withSource(file, project, sourceFile, (sourceFile, checker, text, lineStarts) =>
+        collectDuplicateTypeCandidates(sourceFile, checker, text, lineStarts, file, duplicateCandidates, nameKeys),
+      ),
+    skipped,
   );
 }
 

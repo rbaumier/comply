@@ -6,6 +6,8 @@
 //! checked file needs is never opened.
 //! In a partial scan, only a type declaration makes an unchanged file a
 //! duplicate-type reference.
+//! The probe sends the sidecar each reference's object shapes.
+//! The sidecar then skips references no changed type can match.
 //!
 //! The probe keeps a file whenever oxc could read it unlike tsgo:
 //! - a parse error, a panic, an unreadable file or an unknown extension;
@@ -22,8 +24,8 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BinaryExpression, LogicalExpression, TSInterfaceDeclaration, TSTypeAliasDeclaration,
-    UnaryExpression,
+    BinaryExpression, LogicalExpression, PropertyKey, TSInterfaceDeclaration, TSSignature, TSType,
+    TSTypeAliasDeclaration, UnaryExpression,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -101,17 +103,66 @@ impl Probe {
         self.needed.is_none_or(|needed| syntax.intersects(needed))
     }
 
-    /// Whether the file at `path` declares an interface or a type alias.
-    /// Both declarations start with their keyword, so a file holding neither
-    /// word is not parsed.
-    pub(super) fn declares_type(&mut self, path: &Path) -> bool {
+    /// How a partial scan reads the unchanged file at `path`.
+    /// Only a type declaration makes it a duplicate-type reference.
+    /// A file without the `interface` or `type` keyword is not parsed.
+    pub(super) fn reference(&mut self, path: &Path) -> Reference {
         let Some((src, source_type)) = read_source(path) else {
-            return true;
+            return Reference::Keep { shapes: None };
         };
         if !src.contains("interface") && !src.contains("type") {
-            return false;
+            return Reference::Skip;
         }
-        source_syntax(&src, source_type, &mut self.alloc).declares_type()
+        match scan_source(&src, source_type, &mut self.alloc, Some(Vec::new())) {
+            None => Reference::Keep { shapes: None },
+            Some(scan) if !scan.syntax.declares_type() => Reference::Skip,
+            Some(scan) => Reference::Keep {
+                shapes: scan.shapes,
+            },
+        }
+    }
+}
+
+/// What a partial scan does with an unchanged file.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Reference {
+    /// It declares no type, so it holds no duplicate-type candidate.
+    Skip,
+    /// It may hold one, among its object `shapes`.
+    /// `None`: oxc may read it unlike tsgo, so any shape is possible.
+    Keep { shapes: Option<Vec<TypeShape>> },
+}
+
+/// The own property names of an interface or a `type X = { … }`.
+/// The checker resolves a closed shape to exactly `names`.
+/// It resolves an open one to a superset of `names`.
+/// Heritage, merging, augmentation or a computed key open a shape.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct TypeShape {
+    /// Sorted and deduplicated, unescaped as the checker spells them.
+    names: Vec<String>,
+    is_open: bool,
+}
+
+impl TypeShape {
+    fn new(members: &[TSSignature<'_>], mut is_open: bool) -> Self {
+        let mut names = Vec::new();
+        for member in members {
+            let (computed, key) = match member {
+                TSSignature::TSPropertySignature(p) => (p.computed, &p.key),
+                TSSignature::TSMethodSignature(m) => (m.computed, &m.key),
+                // Call, construct and index signatures name no property.
+                _ => continue,
+            };
+            match key {
+                PropertyKey::StaticIdentifier(id) if !computed => names.push(id.name.to_string()),
+                PropertyKey::StringLiteral(lit) if !computed => names.push(lit.value.to_string()),
+                _ => is_open = true,
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        Self { names, is_open }
     }
 }
 
@@ -126,26 +177,47 @@ fn read_source(path: &Path) -> Option<(String, SourceType)> {
 }
 
 fn source_syntax(src: &str, source_type: SourceType, alloc: &mut Allocator) -> ProbeSyntax {
-    if src.contains("<!--") || src.contains("-->") {
-        return ProbeSyntax::ALL;
-    }
-    let Some((syntax, is_module)) = parse_syntax(src, source_type, alloc) else {
-        return ProbeSyntax::ALL;
-    };
-    if is_module {
-        return syntax;
-    }
-    parse_syntax(src, source_type.with_module(true), alloc)
-        .map_or(ProbeSyntax::ALL, |(module_syntax, _)| syntax | module_syntax)
+    scan_source(src, source_type, alloc, None).map_or(ProbeSyntax::ALL, |scan| scan.syntax)
 }
 
-/// The syntax found by one parse, and whether it resolved as a module.
-/// `None` when the parse failed or panicked.
-fn parse_syntax(
+/// What the parses of a file found.
+struct Scan {
+    syntax: ProbeSyntax,
+    /// Collected only when the scan was started with `Some`.
+    shapes: Option<Vec<TypeShape>>,
+}
+
+/// The scan of `src`, collecting shapes into `shapes` when `Some`.
+/// `None`: oxc may read it unlike tsgo (see the module doc).
+fn scan_source(
     src: &str,
     source_type: SourceType,
     alloc: &mut Allocator,
-) -> Option<(ProbeSyntax, bool)> {
+    shapes: Option<Vec<TypeShape>>,
+) -> Option<Scan> {
+    if src.contains("<!--") || src.contains("-->") {
+        return None;
+    }
+    let (scan, is_module) = parse_scan(src, source_type, alloc, shapes)?;
+    if is_module {
+        return Some(scan);
+    }
+    let (module_scan, _) = parse_scan(src, source_type.with_module(true), alloc, scan.shapes)?;
+    Some(Scan {
+        syntax: scan.syntax | module_scan.syntax,
+        shapes: module_scan.shapes,
+    })
+}
+
+/// One parse's scan, appended to `shapes`, and whether it is a module.
+/// `None` when the parse failed or panicked.
+/// `None` too when oxc upgraded a file without `import`/`export` to a module.
+fn parse_scan(
+    src: &str,
+    source_type: SourceType,
+    alloc: &mut Allocator,
+    shapes: Option<Vec<TypeShape>>,
+) -> Option<(Scan, bool)> {
     alloc.reset();
     let allocator = &*alloc;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -159,11 +231,18 @@ fn parse_syntax(
             && is_module
             && !program.body.iter().any(|s| s.is_module_declaration())
         {
-            return Some((ProbeSyntax::ALL, true));
+            return None;
         }
-        let mut visitor = SyntaxVisitor::default();
+        let mut visitor = SyntaxVisitor {
+            syntax: ProbeSyntax::default(),
+            shapes,
+        };
         visitor.visit_program(program);
-        Some((visitor.syntax, is_module))
+        let scan = Scan {
+            syntax: visitor.syntax,
+            shapes: visitor.shapes,
+        };
+        Some((scan, is_module))
     }))
     .ok()
     .flatten()
@@ -171,9 +250,10 @@ fn parse_syntax(
 
 /// Sets a bit per hit and always descends.
 /// A hit can nest another rule's syntax: `typeof (x ?? null)`.
-#[derive(Default)]
 struct SyntaxVisitor {
     syntax: ProbeSyntax,
+    /// `Some` collects the object shapes, nested declarations included.
+    shapes: Option<Vec<TypeShape>>,
 }
 
 impl<'a> Visit<'a> for SyntaxVisitor {
@@ -200,11 +280,23 @@ impl<'a> Visit<'a> for SyntaxVisitor {
 
     fn visit_ts_interface_declaration(&mut self, it: &TSInterfaceDeclaration<'a>) {
         self.syntax = self.syntax | ProbeSyntax::TYPE_DECL;
+        if let Some(shapes) = &mut self.shapes {
+            shapes.push(TypeShape::new(&it.body.body, true));
+        }
         walk::walk_ts_interface_declaration(self, it);
     }
 
     fn visit_ts_type_alias_declaration(&mut self, it: &TSTypeAliasDeclaration<'a>) {
         self.syntax = self.syntax | ProbeSyntax::TYPE_DECL;
+        if let Some(shapes) = &mut self.shapes {
+            let mut ty = &it.type_annotation;
+            while let TSType::TSParenthesizedType(paren) = ty {
+                ty = &paren.type_annotation;
+            }
+            if let TSType::TSTypeLiteral(literal) = ty {
+                shapes.push(TypeShape::new(&literal.members, false));
+            }
+        }
         walk::walk_ts_type_alias_declaration(self, it);
     }
 }
@@ -329,7 +421,10 @@ mod tests {
         let mut probe = Probe::for_rules(&[]);
         assert_eq!(probe.syntax(Path::new("/nonexistent/a.ts")), ALL);
         assert_eq!(probe.syntax(Path::new("/nonexistent/a.txt")), ALL);
-        assert!(probe.declares_type(Path::new("/nonexistent/a.ts")));
+        assert_eq!(
+            probe.reference(Path::new("/nonexistent/a.ts")),
+            Reference::Keep { shapes: None }
+        );
     }
 
     #[test]
@@ -340,6 +435,116 @@ mod tests {
         );
         assert_eq!(syntax("a.mts", "export const f = <T,>(x: T) => x ?? null;"), COALESCE);
         assert_eq!(syntax("a.cts", r#"const a = "k" in o;"#), IN);
+    }
+
+    /// The probe's reading of `src` as an unchanged file named `file_name`.
+    fn reference_of(file_name: &str, src: &str) -> Reference {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(file_name);
+        std::fs::write(&path, src).unwrap();
+        Probe::for_rules(&[]).reference(&path)
+    }
+
+    fn shapes_of(src: &str) -> Vec<TypeShape> {
+        match reference_of("a.ts", src) {
+            Reference::Keep { shapes: Some(shapes) } => shapes,
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+
+    fn shape(names: &[&str], is_open: bool) -> TypeShape {
+        TypeShape {
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            is_open,
+        }
+    }
+
+    #[test]
+    fn a_type_literal_is_closed_with_sorted_deduped_names() {
+        assert_eq!(
+            shapes_of(
+                "export type T = { b: 1; a(): void; a(x: 1): void; get c(): 1; set c(v: 1);                  (x: 1): 1; new (x: 1): T; [k: string]: unknown };"
+            ),
+            [shape(&["a", "b", "c"], false)]
+        );
+        assert_eq!(shapes_of("export type P = ({ a: 1 });"), [shape(&["a"], false)]);
+        assert_eq!(shapes_of("export type U = { a: 1 } | { b: 1 };"), []);
+    }
+
+    #[test]
+    fn an_interface_is_open() {
+        assert_eq!(
+            shapes_of("export interface I extends J { a: 1 }"),
+            [shape(&["a"], true)]
+        );
+        assert_eq!(shapes_of("export interface E {}"), [shape(&[], true)]);
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_plain_name_opens_the_shape() {
+        assert_eq!(
+            shapes_of("declare const k: \"x\";\nexport type T = { [k]: 1; a: 1 };"),
+            [shape(&["a"], true)]
+        );
+        assert_eq!(shapes_of("export type T = { 1: 1; a: 1 };"), [shape(&["a"], true)]);
+        assert_eq!(shapes_of("export type T = { 0x1: 1 };"), [shape(&[], true)]);
+    }
+
+    // The checker's property names are unescaped and keep leading underscores.
+    #[test]
+    fn names_are_spelled_as_the_checker_spells_them() {
+        assert_eq!(
+            shapes_of("export type T = { __proto__: 1; __x: 1; \"a\\u0062c\": 1; \\u0064ef: 1 };"),
+            [shape(&["__proto__", "__x", "abc", "def"], false)]
+        );
+    }
+
+    #[test]
+    fn only_the_declaration_s_own_members_name_it() {
+        assert_eq!(
+            shapes_of("export interface A { b: { x: 1; y: 2; z: 3; w: 4 }; c: 1 }"),
+            [shape(&["b", "c"], true)]
+        );
+        assert_eq!(shapes_of("export type T = { b: { x: 1 } };"), [shape(&["b"], false)]);
+    }
+
+    #[test]
+    fn nested_declarations_are_collected() {
+        assert_eq!(
+            shapes_of(
+                "export function f() { type L = { p: 1 }; return 1; }\n\
+                 export namespace N { export interface M { q: 1 } }"
+            ),
+            [shape(&["p"], false), shape(&["q"], true)]
+        );
+    }
+
+    #[test]
+    fn a_script_collects_the_shapes_of_both_goals() {
+        assert_eq!(
+            shapes_of("type T = { a: 1 };"),
+            [shape(&["a"], false), shape(&["a"], false)]
+        );
+    }
+
+    #[test]
+    fn a_file_oxc_may_read_unlike_tsgo_has_unknown_shapes() {
+        for src in [
+            "export type T = ;",
+            "x <!-- 1;\ntype T = { a: 1 };",
+            "await 1;\ntype T = { a: 1 };",
+        ] {
+            assert_eq!(reference_of("a.ts", src), Reference::Keep { shapes: None }, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_file_without_a_type_declaration_is_skipped() {
+        assert_eq!(reference_of("a.ts", "export const a = 1;"), Reference::Skip);
+        assert_eq!(
+            reference_of("a.ts", "const typeName = 1;\nexport const b = typeName;"),
+            Reference::Skip
+        );
     }
 
     #[test]
