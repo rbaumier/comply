@@ -49,6 +49,12 @@ const TSRS_LINT_FLOOR: &str = "0.21.0-ts7.1.0-beta";
 /// Older tsgolint panics with `unknown rule` on comply's rule set.
 const TSGOLINT_FLOOR: &str = "0.13.0";
 const BACKEND_INSTALL_CMD: &str = "npm install -g tsrs";
+const TSRS_LINT: &str = "tsrs-lint";
+const TSGOLINT: &str = "tsgolint";
+/// Measured on 1.8k TS files: CPU ÷2, peak RSS ÷3.7.
+/// `--staged` only shows RSS ÷1.9.
+const TSGOLINT_FALLBACK_NOTICE: &str = "type-aware rules use tsgolint; tsrs uses ~2x less CPU and \
+up to ~3.5x less memory. Install it: npm install -g tsrs (or npm install -D tsrs)";
 
 const OXLINT_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -58,6 +64,14 @@ pub struct TypeAwareBackend {
     pub name: &'static str,
     pub path: PathBuf,
     pub version: String,
+}
+
+impl TypeAwareBackend {
+    /// Advice to install tsrs on the tsgolint fallback.
+    #[must_use]
+    pub fn fallback_notice(&self) -> Option<&'static str> {
+        (self.name == TSGOLINT).then_some(TSGOLINT_FALLBACK_NOTICE)
+    }
 }
 
 /// Find oxlint on `path_env` and enforce its minimum version.
@@ -104,8 +118,8 @@ pub fn resolve_backend(
 ) -> Result<TypeAwareBackend, ToolchainError> {
     let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     let candidates = [
-        ("tsrs-lint", "tsrs", TSRS_LINT_FLOOR),
-        ("tsgolint", "oxlint-tsgolint", TSGOLINT_FLOOR),
+        (TSRS_LINT, "tsrs", TSRS_LINT_FLOOR),
+        (TSGOLINT, "oxlint-tsgolint", TSGOLINT_FLOOR),
     ];
     let Some((name, package, floor, path)) =
         candidates.into_iter().find_map(|(name, package, floor)| {
@@ -1408,6 +1422,25 @@ mod tests {
         assert_eq!(backend.name, "tsrs-lint");
         assert_eq!(backend.path, local);
         assert_eq!(backend.version, "7.1.0-rc.4");
+        assert_eq!(backend.fallback_notice(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_tsrs_lint_wins_over_local_tsgolint() {
+        let (_tmp, tmp) = canonical_tmp();
+        let project = tmp.join("proj");
+        install_package(&project, "oxlint-tsgolint", "0.21.1", "tsgolint");
+        let global = tmp.join("global");
+        let bin = install_package(&global, "tsrs", "7.1.0", "tsrs-lint");
+        let path = path_env(&tmp, "1.98.0", &[global.join("node_modules/.bin")]);
+
+        let backend =
+            resolve_backend(&project, Some(&path)).expect("type-aware run resolves a backend");
+
+        assert_eq!(backend.name, "tsrs-lint");
+        assert_eq!(backend.path, bin);
+        assert_eq!(backend.fallback_notice(), None);
     }
 
     /// A canonical temp root, so symlinked tempdirs compare equal.
@@ -1440,6 +1473,9 @@ mod tests {
         assert_eq!(backend.name, "tsgolint");
         assert_eq!(backend.path, bin);
         assert_eq!(backend.version, "7.0.2009");
+        let notice = backend.fallback_notice().expect("tsgolint fallback advises tsrs");
+        assert!(notice.contains("tsgolint"), "{notice}");
+        assert!(notice.contains("npm install -g tsrs"), "{notice}");
     }
 
     #[cfg(unix)]

@@ -841,19 +841,94 @@ fn ts_project_with_local_tsrs() -> TempDir {
 /// A `package.json` and a local tsrs-lint 7.1.0-rc.4 in `root`.
 #[cfg(unix)]
 fn install_local_tsrs(root: &std::path::Path) {
+    install_local_backend(root, "tsrs", "7.1.0-rc.4", "tsrs-lint");
+}
+
+/// A `package.json` and a local `bin` of `package` in `root`.
+#[cfg(unix)]
+fn install_local_backend(root: &std::path::Path, package: &str, version: &str, bin: &str) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(root.join("node_modules/tsrs/bin")).unwrap();
+    let package_dir = root.join("node_modules").join(package);
+    std::fs::create_dir_all(package_dir.join("bin")).unwrap();
     std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
     std::fs::write(root.join("package.json"), r#"{"name":"fixture"}"#).unwrap();
     std::fs::write(
-        root.join("node_modules/tsrs/package.json"),
-        r#"{"name":"tsrs","version":"7.1.0-rc.4"}"#,
+        package_dir.join("package.json"),
+        format!(r#"{{"name":"{package}","version":"{version}"}}"#),
     )
     .unwrap();
-    let bin = root.join("node_modules/tsrs/bin/tsrs-lint");
-    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::os::unix::fs::symlink(&bin, root.join("node_modules/.bin/tsrs-lint")).unwrap();
+    let target = package_dir.join("bin").join(bin);
+    std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&target, root.join("node_modules/.bin").join(bin)).unwrap();
+}
+
+/// `comply --json` on a TS project holding one local backend.
+/// No tsconfig: the sidecar skips.
+/// `PATH` hides any host tsrs-lint or tsgolint.
+/// Returns (stdout, stderr, type-aware handoffs).
+#[cfg(unix)]
+fn comply_json_with_backend(package: &str, version: &str, bin: &str) -> (String, String, String) {
+    let oxlint = common::fake_oxlint_dir();
+    let host_node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("node"))
+        .find(|node| node.is_file())
+        .expect("the type-aware sidecar needs node on PATH");
+    let node_dir = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(host_node, node_dir.path().join("node")).unwrap();
+    let project = TempDir::new().unwrap();
+    std::fs::create_dir_all(project.path().join("src")).unwrap();
+    std::fs::write(project.path().join("src/index.ts"), "export const answer = 42;\n").unwrap();
+    install_local_backend(project.path(), package, version, bin);
+
+    let out = common::comply()
+        .env(
+            "PATH",
+            format!(
+                "{}:{}:/usr/bin:/bin",
+                oxlint.path().display(),
+                node_dir.path().display()
+            ),
+        )
+        .current_dir(project.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+
+    assert!(matches!(out.status.code(), Some(0 | 1)), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+    assert!(parsed.is_array(), "{stdout}");
+    let handoff = std::fs::read_to_string(oxlint.path().join("handoff.txt")).unwrap();
+    (stdout, String::from_utf8(out.stderr).unwrap(), handoff)
+}
+
+#[cfg(unix)]
+#[test]
+fn tsgolint_fallback_warns_once_on_stderr_not_in_json() {
+    let (stdout, stderr, handoff) =
+        comply_json_with_backend("oxlint-tsgolint", "0.21.1", "tsgolint");
+
+    assert!(!handoff.is_empty(), "no type-aware oxlint call");
+    for line in handoff.lines() {
+        assert!(line.ends_with("node_modules/.bin/tsgolint"), "{line}");
+    }
+    let notice = "comply: type-aware rules use tsgolint";
+    assert_eq!(stderr.matches(notice).count(), 1, "{stderr}");
+    assert!(stderr.contains("npm install -g tsrs"), "{stderr}");
+    assert!(!stdout.contains("tsrs"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn tsrs_backend_prints_no_fallback_warning() {
+    let (_, stderr, handoff) = comply_json_with_backend("tsrs", "7.1.0-rc.4", "tsrs-lint");
+
+    assert!(!handoff.is_empty(), "no type-aware oxlint call");
+    for line in handoff.lines() {
+        assert!(line.ends_with("node_modules/.bin/tsrs-lint"), "{line}");
+    }
+    assert!(!stderr.contains("use tsgolint"), "{stderr}");
 }
 
 #[cfg(unix)]
