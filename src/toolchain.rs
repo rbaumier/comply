@@ -1,14 +1,16 @@
 //! Mandatory external toolchains.
 //!
-//! comply delegates part of its rule set to programs it does not own: clippy,
-//! cargo-shear, oxlint, and the typescript-go checker behind the
-//! type-aware sidecar. None is optional. Skipping one would silently
-//! under-report, so comply refuses to run rather than print a false "clean".
+//! comply delegates rules to programs it does not own.
+//! clippy, cargo-shear and oxlint are three of them.
+//! The TypeScript 7 checker behind the type-aware sidecar is the fourth.
+//! None is optional: skipping one would silently under-report.
+//! comply refuses to run rather than print a false "clean".
 //!
 //! A refusal is a diagnosis, not a crash. This type is what every refusal
 //! raises, so `main` can answer with the remedy instead of a bug-report banner.
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 /// A toolchain comply requires but cannot use.
 #[derive(Debug, thiserror::Error)]
@@ -75,6 +77,51 @@ pub(crate) fn require_at_least(
     })
 }
 
+/// The Node bin `name`, nearest local install first.
+/// It is `node_modules/.bin/<name>` in `start` or an ancestor.
+/// Else it is the first `name` on `path_env`.
+pub(crate) fn find_node_bin(start: &Path, name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    start
+        .ancestors()
+        .map(|dir| dir.join("node_modules/.bin").join(name))
+        .find(|bin| bin.is_file())
+        .or_else(|| find_on_path(name, path_env))
+}
+
+pub(crate) fn find_on_path(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path_env?)
+        .map(|dir| dir.join(name))
+        .find(|bin| bin.is_file())
+}
+
+/// An npm package found behind one of its bins.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InstalledPackage {
+    /// The directory holding the package's `package.json`.
+    pub dir: PathBuf,
+    pub version: String,
+}
+
+/// The `package` owning `bin`.
+///
+/// npm links `bin` into the package. A pnpm shim stays in `.bin`.
+/// Each ancestor therefore also probes its `node_modules/<package>`.
+pub(crate) fn installed_package(bin: &Path, package: &str) -> Option<InstalledPackage> {
+    let bin = std::fs::canonicalize(bin).ok()?;
+    bin.parent()?.ancestors().find_map(|dir| {
+        let read = |dir: PathBuf| -> Option<(PathBuf, serde_json::Value)> {
+            let manifest = std::fs::read_to_string(dir.join("package.json")).ok()?;
+            Some((dir, serde_json::from_str(&manifest).ok()?))
+        };
+        let (dir, manifest) = read(dir.to_path_buf())
+            .filter(|(_, manifest)| manifest["name"] == package)
+            .or_else(|| read(dir.join("node_modules").join(package)))?;
+        let version = manifest["version"].as_str()?.to_owned();
+        Some(InstalledPackage { dir, version })
+    })
+}
+
 /// `GOGC` for the Go type checkers: tsgolint and typescript-go.
 /// Their heap is almost all live.
 /// `GOGC=100` re-marks it on every doubling.
@@ -96,6 +143,41 @@ fn go_gc_override(
 ) -> Option<(&'static str, &'static str)> {
     let is_user_tuned = lookup("GOGC").is_some() || lookup("GOMEMLIMIT").is_some();
     (!is_user_tuned).then_some(("GOGC", TYPE_CHECKER_GOGC))
+}
+
+/// Fake npm installs for the tests of every toolchain lookup.
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    use std::path::{Path, PathBuf};
+
+    /// A canonical temp root, so symlinked tempdirs compare equal.
+    pub(crate) fn canonical_tmp() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        (dir, root)
+    }
+
+    pub(crate) fn write_executable(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// npm layout: `root/node_modules/<package>/bin/<bin>`, linked from `.bin`.
+    pub(crate) fn install_package(root: &Path, package: &str, version: &str, bin: &str) -> PathBuf {
+        let package_dir = root.join("node_modules").join(package);
+        write_executable(&package_dir.join("bin").join(bin), "exit 0");
+        std::fs::write(
+            package_dir.join("package.json"),
+            format!(r#"{{"name":"{package}","version":"{version}"}}"#),
+        )
+        .unwrap();
+        let link = root.join("node_modules/.bin").join(bin);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(package_dir.join("bin").join(bin), &link).unwrap();
+        link
+    }
 }
 
 #[cfg(test)]
@@ -152,5 +234,48 @@ mod tests {
             "oxlint 1.80.0 at /usr/local/bin/oxlint is too old (need >= 1.92). \
              Install: npm install -g oxlint"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_node_bin_prefers_the_nearest_local_bin_over_path() {
+        use test_support::{canonical_tmp, install_package};
+        let (_tmp, tmp) = canonical_tmp();
+        let project = tmp.join("proj");
+        let global = install_package(&tmp.join("global"), "tsrs", "7.1.0", "tsrs-lint");
+        let path = std::env::join_paths([global.parent().unwrap()]).unwrap();
+        let nested = project.join("packages/app");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        assert_eq!(find_node_bin(&nested, "tsrs-lint", Some(&path)), Some(global));
+
+        let local = install_package(&project, "tsrs", "7.1.0", "tsrs-lint");
+        assert_eq!(find_node_bin(&nested, "tsrs-lint", Some(&path)), Some(local));
+        assert_eq!(find_node_bin(&nested, "tsgolint", Some(&path)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_package_resolves_an_npm_link_and_a_pnpm_shim() {
+        use test_support::{canonical_tmp, install_package, write_executable};
+        let (_tmp, tmp) = canonical_tmp();
+        let npm = tmp.join("npm");
+        let link = install_package(&npm, "tsrs", "7.1.0", "tsrs-lint");
+        // pnpm: a shell shim in `.bin`, the package beside it.
+        let pnpm = tmp.join("pnpm");
+        install_package(&pnpm, "tsrs", "7.1.2", "tsrs");
+        let shim = pnpm.join("node_modules/.bin/tsrs-lint");
+        write_executable(&shim, "exec node ../tsrs/bin/tsrs-lint");
+
+        for (bin, root, version) in [(link, npm, "7.1.0"), (shim, pnpm, "7.1.2")] {
+            assert_eq!(
+                installed_package(&bin, "tsrs"),
+                Some(InstalledPackage {
+                    dir: root.join("node_modules/tsrs"),
+                    version: version.to_owned(),
+                })
+            );
+            assert_eq!(installed_package(&bin, "oxlint-tsgolint"), None);
+        }
     }
 }

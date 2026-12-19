@@ -33,7 +33,9 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
 use crate::project::ProjectCtx;
 use crate::rules::meta::RuleMeta;
-use crate::toolchain::{ToolchainError, require_at_least};
+use crate::toolchain::{
+    ToolchainError, find_node_bin, find_on_path, installed_package, require_at_least,
+};
 use schema::{OxlintDiag, OxlintOutput};
 
 /// Argument bytes per oxlint call: ¾ of macOS's 1 MiB `ARG_MAX`.
@@ -116,20 +118,13 @@ pub fn resolve_backend(
     start: &Path,
     path_env: Option<&OsStr>,
 ) -> Result<TypeAwareBackend, ToolchainError> {
-    let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     let candidates = [
         (TSRS_LINT, "tsrs", TSRS_LINT_FLOOR),
         (TSGOLINT, "oxlint-tsgolint", TSGOLINT_FLOOR),
     ];
     let Some((name, package, floor, path)) =
         candidates.into_iter().find_map(|(name, package, floor)| {
-            let local = start
-                .ancestors()
-                .map(|dir| dir.join("node_modules/.bin").join(name))
-                .find(|bin| bin.is_file());
-            local
-                .or_else(|| find_on_path(name, path_env))
-                .map(|path| (name, package, floor, path))
+            find_node_bin(start, name, path_env).map(|path| (name, package, floor, path))
         })
     else {
         return Err(ToolchainError::Missing {
@@ -137,40 +132,19 @@ pub fn resolve_backend(
             install_cmd: BACKEND_INSTALL_CMD.to_owned(),
         });
     };
-    let version = package_version(&path, package).ok_or_else(|| ToolchainError::Unusable {
-        what: format!(
-            "cannot read the {package} version installed behind {}",
-            path.display()
-        ),
-    })?;
+    let version = installed_package(&path, package)
+        .ok_or_else(|| ToolchainError::Unusable {
+            what: format!(
+                "cannot read the {package} version installed behind {}",
+                path.display()
+            ),
+        })?
+        .version;
     require_at_least(name, &version, &path, floor, BACKEND_INSTALL_CMD)?;
     Ok(TypeAwareBackend {
         name,
         path,
         version,
-    })
-}
-
-fn find_on_path(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
-    std::env::split_paths(path_env?)
-        .map(|dir| dir.join(name))
-        .find(|bin| bin.is_file())
-}
-
-/// The version in the `package.json` of `package` owning `bin`.
-///
-/// npm links `bin` into the package. A pnpm shim stays in `.bin`.
-/// Each ancestor therefore also probes its `node_modules/<package>`.
-fn package_version(bin: &Path, package: &str) -> Option<String> {
-    let bin = std::fs::canonicalize(bin).ok()?;
-    bin.parent()?.ancestors().find_map(|dir| {
-        let read = |manifest: PathBuf| -> Option<serde_json::Value> {
-            serde_json::from_str(&std::fs::read_to_string(manifest).ok()?).ok()
-        };
-        let own = read(dir.join("package.json"))
-            .filter(|manifest| manifest["name"] == package)
-            .or_else(|| read(dir.join("node_modules").join(package).join("package.json")))?;
-        own["version"].as_str().map(str::to_owned)
     })
 }
 
@@ -770,6 +744,8 @@ fn into_diagnostic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::toolchain::test_support::{canonical_tmp, install_package, write_executable};
 
     #[test]
     fn fallback_position_is_one_one_not_zero_zero() {
@@ -1371,30 +1347,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    fn write_executable(path: &Path, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    /// npm layout: `root/node_modules/<package>/bin/<bin>`, linked from `.bin`.
-    #[cfg(unix)]
-    fn install_package(root: &Path, package: &str, version: &str, bin: &str) -> PathBuf {
-        let package_dir = root.join("node_modules").join(package);
-        write_executable(&package_dir.join("bin").join(bin), "exit 0");
-        std::fs::write(
-            package_dir.join("package.json"),
-            format!(r#"{{"name":"{package}","version":"{version}"}}"#),
-        )
-        .unwrap();
-        let link = root.join("node_modules/.bin").join(bin);
-        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(package_dir.join("bin").join(bin), &link).unwrap();
-        link
-    }
-
     /// A `PATH`: a fake `oxlint` at `oxlint_version`, then `extra`.
     #[cfg(unix)]
     fn path_env(root: &Path, oxlint_version: &str, extra: &[PathBuf]) -> std::ffi::OsString {
@@ -1441,14 +1393,6 @@ mod tests {
         assert_eq!(backend.name, "tsrs-lint");
         assert_eq!(backend.path, bin);
         assert_eq!(backend.fallback_notice(), None);
-    }
-
-    /// A canonical temp root, so symlinked tempdirs compare equal.
-    #[cfg(unix)]
-    fn canonical_tmp() -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        (dir, root)
     }
 
     #[cfg(unix)]

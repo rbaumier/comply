@@ -62,6 +62,29 @@ pub fn path_with(fake_oxlint: &TempDir) -> String {
     )
 }
 
+/// A `package.json` and a local `bin` of `package` in `root`.
+/// Its `exports` hold no checker API.
+/// The sidecar falls back to typescript-go.
+#[cfg(unix)]
+pub fn install_local_backend(root: &std::path::Path, package: &str, version: &str, bin: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let package_dir = root.join("node_modules").join(package);
+    fs::create_dir_all(package_dir.join("bin")).unwrap();
+    fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    fs::write(root.join("package.json"), r#"{"name":"fixture"}"#).unwrap();
+    fs::write(
+        package_dir.join("package.json"),
+        format!(
+            r#"{{"name":"{package}","version":"{version}","exports":{{"./package.json":"./package.json"}}}}"#
+        ),
+    )
+    .unwrap();
+    let target = package_dir.join("bin").join(bin);
+    fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&target, root.join("node_modules/.bin").join(bin)).unwrap();
+}
+
 /// Run git in `dir` and fail the test with its stderr if it does not succeed.
 pub fn git(dir: &std::path::Path, args: &[&str]) {
     let out = std::process::Command::new("git")

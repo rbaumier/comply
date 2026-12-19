@@ -2,12 +2,16 @@
 //!
 //! Runs comply's custom type-aware rules (`Backend::TypeAware`) that need a
 //! resolved TypeScript program — type queries, structural comparison — which
-//! no in-process tree-sitter pass can answer. comply drives a TypeScript
-//! checker (typescript-go, from `typescript` >= 7, its side-by-side alias
-//! `@typescript/native`, or else `@typescript/native-preview`) through a Node sidecar: it sends
-//! the files grouped by nearest tsconfig, the project-reference graph and the enabled rule
-//! ids. The sidecar checks each file in the program of the config that lists it, opening
-//! a program only when a file needs it, and returns the violations as JSON.
+//! no in-process tree-sitter pass can answer.
+//! comply drives a TypeScript 7 checker through a Node sidecar.
+//! It is tsrs >= 7.1 when that backs oxlint's `tsrs-lint`.
+//! Else it is typescript-go: `typescript` >= 7, then `@typescript/native`,
+//! then `@typescript/native-preview`.
+//! comply sends the files grouped by nearest tsconfig.
+//! It adds the project-reference graph and the enabled rule ids.
+//! The program of the config listing a file checks it.
+//! It opens a program only when a file needs it.
+//! It returns the violations as JSON.
 //!
 //! Invoked when at least one rule needing that program is still enabled for
 //! the project (`main::type_aware_rules_active`). Building the program
@@ -16,7 +20,7 @@
 //!
 //! Failure handling splits by cause, because silently skipping the phase makes
 //! a clean exit indistinguishable from "the toolchain wasn't there". A
-//! *toolchain* failure — `node` absent, none of `typescript` >= 7,
+//! *toolchain* failure — `node` absent, neither tsrs nor any of `typescript` >= 7,
 //! `@typescript/native` or `@typescript/native-preview` resolvable, the checker API failing to
 //! initialize, or the program snapshot failing — is a hard `ToolchainError`:
 //! non-zero exit, and the remedy comply knows. A sidecar timeout fails the run
@@ -29,6 +33,7 @@
 mod probe;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -129,12 +134,17 @@ pub fn lint_files(
         "min_properties",
         crate::files::Language::TypeScript,
     );
-    let Some(request) = build_request(&files, &duplicate_references, &rule_ids, min_dup_properties)
+    let Some(mut request) =
+        build_request(&files, &duplicate_references, &rule_ids, min_dup_properties)
     else {
         eprintln!("comply: no tsconfig.json found — skipping type-aware rules.");
         return Ok(vec![]);
     };
 
+    let path_env = std::env::var_os("PATH");
+    if let Some(dir) = tsrs_api_dir(&request.project_dir, path_env.as_deref()) {
+        request.body["tsrs"] = serde_json::json!(lossy(&dir));
+    }
     let response = run_sidecar(&request.project_dir, &request.body.to_string())?;
 
     if let Some(err) = response.error.as_deref() {
@@ -249,6 +259,27 @@ fn build_request(
         project_dir,
         canon_to_orig,
     })
+}
+
+/// First tsrs tested against the sidecar's checker calls.
+const TSRS_API_FLOOR: &str = "7.1.0";
+
+/// The tsrs package dir behind oxlint's `tsrs-lint`.
+/// `None` when that tsrs predates the checker API.
+/// The sidecar prefers tsrs over typescript-go.
+/// It answers the same queries in half the CPU.
+fn tsrs_api_dir(project_dir: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let bin = crate::toolchain::find_node_bin(project_dir, "tsrs-lint", path_env)?;
+    let package = crate::toolchain::installed_package(&bin, "tsrs")?;
+    crate::toolchain::require_at_least(
+        "tsrs",
+        &package.version,
+        &package.dir,
+        TSRS_API_FLOOR,
+        "npm install -g tsrs",
+    )
+    .is_ok()
+    .then_some(package.dir)
 }
 
 /// Whether `node` is on PATH. Cached for the process lifetime.
@@ -448,11 +479,12 @@ fn wait_for_sidecar(child: &mut Child, timeout: Duration) -> Result<()> {
 fn sidecar_error(err: &str) -> ToolchainError {
     if err == "package-not-found" {
         ToolchainError::Missing {
-            what: "type-aware analysis needs the typescript-go API, but \
-                   none of typescript >= 7, @typescript/native or \
+            what: "type-aware analysis needs a TypeScript 7 checker API, but neither \
+                   tsrs >= 7.1 nor any of typescript >= 7, @typescript/native or \
                    @typescript/native-preview could be resolved from the project"
                 .to_owned(),
-            install_cmd: "npm install --save-dev typescript@^7".to_owned(),
+            install_cmd: "npm install -g tsrs, or npm install --save-dev typescript@^7"
+                .to_owned(),
         }
     } else {
         ToolchainError::Unusable {
@@ -771,6 +803,27 @@ mod tests {
         assert_eq!(request.project_dir, root.join("pkg"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn tsrs_api_dir_is_the_tsrs_behind_tsrs_lint_from_7_1_on() {
+        use crate::toolchain::test_support::{canonical_tmp, install_package};
+        let (_tmp, tmp) = canonical_tmp();
+        let empty_path = std::ffi::OsString::new();
+        let project = tmp.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        assert_eq!(tsrs_api_dir(&project, Some(&empty_path)), None, "no tsrs");
+
+        for (version, expected) in [
+            ("0.20.0", None),
+            ("7.1.0-rc.4", None),
+            ("7.1.0", Some(project.join("node_modules/tsrs"))),
+        ] {
+            let _ = std::fs::remove_dir_all(project.join("node_modules"));
+            install_package(&project, "tsrs", version, "tsrs-lint");
+            assert_eq!(tsrs_api_dir(&project, Some(&empty_path)), expected, "{version}");
+        }
+    }
+
     // ── fail-loud sidecar errors (#5941, #8109) ─────────────────────────────
 
     // A `package-not-found` cause is a hard error carrying the exact install
@@ -780,12 +833,12 @@ mod tests {
         let err = sidecar_error("package-not-found");
         assert!(
             matches!(&err, ToolchainError::Missing { install_cmd, .. }
-                if install_cmd == "npm install --save-dev typescript@^7"),
+                if install_cmd == "npm install -g tsrs, or npm install --save-dev typescript@^7"),
             "{err:?}"
         );
         assert!(
             err.to_string()
-                .starts_with("type-aware analysis needs the typescript-go API"),
+                .starts_with("type-aware analysis needs a TypeScript 7 checker API"),
             "{err}"
         );
         assert!(err.to_string().contains("@typescript/native or"), "{err}");
