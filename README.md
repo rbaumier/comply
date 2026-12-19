@@ -155,7 +155,7 @@ Run `comply explain <rule-id>` for the full rationale behind any of these, or br
   rustup component add clippy
   cargo install cargo-shear
   ```
-- For type-aware rules comply prefers **tsrs** (`tsrs-lint`) and falls back to tsgolint. A project-local `node_modules/.bin` install beats a global one.
+- For type-aware rules comply prefers **tsrs** (`tsrs-lint`): on a 1.8k-file TS app it uses ~2x less CPU and up to ~3.5x less memory than tsgolint. Install it globally (`npm install -g tsrs`) or as a devDependency (`npm install -D tsrs`); a project-local `node_modules/.bin` install beats a global one. Without tsrs, comply falls back to tsgolint and prints a one-line notice.
 
 ### Build
 

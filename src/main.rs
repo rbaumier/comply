@@ -1374,6 +1374,12 @@ impl<'scope> TsBackends<'scope> {
             let backend = is_type_aware
                 .then(|| oxlint::resolve_backend(&project_root, path_env.as_deref()))
                 .transpose()?;
+            if let Some(notice) = backend
+                .as_ref()
+                .and_then(oxlint::TypeAwareBackend::fallback_notice)
+            {
+                eprintln!("comply: {notice}");
+            }
             let t = Instant::now();
             let output = oxlint::lint_files_projectless(ts_files, config, backend.as_ref())?;
             Ok(OxlintRun {
