@@ -126,6 +126,28 @@ impl GlobSpace {
     }
 }
 
+/// Rule gate for one file.
+/// Its `[overrides]` globs resolve once.
+#[derive(Debug)]
+pub struct PathRules<'c> {
+    config: &'c Config,
+    matched: Vec<usize>,
+}
+
+impl PathRules<'_> {
+    /// Same answer as `Config::is_rule_enabled` for this file.
+    #[must_use]
+    pub fn is_enabled(&self, rule_id: &str) -> bool {
+        if self.config.is_rule_globally_disabled(rule_id) {
+            return false;
+        }
+        !self
+            .matched
+            .iter()
+            .any(|&idx| self.config.disable_lists[idx].iter().any(|d| d == rule_id))
+    }
+}
+
 impl Config {
     /// Defaults-only config — used by tests and as the base layer
     /// when no `comply.toml` is found in the project tree.
@@ -201,26 +223,21 @@ impl Config {
     ///   - per-glob `[overrides."<g>"] disable = [<id>]` (kills it for matches)
     #[must_use]
     pub fn is_rule_enabled(&self, rule_id: &str, file_path: &Path) -> bool {
-        if let Some(rule) = self.raw.rules.get(rule_id)
-            && rule.disabled == Some(true)
-        {
-            return false;
-        }
-        // No per-path overrides → the global `disabled` check above is the only
-        // gate. Skip the path normalization + glob match (both allocate) that
-        // would otherwise run once per (rule × file) on the engine hot path.
-        if self.glob_matcher.is_empty() {
-            return true;
-        }
-        // Globs are relative to the `comply.toml` directory.
-        // Paths may be `./`-prefixed, cwd-relative or absolute.
-        let relative = self.glob_space.relativize(file_path);
-        for idx in self.glob_matcher.matches(&*relative) {
-            if self.disable_lists[idx].iter().any(|d| d == rule_id) {
-                return false;
-            }
-        }
-        true
+        self.rules_for(file_path).is_enabled(rule_id)
+    }
+
+    /// Matches the `[overrides]` globs against `file_path` once.
+    /// Per-rule checks then cost no path work.
+    #[must_use]
+    pub fn rules_for(&self, file_path: &Path) -> PathRules<'_> {
+        let matched = if self.glob_matcher.is_empty() {
+            Vec::new()
+        } else {
+            // Globs are relative to the `comply.toml` directory.
+            // Paths may be `./`-prefixed, cwd-relative or absolute.
+            self.glob_matcher.matches(&*self.glob_space.relativize(file_path))
+        };
+        PathRules { config: self, matched }
     }
 
     /// True when the project has no per-glob `[overrides."..."]` blocks, so
@@ -976,6 +993,71 @@ mod tests {
         let outside = Path::new("/elsewhere/a.ts");
         assert!(cfg.is_rule_enabled("no-debugger", outside));
         assert!(!cfg.is_rule_enabled("no-console", outside));
+    }
+
+    /// `rules_for` answers like `is_rule_enabled`.
+    /// This holds for every spelling of the path.
+    #[test]
+    fn rules_for_agrees_with_is_rule_enabled() {
+        let project = TempDir::new().unwrap();
+        let real = project.path().join("real");
+        let link = project.path().join("link");
+        fs::create_dir_all(real.join("src")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fs::write(
+            link.join("comply.toml"),
+            r#"
+            [rules.no-alert]
+            disabled = true
+
+            [overrides."src/gen/**"]
+            disable = ["no-debugger"]
+
+            [overrides."**/a.ts"]
+            disable = ["no-console"]
+            "#,
+        )
+        .unwrap();
+        let mut cfg = Config::load_from(&link).unwrap();
+        cfg.glob_space = GlobSpace::new(&link, link.clone());
+        let canonical = real.canonicalize().unwrap();
+        let mut from_src = Config::load_from(&link).unwrap();
+        from_src.glob_space = GlobSpace::new(&link, link.join("src"));
+
+        // (config, path, no-alert, no-debugger, no-console, no-eval)
+        let cases: [(&Config, PathBuf, [bool; 4]); 8] = [
+            (&cfg, PathBuf::from("./src/gen/x.ts"), [false, false, true, true]),
+            (&cfg, PathBuf::from("src/gen/x.ts"), [false, false, true, true]),
+            (&cfg, link.join("src/gen/x.ts"), [false, false, true, true]),
+            (&cfg, canonical.join("src/gen/a.ts"), [false, false, false, true]),
+            (&cfg, link.join("src/app/x.ts"), [false, true, true, true]),
+            (&cfg, PathBuf::from("/elsewhere/src/gen/a.ts"), [false, true, false, true]),
+            (&from_src, PathBuf::from("./gen/x.ts"), [false, false, true, true]),
+            (&from_src, PathBuf::from("app/a.ts"), [false, true, false, true]),
+        ];
+        let ids = ["no-alert", "no-debugger", "no-console", "no-eval"];
+        for (config, path, expected) in &cases {
+            let rules = config.rules_for(path);
+            for (id, &want) in ids.iter().zip(expected) {
+                assert_eq!(rules.is_enabled(id), want, "{id} on {}", path.display());
+                assert_eq!(config.is_rule_enabled(id, path), want, "{id} on {}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn rules_for_without_overrides_follows_only_the_global_flag() {
+        let project = TempDir::new().unwrap();
+        fs::write(
+            project.path().join("comply.toml"),
+            "[rules.no-alert]\ndisabled = true\n",
+        )
+        .unwrap();
+        let cfg = Config::load_from(project.path()).unwrap();
+        assert!(cfg.path_overrides_empty());
+        let rules = cfg.rules_for(Path::new("src/gen/x.ts"));
+        assert!(!rules.is_enabled("no-alert"));
+        assert!(rules.is_enabled("no-debugger"));
     }
 
     #[test]

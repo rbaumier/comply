@@ -4,23 +4,20 @@
 //! readable and the walking machinery has its own home.
 
 use super::{LangDispatch, WorkerState};
-use crate::config::Config;
+use crate::config::PathRules;
 use crate::diagnostic::Diagnostic;
 use crate::rules::backend::CheckCtx;
 use crate::rules::walker::walk_tree_filtered;
-use std::path::Path;
 
 /// Multiplexed AST walk — dispatch table is shared, only states are per-file.
 /// Reuses `worker.enabled / states / per_rule_diags` so multi-rule traversal
 /// doesn't re-allocate per file.
-#[allow(clippy::too_many_arguments)] // hot path; threading state cheaper than packing
 pub(super) fn run_multiplexed_walk(
     ld: &LangDispatch,
     tree: &tree_sitter::Tree,
     ctx: &CheckCtx,
     source: &str,
-    path: &Path,
-    config: &Config,
+    rules: &PathRules,
     worker: &mut WorkerState,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -37,7 +34,7 @@ pub(super) fn run_multiplexed_walk(
                 .iter()
                 .zip(&ld.multiplexed_prefilters)
                 .map(|((meta, _), pf)| {
-                    meta.applies_to(ctx.file, path, config)
+                    meta.applies_to(ctx.file, rules)
                         && pf
                             .as_ref()
                             .is_none_or(|f| super::source_matches_prefilter(source, f))
@@ -104,12 +101,11 @@ pub(super) fn run_legacy_checks(
     tree: &tree_sitter::Tree,
     ctx: &CheckCtx,
     source: &str,
-    path: &Path,
-    config: &Config,
+    rules: &PathRules,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for ((meta, check), pf) in ld.legacy.iter().zip(&ld.legacy_prefilters) {
-        if !meta.applies_to(ctx.file, path, config) {
+        if !meta.applies_to(ctx.file, rules) {
             continue;
         }
         if let Some(f) = pf

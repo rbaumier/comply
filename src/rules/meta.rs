@@ -12,9 +12,7 @@
 //! by different mechanisms per language (tree-sitter for TS, clippy for Rust,
 //! oxlint for some JS rules) without fragmenting the user-facing id.
 
-use std::path::Path;
-
-use crate::config::Config;
+use crate::config::PathRules;
 use crate::diagnostic::Severity;
 use crate::rules::file_ctx::FileCtx;
 
@@ -52,13 +50,12 @@ pub struct RuleMeta {
 }
 
 impl RuleMeta {
-    /// Full applicability check: `is_rule_enabled` + directory-skip flags.
+    /// Full applicability check: rule gate plus directory-skip flags.
     ///
-    /// This is the single seam the engine uses to decide whether to run a rule
-    /// on a given file. All category/id knowledge lives in the rule's own META,
-    /// not in the engine.
-    pub fn applies_to(&self, file_ctx: &FileCtx, path: &Path, config: &Config) -> bool {
-        config.is_rule_enabled(self.id, path) && self.applies_to_file(file_ctx)
+    /// The engine decides through this one seam per file.
+    /// Category and id knowledge stays in the rule's META.
+    pub fn applies_to(&self, file_ctx: &FileCtx, rules: &PathRules) -> bool {
+        rules.is_enabled(self.id) && self.applies_to_file(file_ctx)
     }
 
     /// Path check only (no `is_rule_enabled`).
