@@ -7,7 +7,7 @@
 // rules against them, and writes a single JSON response on stdout.
 //
 // Request:  { "groups": Group[], "references": { [config: string]: string[] },
-//             "rules": string[], "report"?: string[],
+//             "rules": string[], "report"?: string[], "tsrs"?: string,
 //             "shapes"?: { [file: string]: Shape[] },
 //             "config"?: { [ruleId: string]: { [key: string]: number } } }
 //   Group:  { "config": string | null, "files": string[], "unchecked"?: string[] }
@@ -29,16 +29,18 @@
 //   Diag:   { "file": string, "line": number, "column": number,
 //             "rule": string, "message": string }
 //
-// The typescript-go API is resolved from the linted project's node_modules
-// (comply spawns this script with cwd = the first group config's directory,
-// then tries the other configs' directories): `typescript/unstable/*`
-// first, which only typescript >= 7 exports, then `@typescript/native/unstable/*`
-// (the alias Microsoft documents for running TypeScript 7 beside
-// `typescript` 6), then the frozen `@typescript/native-preview/unstable/*`.
-// When none resolves, the sidecar
-// yields { error: "package-not-found" }, which comply reports as a
-// toolchain gap — it names the install command and aborts the run rather than
-// under-report the type-aware rules.
+// `tsrs`, when set, is the tsrs package dir behind oxlint's `tsrs-lint`.
+// The checker API comes from that tsrs first.
+// Else typescript-go comes from the linted project's node_modules.
+// comply spawns this script in the first group config's directory.
+// The other configs' directories come next.
+// `typescript` is tried first: only typescript >= 7 ships the API.
+// `@typescript/native` is next: it runs TypeScript 7 beside `typescript` 6.
+// The frozen `@typescript/native-preview` is last.
+// tsrs and typescript >= 7.1 export `/sync` and `/ast`.
+// 7.0 and the previews export `/unstable/sync` and `/unstable/ast`.
+// Without an API, the sidecar fails with "package-not-found".
+// comply reports that gap with its install commands and aborts the run.
 
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -57,34 +59,48 @@ async function readStdin() {
 }
 
 const req = JSON.parse(await readStdin());
-const { groups = [], references = {}, rules = [], config = {}, report, shapes = {} } = req;
+const { groups = [], references = {}, rules = [], config = {}, report, shapes = {}, tsrs } = req;
 const enabled = new Set(rules);
 
-// Resolve the typescript-go API from the project's node_modules, near each
-// config in turn: a monorepo may install it in one package only.
+// tsrs resolves through its own `package.json`, so its `exports` apply.
+// A monorepo may install typescript-go in one package only.
 const resolveDirs = [
   ...new Set([process.cwd(), ...groups.filter((g) => g.config).map((g) => path.dirname(g.config))]),
 ];
-let apiMod, ast, TypeFlags;
-resolution: for (const dir of resolveDirs) {
-  const require = createRequire(path.join(dir, "comply-typeaware-resolver.js"));
-  for (const pkg of [
-    "typescript",
-    "@typescript/native",
-    "@typescript/native-preview",
-  ]) {
-    try {
-      const apiPath = require.resolve(`${pkg}/unstable/sync`);
-      const astPath = require.resolve(`${pkg}/unstable/ast`);
-      apiMod = await import(pathToFileURL(apiPath).href);
-      ast = await import(pathToFileURL(astPath).href);
-      TypeFlags = apiMod.TypeFlags;
-      break resolution;
-    } catch {
-      apiMod = undefined; // typescript 5 or 6 has no such subpath: try the next one.
-    }
+const typescriptGo = ["typescript", "@typescript/native", "@typescript/native-preview"];
+const entryPoints = [
+  ...(tsrs ? [[path.join(tsrs, "package.json"), "tsrs"]] : []),
+  ...resolveDirs.flatMap((dir) =>
+    typescriptGo.map((pkg) => [path.join(dir, "comply-typeaware-resolver.js"), pkg]),
+  ),
+].flatMap(([from, pkg]) => [
+  [from, pkg],
+  [from, `${pkg}/unstable`],
+]);
+
+/** The `base`/sync and `base`/ast modules, resolved from `from`. */
+async function loadApi(from, base) {
+  const require = createRequire(from);
+  try {
+    const apiPath = require.resolve(`${base}/sync`);
+    const astPath = require.resolve(`${base}/ast`);
+    return [await import(pathToFileURL(apiPath).href), await import(pathToFileURL(astPath).href)];
+  } catch {
+    return undefined; // typescript 5 or 6 has neither entry point: try the next one.
   }
 }
+
+/** The modules of the first entry point that loads. */
+async function firstApi() {
+  for (const [from, base] of entryPoints) {
+    const loaded = await loadApi(from, base);
+    if (loaded) return loaded;
+  }
+  return [];
+}
+
+const [apiMod, ast] = await firstApi();
+const TypeFlags = apiMod?.TypeFlags;
 if (!apiMod) await failIfPreviewOutdated();
 
 // An installed preview without `unstable/sync` predates its first build.
@@ -526,12 +542,22 @@ let snapshot;
 let projects = [];
 const projectByConfig = new Map();
 
+/** A snapshot that also opens `configFile`. */
+function snapshotOpening(configFile) {
+  // tsrs and typescript >= 7.1 open projects through `createSnapshot`.
+  if (typeof session.createSnapshot === "function") {
+    if (snapshot) return snapshot.update({ openProjects: [configFile] });
+    return session.createSnapshot({ openProjects: [configFile] });
+  }
+  return session.updateSnapshot({ openProject: configFile });
+}
+
 /** The project of `configFile`, opened on first use. */
 function openProject(configFile) {
   if (projectByConfig.has(configFile)) return projectByConfig.get(configFile);
   projectByConfig.set(configFile, null);
   try {
-    snapshot = session.updateSnapshot({ openProject: configFile });
+    snapshot = snapshotOpening(configFile);
   } catch (e) {
     fail(`snapshot-failed: ${e?.message ?? e}`);
   }

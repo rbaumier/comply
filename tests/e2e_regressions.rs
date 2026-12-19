@@ -448,14 +448,15 @@ fn full_scan_from_a_subdirectory_loads_the_parent_comply_toml() {
         .stdout(predicate::str::contains("no-nested-ternary").not());
 }
 
+#[cfg(unix)]
 #[test]
 fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
-    // A TypeScript project with a tsconfig.json but no typescript-go API package
-    // in its node_modules is every repo you clone. comply diagnoses that gap
-    // itself and knows the remedy, so it must answer like `rustup component add
-    // clippy` does — never "crashed unexpectedly" with a bug-report URL.
+    // Most cloned repos have no checker API installed.
+    // comply prints the remedy, never a crash banner.
+    // The local tsrs-lint shadows a global tsrs, and lacks the API.
     let dir = TempDir::new().unwrap();
-    fs::write(dir.path().join("package.json"), "{\"name\":\"t\"}\n").unwrap();
+    let oxlint = common::fake_oxlint_dir();
+    common::install_local_backend(dir.path(), "tsrs", "7.1.0", "tsrs-lint");
     fs::write(
         dir.path().join("tsconfig.json"),
         "{\"compilerOptions\":{\"strict\":true},\"include\":[\"src\"]}\n",
@@ -468,6 +469,7 @@ fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
     // sentence comply prints; both are toolchain gaps and both must exit 2
     // through the actionable path.
     common::comply()
+        .env("PATH", common::path_with(&oxlint))
         .arg(dir.path())
         .assert()
         .code(2)
@@ -476,6 +478,77 @@ fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
         ))
         .stderr(predicate::str::contains("crashed unexpectedly").not())
         .stderr(predicate::str::contains("github.com/rbaumier/comply/issues").not());
+}
+
+/// tsrs reports UTF-16 offsets past a non-ASCII template literal.
+/// The typescript-go preview reports UTF-8 byte offsets there.
+/// They flagged `typeof Deno` and missed `?? undefined`.
+/// Both type an undeclared name `any`.
+#[test]
+#[ignore = "needs oxlint and tsrs >= 7.1 on PATH"]
+fn tsrs_checker_reports_utf16_positions_past_non_ascii_text() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"target":"es2022","module":"esnext","moduleResolution":"bundler","noEmit":true},"include":["src"]}"#,
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/a.ts"),
+        "export const msg = (n: number): string => `\u{274c} \u{e9}chec ${n} \u{26a0}\u{fe0f} \u{2014} r\u{e9}essayer`;\n\
+         declare const Deno: any;\n\
+         export const isDeno = typeof Deno !== \"undefined\";\n\
+         export function f(x: string | null): string | null {\n\
+         \x20 return x ?? null;\n\
+         }\n\
+         export function g(y: number | undefined): number | undefined {\n\
+         \x20 return y ?? undefined;\n\
+         }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/undeclared.ts"),
+        "// @ts-nocheck\n\
+         export const u1 = typeof undeclaredName === \"string\";\n\
+         export function h(): boolean {\n\
+         \x20 return \"k\" in undeclaredObject;\n\
+         }\n",
+    )
+    .unwrap();
+
+    let output = common::comply()
+        .args(["--json", "."])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let diagnostics: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    let mut sidecar: Vec<String> = diagnostics
+        .iter()
+        .filter(|d| {
+            [
+                "no-redundant-nullish-coalescing-null",
+                "ts-no-typeof-operator",
+                "ts-no-in-operator",
+            ]
+            .contains(&d["ruleId"].as_str().unwrap())
+        })
+        .map(|d| {
+            let file = d["path"].as_str().unwrap().rsplit('/').next().unwrap();
+            format!("{file}:{}:{} {}", d["line"], d["column"], d["ruleId"].as_str().unwrap())
+        })
+        .collect();
+    sidecar.sort();
+    assert_eq!(
+        sidecar,
+        [
+            "a.ts:5:10 no-redundant-nullish-coalescing-null",
+            "a.ts:8:10 no-redundant-nullish-coalescing-null",
+            "undeclared.ts:2:19 ts-no-typeof-operator",
+            "undeclared.ts:4:10 ts-no-in-operator",
+        ]
+    );
 }
 
 /// Enables the two opt-in French copy rules.
@@ -1352,11 +1425,14 @@ fn timings_prints_project_index_on_full_and_partial_runs_issue_8704() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn sidecar_failure_fails_the_run_despite_other_findings_issue_8703() {
     // Other phases' findings never downgrade the sidecar error to exit 1.
+    // Neither the local tsrs nor typescript-go serves a checker API.
     let dir = TempDir::new().unwrap();
-    fs::write(dir.path().join("package.json"), "{\"name\":\"t\"}\n").unwrap();
+    let oxlint = common::fake_oxlint_dir();
+    common::install_local_backend(dir.path(), "tsrs", "7.1.0", "tsrs-lint");
     fs::write(
         dir.path().join("tsconfig.json"),
         "{\"compilerOptions\":{\"strict\":true},\"include\":[\"src\"]}\n",
@@ -1370,6 +1446,7 @@ fn sidecar_failure_fails_the_run_despite_other_findings_issue_8703() {
     .unwrap();
 
     common::comply()
+        .env("PATH", common::path_with(&oxlint))
         .arg(dir.path())
         .assert()
         .code(2)
@@ -1381,6 +1458,7 @@ fn sidecar_failure_fails_the_run_despite_other_findings_issue_8703() {
     // Without a tsconfig the sidecar returns nothing: the findings surface.
     fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
     common::comply()
+        .env("PATH", common::path_with(&oxlint))
         .arg(dir.path())
         .assert()
         .code(1)

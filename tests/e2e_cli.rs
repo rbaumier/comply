@@ -834,33 +834,8 @@ fn ts_project_with_local_tsrs() -> TempDir {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("tsconfig.json"), r#"{"include":["src"]}"#).unwrap();
     std::fs::write(root.join("src/index.ts"), "export const answer = 42;\n").unwrap();
-    install_local_tsrs(root);
+    common::install_local_backend(root, "tsrs", "7.1.0-rc.4", "tsrs-lint");
     dir
-}
-
-/// A `package.json` and a local tsrs-lint 7.1.0-rc.4 in `root`.
-#[cfg(unix)]
-fn install_local_tsrs(root: &std::path::Path) {
-    install_local_backend(root, "tsrs", "7.1.0-rc.4", "tsrs-lint");
-}
-
-/// A `package.json` and a local `bin` of `package` in `root`.
-#[cfg(unix)]
-fn install_local_backend(root: &std::path::Path, package: &str, version: &str, bin: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let package_dir = root.join("node_modules").join(package);
-    std::fs::create_dir_all(package_dir.join("bin")).unwrap();
-    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
-    std::fs::write(root.join("package.json"), r#"{"name":"fixture"}"#).unwrap();
-    std::fs::write(
-        package_dir.join("package.json"),
-        format!(r#"{{"name":"{package}","version":"{version}"}}"#),
-    )
-    .unwrap();
-    let target = package_dir.join("bin").join(bin);
-    std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::os::unix::fs::symlink(&target, root.join("node_modules/.bin").join(bin)).unwrap();
 }
 
 /// `comply --json` on a TS project holding one local backend.
@@ -879,7 +854,7 @@ fn comply_json_with_backend(package: &str, version: &str, bin: &str) -> (String,
     let project = TempDir::new().unwrap();
     std::fs::create_dir_all(project.path().join("src")).unwrap();
     std::fs::write(project.path().join("src/index.ts"), "export const answer = 42;\n").unwrap();
-    install_local_backend(project.path(), package, version, bin);
+    common::install_local_backend(project.path(), package, version, bin);
 
     let out = common::comply()
         .env(
@@ -996,26 +971,49 @@ fn a_user_gogc_reaches_tsgolint_unchanged() {
     assert!(!calls.contains("GOGC=400"), "{calls}");
 }
 
-/// Installs a fake typescript-go API in `project` and returns its call log.
-///
-/// A config lists its `files` and reaches its `imports` too (both relative to
-/// the config). A file mentioning `interface` declares one interface whose
-/// properties are its `name: type` pairs. The log records `parse <config>`,
-/// `open <config>`, `default <file>`, `source <file>` for each file a program
-/// returns, and `type <file>` for each property type printed.
+/// The SDK shape of a fake checker API.
 #[cfg(unix)]
-fn fake_typescript_go_api(project: &std::path::Path) -> std::path::PathBuf {
-    let package = project.join("node_modules/typescript");
-    std::fs::create_dir_all(&package).unwrap();
-    let log = project.canonicalize().unwrap().join("typescript-go.log");
+#[derive(Clone, Copy)]
+enum Sdk {
+    /// typescript 7.0 and the previews.
+    /// `unstable/*` entry points, `updateSnapshot`.
+    Preview,
+    /// tsrs and typescript >= 7.1.
+    /// `sync`/`ast` entry points, `createSnapshot`, `Snapshot.update`.
+    Stable,
+}
+
+/// Installs a fake checker API as `package` in `project`.
+///
+/// A file mentioning `interface` declares its `name: type` pairs.
+/// `log` lines: `parse`, `open`, `default`, `source` or `type`, then a path.
+#[cfg(unix)]
+fn fake_checker_api(
+    project: &std::path::Path,
+    package: &str,
+    version: &str,
+    sdk: Sdk,
+    log: &std::path::Path,
+) {
+    let package_dir = project.join("node_modules").join(package);
+    std::fs::create_dir_all(&package_dir).unwrap();
+    let (exports, open_method) = match sdk {
+        Sdk::Preview => (
+            r#"{"./unstable/sync":"./sync.js","./unstable/ast":"./ast.js"}"#,
+            "updateSnapshot({ openProject }) { return snapshot([openProject]); }",
+        ),
+        Sdk::Stable => (
+            r#"{"./package.json":"./package.json","./sync":"./sync.js","./ast":"./ast.js"}"#,
+            "createSnapshot({ openProjects }) { return snapshot(openProjects); }",
+        ),
+    };
     std::fs::write(
-        package.join("package.json"),
-        r#"{"name":"typescript","version":"7.0.0","type":"module",
-            "exports":{"./unstable/sync":"./sync.js","./unstable/ast":"./ast.js"}}"#,
+        package_dir.join("package.json"),
+        format!(r#"{{"name":"{package}","version":"{version}","type":"module","exports":{exports}}}"#),
     )
     .unwrap();
     std::fs::write(
-        package.join("ast.js"),
+        package_dir.join("ast.js"),
         "export const SyntaxKind = new Proxy({}, {\n\
            get: (_, kind) => (kind === 'InterfaceDeclaration' ? 1 : -2),\n\
          });\n\
@@ -1024,7 +1022,7 @@ fn fake_typescript_go_api(project: &std::path::Path) -> std::path::PathBuf {
     )
     .unwrap();
     std::fs::write(
-        package.join("sync.js"),
+        package_dir.join("sync.js"),
         format!(
             "import fs from 'node:fs';\n\
              import path from 'node:path';\n\
@@ -1064,32 +1062,36 @@ fn fake_typescript_go_api(project: &std::path::Path) -> std::path::PathBuf {
                return {{ configFileName: config, program: {{ getSourceFile }}, checker }};\n\
              }}\n\
              const opened = [];\n\
+             function snapshot(configs) {{\n\
+               for (const config of configs) {{\n\
+                 log('open ' + config);\n\
+                 opened.push(config);\n\
+               }}\n\
+               const projects = opened.map(project);\n\
+               return {{\n\
+                 getProjects: () => projects,\n\
+                 getDefaultProjectForFile(file) {{\n\
+                   log('default ' + file);\n\
+                   return projects[0];\n\
+                 }},\n\
+                 update: ({{ openProjects }}) => snapshot(openProjects),\n\
+               }};\n\
+             }}\n\
              export class API {{\n\
                parseConfigFile(config) {{\n\
                  log('parse ' + config);\n\
                  return {{ fileNames: read(config).fileNames }};\n\
                }}\n\
-               updateSnapshot({{ openProject }}) {{\n\
-                 log('open ' + openProject);\n\
-                 opened.push(openProject);\n\
-                 const projects = opened.map(project);\n\
-                 return {{\n\
-                   getProjects: () => projects,\n\
-                   getDefaultProjectForFile(file) {{\n\
-                     log('default ' + file);\n\
-                     return projects[0];\n\
-                   }},\n\
-                 }};\n\
-               }}\n\
+               {open_method}\n\
              }}\n"
         ),
     )
     .unwrap();
-    log
 }
 
-/// A TS project with the fake oxlint, tsrs-lint and typescript-go API, and
-/// the files `(relative path, content)`.
+/// A TS project holding the files `(relative path, content)`.
+/// It has the fake oxlint and a fake checker API.
+/// Its tsrs-lint is too old to serve the checker API.
 #[cfg(unix)]
 struct FakeTypeAwareProject {
     dir: TempDir,
@@ -1100,14 +1102,20 @@ struct FakeTypeAwareProject {
 #[cfg(unix)]
 impl FakeTypeAwareProject {
     fn new(files: &[(&str, &str)]) -> Self {
+        Self::with_api(files, "typescript", "7.0.0", Sdk::Preview)
+    }
+
+    /// The project whose checker API is `package` at `version`.
+    fn with_api(files: &[(&str, &str)], package: &str, version: &str, sdk: Sdk) -> Self {
         let dir = TempDir::new().unwrap();
-        install_local_tsrs(dir.path());
+        common::install_local_backend(dir.path(), "tsrs", "7.1.0-rc.4", "tsrs-lint");
         for (rel, content) in files {
             let path = dir.path().join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, content).unwrap();
         }
-        let log = fake_typescript_go_api(dir.path());
+        let log = dir.path().canonicalize().unwrap().join("typescript-go.log");
+        fake_checker_api(dir.path(), package, version, sdk, &log);
         Self {
             dir,
             oxlint: common::fake_oxlint_dir(),
@@ -1176,6 +1184,59 @@ fn sidecar_checks_every_package_of_a_monorepo() {
         ["packages/a/src/a.ts", "packages/b/src/b.ts"]
     );
     assert!(project.calls("default").is_empty());
+}
+
+/// The tsrs behind a tsrs-lint >= 7.1 beats typescript-go.
+/// It opens each package's config once.
+#[cfg(unix)]
+#[test]
+fn sidecar_checks_with_the_tsrs_behind_tsrs_lint() {
+    let project = FakeTypeAwareProject::with_api(
+        &[
+            ("packages/a/tsconfig.json", r#"{"files":["src/a.ts"]}"#),
+            ("packages/a/src/a.ts", ANSWER),
+            ("packages/b/tsconfig.json", r#"{"files":["src/b.ts"]}"#),
+            ("packages/b/src/b.ts", ANSWER),
+        ],
+        "tsrs",
+        "7.1.0",
+        Sdk::Stable,
+    );
+    let typescript_go_log = project.dir.path().join("unused-typescript-go.log");
+    fake_checker_api(
+        project.dir.path(),
+        "typescript",
+        "7.0.0",
+        Sdk::Preview,
+        &typescript_go_log,
+    );
+
+    project.run(&["."]);
+
+    assert_eq!(
+        project.calls("source"),
+        ["packages/a/src/a.ts", "packages/b/src/b.ts"]
+    );
+    let log = std::fs::read_to_string(&project.log).unwrap();
+    let opens = log.lines().filter(|line| line.starts_with("open ")).count();
+    assert_eq!(opens, 2, "{log}");
+    assert!(!typescript_go_log.exists(), "typescript-go must stay unused");
+}
+
+/// typescript >= 7.1 ships its API at `typescript/sync`, without `unstable/*`.
+#[cfg(unix)]
+#[test]
+fn sidecar_checks_with_typescript_7_1() {
+    let project = FakeTypeAwareProject::with_api(
+        &[("tsconfig.json", r#"{"files":["src/a.ts"]}"#), ("src/a.ts", ANSWER)],
+        "typescript",
+        "7.1.2",
+        Sdk::Stable,
+    );
+
+    project.run(&["."]);
+
+    assert_eq!(project.calls("source"), ["src/a.ts"]);
 }
 
 /// A solution-style config lists no file: the referenced config that lists
