@@ -45,6 +45,7 @@ mod rules;
 mod runner_helpers;
 mod telemetry;
 mod toolchain;
+mod tsrs;
 mod tui;
 mod typeaware;
 
@@ -164,19 +165,15 @@ mod tests {
     #[test]
     fn timings_oxlint_line_names_the_type_aware_backend() {
         let mut timings = Timings {
-            type_aware_backend: Some(oxlint::TypeAwareBackend {
-                name: "tsrs-lint",
-                path: "/proj/node_modules/.bin/tsrs-lint".into(),
-                version: "7.1.0-rc.4".to_owned(),
-            }),
+            tsrs_version: Some("7.1.2".to_owned()),
             ..Timings::default()
         };
         assert!(
-            oxlint_timing_line(&timings).ends_with("(type-aware: tsrs-lint 7.1.0-rc.4)"),
+            oxlint_timing_line(&timings).ends_with("(type-aware: tsrs-lint 7.1.2)"),
             "{}",
             oxlint_timing_line(&timings)
         );
-        timings.type_aware_backend = None;
+        timings.tsrs_version = None;
         assert!(!oxlint_timing_line(&timings).contains('('));
     }
 
@@ -265,14 +262,12 @@ mod tests {
 
     // ── failure reporting (#8109) ───────────────────────────────────────────
 
-    fn checker_api_missing() -> anyhow::Error {
+    fn tsrs_missing() -> anyhow::Error {
         toolchain::ToolchainError::Missing {
-            what: "type-aware analysis needs a TypeScript 7 checker API, but neither \
-                   tsrs >= 7.1 nor any of typescript >= 7, @typescript/native or \
-                   @typescript/native-preview could be resolved from the project"
+            what: "type-aware rules need tsrs >= 7.1.0, which comply installs on first use \
+                   with npm, but npm was not found"
                 .to_owned(),
-            install_cmd: "npm install -g tsrs, or npm install --save-dev typescript@^7"
-                .to_owned(),
+            install_cmd: "npm install -g tsrs@7.1.0 (npm ships with Node.js)".to_owned(),
         }
         .into()
     }
@@ -281,13 +276,12 @@ mod tests {
     /// the user gets the install command, not a bug-report banner.
     #[test]
     fn a_toolchain_gap_reports_the_install_command() {
-        let msg = failure_message(&checker_api_missing());
+        let msg = failure_message(&tsrs_missing());
         assert_eq!(
             msg,
-            "comply: type-aware analysis needs a TypeScript 7 checker API, but neither \
-             tsrs >= 7.1 nor any of typescript >= 7, @typescript/native or \
-             @typescript/native-preview could be resolved from the project.\n\
-             Install it with: npm install -g tsrs, or npm install --save-dev typescript@^7"
+            "comply: type-aware rules need tsrs >= 7.1.0, which comply installs on first use \
+             with npm, but npm was not found.\n\
+             Install it with: npm install -g tsrs@7.1.0 (npm ships with Node.js)"
         );
         assert!(!msg.contains("crashed unexpectedly"), "{msg}");
         assert!(!msg.contains("github.com/rbaumier/comply/issues"), "{msg}");
@@ -298,11 +292,11 @@ mod tests {
     #[test]
     fn a_toolchain_gap_is_recognised_under_added_context() {
         use anyhow::Context;
-        let wrapped = Err::<(), _>(checker_api_missing())
+        let wrapped = Err::<(), _>(tsrs_missing())
             .context("failed to lint TypeScript")
             .unwrap_err();
         assert!(
-            failure_message(&wrapped).starts_with("comply: type-aware analysis needs"),
+            failure_message(&wrapped).starts_with("comply: type-aware rules need tsrs"),
             "{wrapped:#}"
         );
     }
@@ -559,7 +553,8 @@ struct Timings {
     oxlint: Duration,
     engine_ts: Duration,
     type_aware: Duration,
-    type_aware_backend: Option<oxlint::TypeAwareBackend>,
+    /// The tsrs version of a type-aware run.
+    tsrs_version: Option<String>,
     clippy: Duration,
     cargo_shear: Duration,
     engine_rs: Duration,
@@ -603,8 +598,8 @@ fn print_timings(t: &Timings) {
 
 fn oxlint_timing_line(t: &Timings) -> String {
     let line = format!("  oxlint        {}", fmt_ms(t.oxlint));
-    match &t.type_aware_backend {
-        Some(backend) => format!("{line} (type-aware: {} {})", backend.name, backend.version),
+    match &t.tsrs_version {
+        Some(version) => format!("{line} (type-aware: tsrs-lint {version})"),
         None => line,
     }
 }
@@ -622,7 +617,7 @@ pub(crate) fn is_known_rule_id(id: &str) -> bool {
 }
 
 /// Whether producing `id` requires an external subprocess (oxlint, clippy,
-/// tsgolint, tsc, cargo-shear). The in-process engine returns
+/// tsrs, cargo-shear). The in-process engine returns
 /// nothing for these backends, so `comply rules` must run the full pipeline.
 fn rule_requires_subprocess(id: &str) -> bool {
     use crate::rules::backend::Backend;
@@ -642,9 +637,9 @@ fn rule_requires_subprocess(id: &str) -> bool {
         })
 }
 
-/// Whether `def` is enforced through a type-aware backend — a rule delegated to
-/// tsgolint or one of comply's own sidecar rules. Both need a resolved
-/// TypeScript program, so both hang off the same toolchain.
+/// Whether `def` is enforced through tsrs — a rule delegated to oxlint's
+/// `--type-aware` group or one of comply's own sidecar rules. Both need a
+/// resolved TypeScript program, so both hang off the same tsrs.
 fn def_needs_type_aware(def: &rules::RuleDef) -> bool {
     use crate::rules::backend::Backend;
     def.backends
@@ -652,8 +647,8 @@ fn def_needs_type_aware(def: &rules::RuleDef) -> bool {
         .any(|(_, b)| matches!(b, Backend::Tsgolint { .. } | Backend::TypeAware))
 }
 
-/// Whether `id` is enforced through the type-aware sidecar (tsgolint / the
-/// type-aware backend), which the full pipeline only runs when asked.
+/// Whether `id` is enforced through tsrs (oxlint `--type-aware` or the
+/// sidecar), which the full pipeline only runs when asked.
 fn rule_requires_type_aware(id: &str) -> bool {
     rules::all_rule_defs()
         .iter()
@@ -719,7 +714,7 @@ fn run_cross_file_rules(
 /// In-process rules (engine rules plus the `no-clones` / `no-duplicate-comments`
 /// cross-file detectors) run through the filtered engine and a direct
 /// cross-file dispatch, keeping per-rule runs fast. When the filter names a
-/// subprocess-backed rule (oxlint, clippy, tsgolint, cargo-shear) the full
+/// subprocess-backed rule (oxlint, clippy, tsrs, cargo-shear) the full
 /// pipeline runs and the result is narrowed to the
 /// requested rules afterwards.
 fn lint_with_rules(
@@ -994,23 +989,23 @@ fn collect_all_diagnostics(
     };
     // The TS files a partial scan's changed types are compared against.
     let ts_reference = partition_by_language(&full_project_files).ts;
+    let ts_project_root = (!by_lang.ts.is_empty()).then(|| {
+        crate::project::ProjectCtx::detect_root(&index_refs)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    });
+    let tsrs = match &ts_project_root {
+        Some(root) if type_aware => Some(type_aware_checker(root)?),
+        _ => None,
+    };
+    timings.tsrs_version = tsrs.as_ref().map(|tsrs| tsrs.version.clone());
     // The subprocess backends read only their files and the config.
     // They run beside the prepass, the index and the engines.
     std::thread::scope(|scope| {
         let rust_backends = (!by_lang.rs.is_empty() || !extra_shear_roots.is_empty()).then(|| {
             RustBackends::spawn(scope, &by_lang.rs, extra_shear_roots, config, is_partial)
         });
-        let ts_backends = (!by_lang.ts.is_empty()).then(|| {
-            let project_root = crate::project::ProjectCtx::detect_root(&index_refs)
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-            TsBackends::spawn(
-                scope,
-                &by_lang.ts,
-                &ts_reference,
-                project_root,
-                config,
-                type_aware,
-            )
+        let ts_backends = ts_project_root.is_some().then(|| {
+            TsBackends::spawn(scope, &by_lang.ts, &ts_reference, config, tsrs.as_ref())
         });
         let t_prepass = Instant::now();
         // One canonicalize per spelled path, shared by the linted/reference split,
@@ -1162,7 +1157,6 @@ fn collect_all_diagnostics(
                         timings.type_aware = sidecar_dur;
                         let oxlint_res = oxlint_res.map(|run| {
                             timings.oxlint = run.elapsed;
-                            timings.type_aware_backend = run.backend;
                             run.output
                         });
                         (oxlint_res, sidecar_res)
@@ -1341,14 +1335,25 @@ fn join_backend<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
         .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
-/// oxlint's output, busy time and type-aware backend.
+/// oxlint's output and busy time.
 struct OxlintRun<T> {
     output: T,
     elapsed: Duration,
-    backend: Option<oxlint::TypeAwareBackend>,
 }
 
-/// oxlint and the typescript-go sidecar, each on its own thread.
+/// The tsrs of a type-aware run under `project_root`.
+/// A missing oxlint is reported before comply installs tsrs for it.
+fn type_aware_checker(project_root: &std::path::Path) -> Result<tsrs::Tsrs> {
+    let path_env = std::env::var_os("PATH");
+    let managed_root = tsrs::managed_root();
+    if let Some(found) = tsrs::find(project_root, path_env.as_deref(), &managed_root) {
+        return Ok(found);
+    }
+    oxlint::check(path_env.as_deref())?;
+    Ok(tsrs::provision(path_env.as_deref(), &managed_root)?)
+}
+
+/// oxlint and the tsrs sidecar, each on its own thread.
 struct TsBackends<'scope> {
     ts_files: &'scope [&'scope SourceFile],
     config: &'scope Config,
@@ -1359,42 +1364,30 @@ struct TsBackends<'scope> {
 impl<'scope> TsBackends<'scope> {
     /// Start the project-free oxlint groups and the sidecar.
     /// `ts_reference` is the project's TS files a partial scan compares against.
+    /// `tsrs` is set when type-aware rules run; it drives both.
     /// A missing oxlint refuses the run: it would under-report.
     /// OS threads: a blocked rayon worker slows the prepass.
     fn spawn(
         scope: &'scope std::thread::Scope<'scope, '_>,
         ts_files: &'scope [&'scope SourceFile],
         ts_reference: &'scope [&'scope SourceFile],
-        project_root: std::path::PathBuf,
         config: &'scope Config,
-        is_type_aware: bool,
+        tsrs: Option<&'scope tsrs::Tsrs>,
     ) -> Self {
         let oxlint = scope.spawn(move || {
-            let path_env = std::env::var_os("PATH");
-            oxlint::check(path_env.as_deref())?;
-            let backend = is_type_aware
-                .then(|| oxlint::resolve_backend(&project_root, path_env.as_deref()))
-                .transpose()?;
-            if let Some(notice) = backend
-                .as_ref()
-                .and_then(oxlint::TypeAwareBackend::fallback_notice)
-            {
-                eprintln!("comply: {notice}");
-            }
+            oxlint::check(std::env::var_os("PATH").as_deref())?;
             let t = Instant::now();
-            let output = oxlint::lint_files_projectless(ts_files, config, backend.as_ref())?;
+            let output = oxlint::lint_files_projectless(ts_files, config, tsrs)?;
             Ok(OxlintRun {
                 output,
                 elapsed: t.elapsed(),
-                backend,
             })
         });
-        // Only rules needing resolved types drive the typescript-go sidecar.
-        let sidecar = is_type_aware.then(|| {
+        let sidecar = tsrs.map(|tsrs| {
             scope.spawn(move || {
                 let t = Instant::now();
                 (
-                    typeaware::lint_files(ts_files, ts_reference, config),
+                    typeaware::lint_files(ts_files, ts_reference, config, tsrs),
                     t.elapsed(),
                 )
             })
@@ -1427,7 +1420,6 @@ impl<'scope> TsBackends<'scope> {
             Ok(OxlintRun {
                 output,
                 elapsed: run.elapsed.saturating_add(t.elapsed()),
-                backend: run.backend,
             })
         });
         TsTail { oxlint, sidecar }

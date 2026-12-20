@@ -2,7 +2,8 @@
 //!
 //! comply delegates rules to programs it does not own.
 //! clippy, cargo-shear and oxlint are three of them.
-//! The TypeScript 7 checker behind the type-aware sidecar is the fourth.
+//! tsrs, the TypeScript 7 checker behind every type-aware rule, is the fourth;
+//! comply installs it itself when no usable one is found (see `crate::tsrs`).
 //! None is optional: skipping one would silently under-report.
 //! comply refuses to run rather than print a false "clean".
 //!
@@ -10,7 +11,12 @@
 //! raises, so `main` can answer with the remedy instead of a bug-report banner.
 
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::Context;
+use wait_timeout::ChildExt;
 
 /// A toolchain comply requires but cannot use.
 #[derive(Debug, thiserror::Error)]
@@ -77,16 +83,13 @@ pub(crate) fn require_at_least(
     })
 }
 
-/// The Node bin `name`, nearest local install first.
-/// It is `node_modules/.bin/<name>` in `start` or an ancestor.
-/// Else it is the first `name` on `path_env`.
-pub(crate) fn find_node_bin(start: &Path, name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+/// `node_modules/.bin/<name>` in `start` or its nearest ancestor holding one.
+pub(crate) fn nearest_local_bin(start: &Path, name: &str) -> Option<PathBuf> {
     let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     start
         .ancestors()
         .map(|dir| dir.join("node_modules/.bin").join(name))
         .find(|bin| bin.is_file())
-        .or_else(|| find_on_path(name, path_env))
 }
 
 pub(crate) fn find_on_path(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
@@ -122,27 +125,48 @@ pub(crate) fn installed_package(bin: &Path, package: &str) -> Option<InstalledPa
     })
 }
 
-/// `GOGC` for the Go type checkers: tsgolint and typescript-go.
-/// Their heap is almost all live.
-/// `GOGC=100` re-marks it on every doubling.
-/// 400 cuts their CPU by a quarter, for +18 % peak RSS.
-const TYPE_CHECKER_GOGC: &str = "400";
+/// Wait for `child` up to `timeout`, draining its stdout/stderr on dedicated
+/// threads. Returns `Ok(None)` if the child was killed for exceeding `timeout`.
+///
+/// The threads are load-bearing: `wait_timeout` only polls the process and
+/// never reads the pipes, so a child that writes past the OS pipe buffer
+/// (~64 KiB) blocks on `write()` and can never exit — a deadlock that surfaces
+/// as a spurious timeout on any project with enough diagnostics to overflow it.
+pub(crate) fn drain_and_wait(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> anyhow::Result<Option<std::process::Output>> {
+    let mut stdout_pipe = child.stdout.take().expect("child stdout must be piped");
+    let mut stderr_pipe = child.stderr.take().expect("child stderr must be piped");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
 
-/// Sets that GC target for the checker `cmd` starts.
-/// oxlint and node pass it to their Go child.
-/// A user `GOGC` or `GOMEMLIMIT` wins: that is the opt-out.
-pub fn tune_go_type_checker(cmd: &mut std::process::Command) {
-    if let Some((key, value)) = go_gc_override(|key| std::env::var_os(key)) {
-        cmd.env(key, value);
-    }
-}
+    let Some(status) = child
+        .wait_timeout(timeout)
+        .context("failed to wait for a toolchain subprocess")?
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
+        return Ok(None);
+    };
 
-/// The env var `tune_go_type_checker` sets, given comply's environment.
-fn go_gc_override(
-    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Option<(&'static str, &'static str)> {
-    let is_user_tuned = lookup("GOGC").is_some() || lookup("GOMEMLIMIT").is_some();
-    (!is_user_tuned).then_some(("GOGC", TYPE_CHECKER_GOGC))
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }))
 }
 
 /// Fake npm installs for the tests of every toolchain lookup.
@@ -164,7 +188,8 @@ pub(crate) mod test_support {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// npm layout: `root/node_modules/<package>/bin/<bin>`, linked from `.bin`.
+    /// npm layout: `root/node_modules/<package>/bin/<bin>`, linked from `.bin`
+    /// by a relative link, as npm does, so the tree survives a move.
     pub(crate) fn install_package(root: &Path, package: &str, version: &str, bin: &str) -> PathBuf {
         let package_dir = root.join("node_modules").join(package);
         write_executable(&package_dir.join("bin").join(bin), "exit 0");
@@ -175,7 +200,8 @@ pub(crate) mod test_support {
         .unwrap();
         let link = root.join("node_modules/.bin").join(bin);
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(package_dir.join("bin").join(bin), &link).unwrap();
+        std::os::unix::fs::symlink(Path::new("..").join(package).join("bin").join(bin), &link)
+        .unwrap();
         link
     }
 }
@@ -183,22 +209,6 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn env_with(keys: &[&str]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
-        let set_keys: Vec<String> = keys.iter().map(|&v| v.to_owned()).collect();
-        move |key| set_keys.iter().any(|v| v == key).then(|| "1".into())
-    }
-
-    #[test]
-    fn go_checkers_get_gogc_400_when_the_user_set_no_gc_knob() {
-        assert_eq!(go_gc_override(env_with(&[])), Some(("GOGC", "400")));
-    }
-
-    #[test]
-    fn a_user_gogc_or_gomemlimit_is_left_alone() {
-        assert_eq!(go_gc_override(env_with(&["GOGC"])), None);
-        assert_eq!(go_gc_override(env_with(&["GOMEMLIMIT"])), None);
-    }
 
     #[test]
     fn missing_renders_the_install_command_on_its_own_line() {
@@ -238,20 +248,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn find_node_bin_prefers_the_nearest_local_bin_over_path() {
+    fn nearest_local_bin_is_the_closest_node_modules_bin_up_from_start() {
         use test_support::{canonical_tmp, install_package};
         let (_tmp, tmp) = canonical_tmp();
         let project = tmp.join("proj");
-        let global = install_package(&tmp.join("global"), "tsrs", "7.1.0", "tsrs-lint");
-        let path = std::env::join_paths([global.parent().unwrap()]).unwrap();
         let nested = project.join("packages/app");
         std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(nearest_local_bin(&nested, "tsrs-lint"), None);
 
-        assert_eq!(find_node_bin(&nested, "tsrs-lint", Some(&path)), Some(global));
+        let root_bin = install_package(&project, "tsrs", "7.1.0", "tsrs-lint");
+        assert_eq!(nearest_local_bin(&nested, "tsrs-lint"), Some(root_bin));
 
-        let local = install_package(&project, "tsrs", "7.1.0", "tsrs-lint");
-        assert_eq!(find_node_bin(&nested, "tsrs-lint", Some(&path)), Some(local));
-        assert_eq!(find_node_bin(&nested, "tsgolint", Some(&path)), None);
+        let nested_bin = install_package(&nested, "tsrs", "7.1.0", "tsrs-lint");
+        assert_eq!(nearest_local_bin(&nested, "tsrs-lint"), Some(nested_bin));
+        assert_eq!(nearest_local_bin(&nested, "tsgolint"), None);
     }
 
     #[cfg(unix)]

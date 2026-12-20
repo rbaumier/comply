@@ -15,19 +15,23 @@ pub fn write_ts_file(name: &str, content: &str) -> (TempDir, PathBuf) {
     (dir, path)
 }
 
-/// A `comply` command whose `$HOME` is the target dir.
-/// Its telemetry lands there, not in `~/.comply`.
+/// A `comply` command whose `$HOME` and `$XDG_CACHE_HOME` are in the target dir.
+/// Its telemetry lands there, not in `~/.comply`, and so do its caches and
+/// the tsrs it installs when the host has none.
 /// E2E fixtures must never pollute real stats.
 pub fn comply() -> assert_cmd::Command {
     let mut command = assert_cmd::Command::cargo_bin("comply").expect("comply binary");
     command.env("HOME", env!("CARGO_TARGET_TMPDIR"));
+    command.env(
+        "XDG_CACHE_HOME",
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("xdg-cache"),
+    );
     command
 }
 
 /// A dir holding a fake `oxlint` 1.98.0 that lints nothing.
 /// Each lint call appends its arguments to `argv.log` there.
 /// Type-aware calls append `$OXLINT_TSGOLINT_PATH` to `handoff.txt`.
-/// Each lint call appends `<type-aware|syntactic> GOGC=<value|unset>` to `gogc.log`.
 #[cfg(unix)]
 pub fn fake_oxlint_dir() -> TempDir {
     use std::os::unix::fs::PermissionsExt;
@@ -39,13 +43,10 @@ pub fn fake_oxlint_dir() -> TempDir {
             "#!/bin/sh\n\
              [ \"$1\" = --version ] && {{ echo 'Version: 1.98.0'; exit 0; }}\n\
              echo \"$*\" >> '{}'\n\
-             case \" $* \" in *' --type-aware '*) echo \"$OXLINT_TSGOLINT_PATH\" >> '{handoff}'; \
-             kind=type-aware;; *) kind=syntactic;; esac\n\
-             echo \"$kind GOGC=${{GOGC-unset}}\" >> '{gogc}'\n\
+             case \" $* \" in *' --type-aware '*) echo \"$OXLINT_TSGOLINT_PATH\" >> '{handoff}';; esac\n\
              echo '{{\"diagnostics\":[]}}'\n",
             dir.path().join("argv.log").display(),
             handoff = dir.path().join("handoff.txt").display(),
-            gogc = dir.path().join("gogc.log").display(),
         ),
     )
     .expect("failed to write fake oxlint");
@@ -62,9 +63,9 @@ pub fn path_with(fake_oxlint: &TempDir) -> String {
     )
 }
 
-/// A `package.json` and a local `bin` of `package` in `root`.
+/// A `package.json` and a local `bin` of `package` in `root`, linked from
+/// `node_modules/.bin` by a relative link as npm does.
 /// Its `exports` hold no checker API.
-/// The sidecar falls back to typescript-go.
 #[cfg(unix)]
 pub fn install_local_backend(root: &std::path::Path, package: &str, version: &str, bin: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -82,7 +83,11 @@ pub fn install_local_backend(root: &std::path::Path, package: &str, version: &st
     let target = package_dir.join("bin").join(bin);
     fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
-    std::os::unix::fs::symlink(&target, root.join("node_modules/.bin").join(bin)).unwrap();
+    std::os::unix::fs::symlink(
+        std::path::Path::new("..").join(package).join("bin").join(bin),
+        root.join("node_modules/.bin").join(bin),
+    )
+    .unwrap();
 }
 
 /// Run git in `dir` and fail the test with its stderr if it does not succeed.

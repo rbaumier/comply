@@ -1,7 +1,7 @@
 //! Type-aware rules delegated to oxlint --type-aware.
 //!
-//! These rules require the TypeScript type checker via tsgolint/typescript-go.
-//! They run through the resolved backend: tsrs-lint, else tsgolint.
+//! These rules require the TypeScript type checker: oxlint runs them through
+//! tsrs-lint (`crate::tsrs`). The module keeps oxlint's name for the family.
 
 use crate::diagnostic::Severity;
 use crate::rules::backend::{Backend, PostFilter};

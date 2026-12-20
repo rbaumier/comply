@@ -1,4 +1,4 @@
-//! Custom type-aware rules executed by comply's typescript-go sidecar.
+//! Custom type-aware rules executed by comply's tsrs sidecar.
 //!
 //! Unlike the `tsgolint` family, these are not typescript-eslint rules — they
 //! need arbitrary type queries (`getTypeAtLocation`, structural comparison)

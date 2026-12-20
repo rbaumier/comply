@@ -410,13 +410,13 @@ pub enum Backend {
     Clippy { lint: &'static str },
     /// (v1.2) Shell out to `tsc --noEmit` and filter by diagnostic code.
     Tsc { codes: &'static [u32] },
-    /// Delegate to a tsgolint rule (type-aware linting via typescript-go).
+    /// Delegate to an oxlint `--type-aware` rule, checked by tsrs-lint.
     /// Runs only while the rule is enabled for the project.
     Tsgolint {
         rule: &'static str,
         post_filter: Option<Arc<dyn PostFilter>>,
     },
-    /// A custom type-aware rule executed by comply's own typescript-go
+    /// A custom type-aware rule executed by comply's own tsrs
     /// sidecar (not a typescript-eslint rule). The rule id in `RuleMeta`
     /// selects the implementation in `crate::typeaware`. Runs only while the
     /// rule is enabled for the project.
