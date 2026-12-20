@@ -777,9 +777,7 @@ mod tests {
         assert_eq!(request.project_dir, root.join("pkg"));
     }
 
-    // ── fail-loud sidecar errors (#5941, #8109) ─────────────────────────────
-
-    /// A tsrs found in the project.
+    /// A tsrs found in the project, for the fail-loud sidecar errors (#5941, #8109).
     #[cfg(unix)]
     fn found_tsrs() -> (tempfile::TempDir, Tsrs) {
         use crate::toolchain::test_support::{canonical_tmp, install_package};
