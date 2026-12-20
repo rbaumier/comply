@@ -451,7 +451,7 @@ fn full_scan_from_a_subdirectory_loads_the_parent_comply_toml() {
 #[cfg(unix)]
 #[test]
 fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
-    // Most cloned repos have no checker API installed.
+    // A tsrs whose checker API won't load is a toolchain gap.
     // comply prints the remedy, never a crash banner.
     // The local tsrs-lint shadows a global tsrs, and lacks the API.
     let dir = TempDir::new().unwrap();
@@ -465,7 +465,7 @@ fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
     fs::create_dir(dir.path().join("src")).unwrap();
     fs::write(dir.path().join("src/index.ts"), "export const one = 1;\n").unwrap();
 
-    // Whether `node` itself or the package is what's absent decides which
+    // Whether `node` itself or the checker API is what's absent decides which
     // sentence comply prints; both are toolchain gaps and both must exit 2
     // through the actionable path.
     common::comply()
@@ -473,19 +473,24 @@ fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
         .arg(dir.path())
         .assert()
         .code(2)
-        .stderr(predicate::str::contains(
-            "comply: type-aware analysis needs",
-        ))
+        .stderr(
+            predicate::str::contains("comply: type-aware analysis needs Node.js").or(
+                predicate::str::contains(
+                    "comply: type-aware analysis needs the tsrs checker API",
+                )
+                .and(predicate::str::contains("npm install -g tsrs@7.1.0")),
+            ),
+        )
         .stderr(predicate::str::contains("crashed unexpectedly").not())
         .stderr(predicate::str::contains("github.com/rbaumier/comply/issues").not());
 }
 
 /// tsrs reports UTF-16 offsets past a non-ASCII template literal.
-/// The typescript-go preview reports UTF-8 byte offsets there.
+/// The Go checker comply once used reported UTF-8 byte offsets there.
 /// They flagged `typeof Deno` and missed `?? undefined`.
 /// Both type an undeclared name `any`.
 #[test]
-#[ignore = "needs oxlint and tsrs >= 7.1 on PATH"]
+#[ignore = "needs oxlint on PATH and a real tsrs (comply installs it with npm)"]
 fn tsrs_checker_reports_utf16_positions_past_non_ascii_text() {
     let dir = TempDir::new().unwrap();
     fs::write(
@@ -1319,7 +1324,7 @@ fn alias_repo_755() -> TempDir {
          \"paths\":{\"@/*\":[\"./src/*\"]}},\"include\":[\"src\"]}\n",
     )
     .unwrap();
-    // No typescript-go package here: the sidecar would exit 2.
+    // The sidecar rules are off: the #755 checks need no fake checker API here.
     fs::write(
         root.join("comply.toml"),
         "[rules.no-duplicate-type-definition]\ndisabled = true\n\
@@ -1429,7 +1434,7 @@ fn timings_prints_project_index_on_full_and_partial_runs_issue_8704() {
 #[test]
 fn sidecar_failure_fails_the_run_despite_other_findings_issue_8703() {
     // Other phases' findings never downgrade the sidecar error to exit 1.
-    // Neither the local tsrs nor typescript-go serves a checker API.
+    // The local tsrs serves no checker API.
     let dir = TempDir::new().unwrap();
     let oxlint = common::fake_oxlint_dir();
     common::install_local_backend(dir.path(), "tsrs", "7.1.0", "tsrs-lint");

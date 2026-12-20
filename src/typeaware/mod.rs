@@ -3,10 +3,10 @@
 //! Runs comply's custom type-aware rules (`Backend::TypeAware`) that need a
 //! resolved TypeScript program — type queries, structural comparison — which
 //! no in-process tree-sitter pass can answer.
-//! comply drives a TypeScript 7 checker through a Node sidecar.
-//! It is tsrs >= 7.1 when that backs oxlint's `tsrs-lint`.
-//! Else it is typescript-go: `typescript` >= 7, then `@typescript/native`,
-//! then `@typescript/native-preview`.
+//! comply drives the tsrs checker API (`crate::tsrs`) through a Node sidecar.
+//! It is the same tsrs oxlint's `--type-aware` group runs, never the linted
+//! project's own TypeScript, so every scan of a project checks with one
+//! checker whatever subset of its packages the scan touches.
 //! comply sends the files grouped by nearest tsconfig.
 //! It adds the project-reference graph and the enabled rule ids.
 //! The program of the config listing a file checks it.
@@ -20,9 +20,9 @@
 //!
 //! Failure handling splits by cause, because silently skipping the phase makes
 //! a clean exit indistinguishable from "the toolchain wasn't there". A
-//! *toolchain* failure — `node` absent, neither tsrs nor any of `typescript` >= 7,
-//! `@typescript/native` or `@typescript/native-preview` resolvable, the checker API failing to
-//! initialize, or the program snapshot failing — is a hard `ToolchainError`:
+//! *toolchain* failure — `node` absent, a tsrs without the checker API, the
+//! checker API failing to initialize, or the program snapshot failing — is a
+//! hard `ToolchainError`:
 //! non-zero exit, and the remedy comply knows. A sidecar timeout fails the run
 //! the same way. Only a project without any tsconfig stays graceful.
 //! It prints a one-line stderr notice and no diagnostics.
@@ -33,7 +33,6 @@
 mod probe;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -49,6 +48,7 @@ use crate::config::Config;
 use crate::diagnostic::Diagnostic;
 use crate::files::SourceFile;
 use crate::toolchain::ToolchainError;
+use crate::tsrs::Tsrs;
 
 /// The sidecar is embedded so the binary is self-contained; it's written to a
 /// temp file per run and executed with `node`.
@@ -77,12 +77,13 @@ struct SidecarDiag {
 /// Run the enabled custom type-aware rules over `files`. A partial scan
 /// passes the project's other TS-family files as `reference`: a changed type
 /// is compared against their types, but only `files` get diagnostics. A full
-/// scan passes none.
+/// scan passes none. `tsrs` serves the checker API.
 #[must_use = "diagnostics from the type-aware sidecar must be reported"]
 pub fn lint_files(
     files: &[&SourceFile],
     reference: &[&SourceFile],
     config: &Config,
+    tsrs: &Tsrs,
 ) -> Result<Vec<Diagnostic>> {
     if files.is_empty() {
         return Ok(vec![]);
@@ -141,14 +142,11 @@ pub fn lint_files(
         return Ok(vec![]);
     };
 
-    let path_env = std::env::var_os("PATH");
-    if let Some(dir) = tsrs_api_dir(&request.project_dir, path_env.as_deref()) {
-        request.body["tsrs"] = serde_json::json!(lossy(&dir));
-    }
+    request.body["tsrs"] = serde_json::json!(lossy(&tsrs.package_dir));
     let response = run_sidecar(&request.project_dir, &request.body.to_string())?;
 
     if let Some(err) = response.error.as_deref() {
-        return Err(sidecar_error(err).into());
+        return Err(sidecar_error(err, tsrs).into());
     }
 
     Ok(map_diagnostics(
@@ -259,27 +257,6 @@ fn build_request(
         project_dir,
         canon_to_orig,
     })
-}
-
-/// First tsrs tested against the sidecar's checker calls.
-const TSRS_API_FLOOR: &str = "7.1.0";
-
-/// The tsrs package dir behind oxlint's `tsrs-lint`.
-/// `None` when that tsrs predates the checker API.
-/// The sidecar prefers tsrs over typescript-go.
-/// It answers the same queries in half the CPU.
-fn tsrs_api_dir(project_dir: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
-    let bin = crate::toolchain::find_node_bin(project_dir, "tsrs-lint", path_env)?;
-    let package = crate::toolchain::installed_package(&bin, "tsrs")?;
-    crate::toolchain::require_at_least(
-        "tsrs",
-        &package.version,
-        &package.dir,
-        TSRS_API_FLOOR,
-        "npm install -g tsrs",
-    )
-    .is_ok()
-    .then_some(package.dir)
 }
 
 /// Whether `node` is on PATH. Cached for the process lifetime.
@@ -405,9 +382,7 @@ fn run_sidecar(project_dir: &Path, request: &str) -> Result<SidecarResponse> {
         .with_context(|| format!("failed to write sidecar to {}", sidecar_path.display()))?;
     let _cleanup = TempFile(&sidecar_path);
 
-    let mut command = Command::new("node");
-    crate::toolchain::tune_go_type_checker(&mut command);
-    let mut child = command
+    let mut child = Command::new("node")
         .arg(&sidecar_path)
         .current_dir(project_dir)
         .stdin(Stdio::piped())
@@ -472,27 +447,26 @@ fn wait_for_sidecar(child: &mut Child, timeout: Duration) -> Result<()> {
 }
 
 /// Build the hard error for a sidecar-reported environment-config failure. The
-/// sidecar only reports `error` for `package-not-found`, `package-outdated: …`,
-/// `api-init-failed: …`, and `snapshot-failed: …` — all toolchain gaps that must fail loud so a clean
-/// exit is never confused with type-aware not having run. A missing package has
-/// one install command; an API that refuses to start does not.
-fn sidecar_error(err: &str) -> ToolchainError {
-    if err == "package-not-found" {
-        ToolchainError::Missing {
-            what: "type-aware analysis needs a TypeScript 7 checker API, but neither \
-                   tsrs >= 7.1 nor any of typescript >= 7, @typescript/native or \
-                   @typescript/native-preview could be resolved from the project"
-                .to_owned(),
-            install_cmd: "npm install -g tsrs, or npm install --save-dev typescript@^7"
-                .to_owned(),
-        }
-    } else {
-        ToolchainError::Unusable {
+/// sidecar only reports `error` for `tsrs-api-missing: …`, `api-init-failed: …`
+/// and `snapshot-failed: …` — all toolchain gaps that must fail loud so a clean
+/// exit is never confused with type-aware not having run.
+fn sidecar_error(err: &str, tsrs: &Tsrs) -> ToolchainError {
+    if err.starts_with("tsrs-api-missing") {
+        return ToolchainError::Unusable {
             what: format!(
-                "the type-aware sidecar failed to initialize the TypeScript program ({err}) — fix \
-                 the TypeScript toolchain in this project"
+                "type-aware analysis needs the tsrs checker API (tsrs/sync, tsrs/ast), but tsrs \
+                 {} at {} does not expose it; {}",
+                tsrs.version,
+                tsrs.package_dir.display(),
+                tsrs.repair_hint()
             ),
-        }
+        };
+    }
+    ToolchainError::Unusable {
+        what: format!(
+            "the type-aware sidecar failed to initialize the TypeScript program ({err}) — fix \
+             the TypeScript toolchain in this project"
+        ),
     }
 }
 
@@ -803,52 +777,43 @@ mod tests {
         assert_eq!(request.project_dir, root.join("pkg"));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn tsrs_api_dir_is_the_tsrs_behind_tsrs_lint_from_7_1_on() {
-        use crate::toolchain::test_support::{canonical_tmp, install_package};
-        let (_tmp, tmp) = canonical_tmp();
-        let empty_path = std::ffi::OsString::new();
-        let project = tmp.join("proj");
-        std::fs::create_dir_all(&project).unwrap();
-        assert_eq!(tsrs_api_dir(&project, Some(&empty_path)), None, "no tsrs");
-
-        for (version, expected) in [
-            ("0.20.0", None),
-            ("7.1.0-rc.4", None),
-            ("7.1.0", Some(project.join("node_modules/tsrs"))),
-        ] {
-            let _ = std::fs::remove_dir_all(project.join("node_modules"));
-            install_package(&project, "tsrs", version, "tsrs-lint");
-            assert_eq!(tsrs_api_dir(&project, Some(&empty_path)), expected, "{version}");
-        }
-    }
-
     // ── fail-loud sidecar errors (#5941, #8109) ─────────────────────────────
 
-    // A `package-not-found` cause is a hard error carrying the exact install
-    // command, so `main` renders an instruction rather than a crash banner.
+    /// A tsrs found in the project.
+    #[cfg(unix)]
+    fn found_tsrs() -> (tempfile::TempDir, Tsrs) {
+        use crate::toolchain::test_support::{canonical_tmp, install_package};
+        let (tmp, root) = canonical_tmp();
+        install_package(&root, "tsrs", "7.1.0", "tsrs-lint");
+        let tsrs = crate::tsrs::find(&root, None, &root.join("cache")).expect("local tsrs");
+        (tmp, tsrs)
+    }
+
+    // A tsrs without the checker API names that tsrs and how to repair it, so
+    // `main` renders an instruction rather than a crash banner.
+    #[cfg(unix)]
     #[test]
-    fn sidecar_error_package_not_found_is_installable() {
-        let err = sidecar_error("package-not-found");
+    fn sidecar_error_tsrs_api_missing_names_the_tsrs_and_its_repair() {
+        let (_tmp, tsrs) = found_tsrs();
+        let cause = format!("tsrs-api-missing: {}", tsrs.package_dir.display());
+        let err = sidecar_error(&cause, &tsrs);
+        assert!(matches!(err, ToolchainError::Unusable { .. }), "{err:?}");
+        let msg = err.to_string();
         assert!(
-            matches!(&err, ToolchainError::Missing { install_cmd, .. }
-                if install_cmd == "npm install -g tsrs, or npm install --save-dev typescript@^7"),
-            "{err:?}"
+            msg.starts_with("type-aware analysis needs the tsrs checker API"),
+            "{msg}"
         );
-        assert!(
-            err.to_string()
-                .starts_with("type-aware analysis needs a TypeScript 7 checker API"),
-            "{err}"
-        );
-        assert!(err.to_string().contains("@typescript/native or"), "{err}");
+        assert!(msg.contains(&tsrs.package_dir.display().to_string()), "{msg}");
+        assert!(msg.contains("npm install -g tsrs@7.1.0"), "{msg}");
     }
 
     // An api-init / snapshot cause is a hard error too, but no single command
     // fixes it: it preserves the underlying cause and points at the toolchain.
     #[test]
+    #[cfg(unix)]
     fn sidecar_error_api_init_preserves_cause() {
-        let err = sidecar_error("api-init-failed: boom");
+        let (_tmp, tsrs) = found_tsrs();
+        let err = sidecar_error("api-init-failed: boom", &tsrs);
         assert!(matches!(err, ToolchainError::Unusable { .. }), "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("api-init-failed: boom"), "{msg}");

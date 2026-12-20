@@ -139,7 +139,7 @@ Run `comply explain <rule-id>` for the full rationale behind any of these, or br
 - **Interactive TUI** — browse and triage diagnostics in your terminal.
 - **Editor integration** — built-in Language Server (LSP) for inline diagnostics as you type.
 - **Inline suppressions with mandatory justification** — `// comply-ignore:` requires a reason, so silenced rules stay accountable. Your project's own `eslint-disable-line` directives are honored too.
-- **Type-aware analysis** — rules that query a real TypeScript checker for deeper correctness checks; always on and requires a TypeScript toolchain (Node + `typescript` >= 7, `@typescript/native` or `@typescript/native-preview`).
+- **Type-aware analysis** — rules that query a real TypeScript checker ([tsrs](https://www.npmjs.com/package/tsrs)) for deeper correctness checks; always on. It needs Node and npm; comply installs tsrs itself.
 
 ## Getting started
 
@@ -149,13 +149,13 @@ Run `comply explain <rule-id>` for the full rationale behind any of these, or br
 - The delegated linters comply depends on. **oxlint** is required to lint TypeScript/JS; **clippy** and **cargo-shear** are required to lint Rust. comply errors out if it needs one that isn't on your `PATH`. Install them all at once:
   ```bash
   # TypeScript/JS
-  npm install -g oxlint tsrs
+  npm install -g oxlint
 
   # Rust
   rustup component add clippy
   cargo install cargo-shear
   ```
-- For type-aware rules comply prefers **tsrs** (`tsrs-lint`): on a 1.8k-file TS app it uses ~2x less CPU and up to ~3.5x less memory than tsgolint. Install it globally (`npm install -g tsrs`) or as a devDependency (`npm install -D tsrs`); a project-local `node_modules/.bin` install beats a global one. Without tsrs, comply falls back to tsgolint and prints a one-line notice.
+- Type-aware rules run on **tsrs** >= 7.1.0, the TypeScript 7 checker. comply uses the project's `node_modules/.bin/tsrs-lint` first, then the first `tsrs-lint` on your `PATH`. When neither is there or both are older than 7.1.0, the first type-aware run installs tsrs 7.1.0 with npm into `~/Library/Caches/comply/tsrs/7.1.0` on macOS (`$XDG_CACHE_HOME/comply/tsrs/7.1.0`, else `~/.cache/comply/tsrs/7.1.0`, elsewhere). That install takes about 1–2 s and 30 MB, once per machine; later runs reuse it. Without npm, or offline (npm gives up after about 2 s), comply exits 2 and prints the manual command, `npm install -g tsrs@7.1.0`.
 
 ### Build
 

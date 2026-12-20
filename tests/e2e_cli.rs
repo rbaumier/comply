@@ -82,7 +82,7 @@ fn empty_directory_returns_clean() {
 // Regression for #5941: type-aware is on by default, but a project with no
 // tsconfig.json has nothing to type-check — that must stay a graceful skip,
 // never a hard failure. Only an explicit toolchain-config gap (missing node /
-// the typescript-go API) fails loud.
+// the tsrs checker API) fails loud.
 //
 // The graceful no-tsconfig skip is only reached after the node-availability
 // check passes, so the contract has a node precondition: with `node` on PATH
@@ -826,7 +826,7 @@ fn mixed_scan_orders_diagnostics_by_backend() {
     backend_first(&rules_in("lib.rs"), |rule| rule.starts_with("clippy::"));
 }
 
-/// A TS project linking a local `tsrs-lint` 7.1.0-rc.4.
+/// A TS project linking a local `tsrs-lint` 7.1.0.
 #[cfg(unix)]
 fn ts_project_with_local_tsrs() -> TempDir {
     let dir = TempDir::new().unwrap();
@@ -834,76 +834,263 @@ fn ts_project_with_local_tsrs() -> TempDir {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("tsconfig.json"), r#"{"include":["src"]}"#).unwrap();
     std::fs::write(root.join("src/index.ts"), "export const answer = 42;\n").unwrap();
-    common::install_local_backend(root, "tsrs", "7.1.0-rc.4", "tsrs-lint");
+    common::install_local_backend(root, "tsrs", "7.1.0", "tsrs-lint");
     dir
 }
 
-/// `comply --json` on a TS project holding one local backend.
-/// No tsconfig: the sidecar skips.
-/// `PATH` hides any host tsrs-lint or tsgolint.
-/// Returns (stdout, stderr, type-aware handoffs).
+/// A `PATH` dir linking the host's `node` and `git`, and nothing else: no
+/// host npm, oxlint or tsrs leaks into a hermetic run.
 #[cfg(unix)]
-fn comply_json_with_backend(package: &str, version: &str, bin: &str) -> (String, String, String) {
-    let oxlint = common::fake_oxlint_dir();
-    let host_node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|dir| dir.join("node"))
-        .find(|node| node.is_file())
-        .expect("the type-aware sidecar needs node on PATH");
-    let node_dir = TempDir::new().unwrap();
-    std::os::unix::fs::symlink(host_node, node_dir.path().join("node")).unwrap();
-    let project = TempDir::new().unwrap();
-    std::fs::create_dir_all(project.path().join("src")).unwrap();
-    std::fs::write(project.path().join("src/index.ts"), "export const answer = 42;\n").unwrap();
-    common::install_local_backend(project.path(), package, version, bin);
+fn host_tools_dir() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    for tool in ["node", "git"] {
+        let host = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|path_dir| path_dir.join(tool))
+            .find(|bin| bin.is_file())
+            .unwrap_or_else(|| panic!("the test needs {tool} on PATH"));
+        std::os::unix::fs::symlink(host, dir.path().join(tool)).unwrap();
+    }
+    dir
+}
 
-    let out = common::comply()
-        .env(
-            "PATH",
+/// A fake `npm` whose install copies a fake tsrs into `--prefix`.
+/// Each call appends a line to `calls.log`; the checker logs to `checker.log`.
+#[cfg(unix)]
+struct FakeNpm {
+    dir: TempDir,
+}
+
+#[cfg(unix)]
+impl FakeNpm {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let template = root.join("template");
+        fake_tsrs(&template, &root.join("checker.log"));
+        let npm = root.join("bin/npm");
+        std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
+        std::fs::write(
+            &npm,
             format!(
-                "{}:{}:/usr/bin:/bin",
-                oxlint.path().display(),
-                node_dir.path().display()
+                "#!/bin/sh\n\
+                 echo \"$*\" >> '{calls}'\n\
+                 prefix=\n\
+                 while [ $# -gt 0 ]; do [ \"$1\" = --prefix ] && prefix=\"$2\"; shift; done\n\
+                 /bin/cp -RP '{template}/node_modules' \"$prefix/\"\n",
+                calls = root.join("calls.log").display(),
+                template = template.display(),
             ),
         )
-        .current_dir(project.path())
-        .arg("--json")
-        .output()
         .unwrap();
+        std::fs::set_permissions(&npm, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        Self { dir }
+    }
 
-    assert!(matches!(out.status.code(), Some(0 | 1)), "{out:?}");
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is JSON");
-    assert!(parsed.is_array(), "{stdout}");
-    let handoff = std::fs::read_to_string(oxlint.path().join("handoff.txt")).unwrap();
-    (stdout, String::from_utf8(out.stderr).unwrap(), handoff)
+    fn bin_dir(&self) -> std::path::PathBuf {
+        self.dir.path().join("bin")
+    }
+
+    fn calls(&self) -> usize {
+        std::fs::read_to_string(self.dir.path().join("calls.log")).map_or(0, |log| log.lines().count())
+    }
+
+    /// The checker's logged calls of `kind`, paths relative to `root`.
+    fn checked(&self, kind: &str, root: &std::path::Path) -> Vec<String> {
+        let root = format!("{}/", root.canonicalize().unwrap().display());
+        let mut calls: Vec<String> = std::fs::read_to_string(self.dir.path().join("checker.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.strip_prefix(&format!("{kind} ")))
+            .map(|path| path.replace(&root, ""))
+            .collect();
+        calls.sort();
+        calls.dedup();
+        calls
+    }
+}
+
+/// A host with no tsrs anywhere: a fake oxlint, `node`, `git`, a global
+/// `tsgolint` comply must ignore, then `extra` dirs. Its own user cache.
+#[cfg(unix)]
+struct BareHost {
+    oxlint: TempDir,
+    tools: TempDir,
+    tsgolint: TempDir,
+    cache: TempDir,
 }
 
 #[cfg(unix)]
-#[test]
-fn tsgolint_fallback_warns_once_on_stderr_not_in_json() {
-    let (stdout, stderr, handoff) =
-        comply_json_with_backend("oxlint-tsgolint", "0.21.1", "tsgolint");
-
-    assert!(!handoff.is_empty(), "no type-aware oxlint call");
-    for line in handoff.lines() {
-        assert!(line.ends_with("node_modules/.bin/tsgolint"), "{line}");
+impl BareHost {
+    fn new() -> Self {
+        let tsgolint = TempDir::new().unwrap();
+        common::install_local_backend(tsgolint.path(), "oxlint-tsgolint", "0.21.1", "tsgolint");
+        Self {
+            oxlint: common::fake_oxlint_dir(),
+            tools: host_tools_dir(),
+            tsgolint,
+            cache: TempDir::new().unwrap(),
+        }
     }
-    let notice = "comply: type-aware rules use tsgolint";
-    assert_eq!(stderr.matches(notice).count(), 1, "{stderr}");
-    assert!(stderr.contains("npm install -g tsrs"), "{stderr}");
-    assert!(!stdout.contains("tsrs"), "{stdout}");
+
+    /// `comply` on this host, with `npm` on its `PATH` when given.
+    fn comply(&self, npm: Option<&FakeNpm>) -> assert_cmd::Command {
+        let mut dirs = vec![
+            self.oxlint.path().to_path_buf(),
+            self.tools.path().to_path_buf(),
+            self.tsgolint.path().join("node_modules/.bin"),
+        ];
+        dirs.extend(npm.map(FakeNpm::bin_dir));
+        let mut command = common::comply();
+        command
+            .env("PATH", std::env::join_paths(dirs).unwrap())
+            .env("XDG_CACHE_HOME", self.cache.path());
+        command
+    }
+
+    fn managed_lint_bin(&self) -> std::path::PathBuf {
+        self.cache.path().join("comply/tsrs/7.1.0/node_modules/.bin/tsrs-lint")
+    }
+
+    fn handoffs(&self) -> String {
+        std::fs::read_to_string(self.oxlint.path().join("handoff.txt")).unwrap_or_default()
+    }
 }
 
+/// A monorepo whose `e2e` package has only TypeScript 5, as natalia-v3's did,
+/// and whose `app` package nothing in the range touches.
+/// `broken_typescript` makes `e2e/node_modules/typescript` a dangling link.
+#[cfg(unix)]
+fn monorepo_with_a_typescript_5_package(broken_typescript: bool) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(".gitignore", "node_modules/\n");
+    write("app/tsconfig.json", r#"{"files":["src/app.ts"]}"#);
+    write("app/src/app.ts", ANSWER);
+    write("e2e/tsconfig.json", r#"{"files":["tests/actions.ts"]}"#);
+    write("e2e/tests/actions.ts", ANSWER);
+    if broken_typescript {
+        std::fs::create_dir_all(root.join("e2e/node_modules")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../deleted-worktree/typescript",
+            root.join("e2e/node_modules/typescript"),
+        )
+        .unwrap();
+    } else {
+        write(
+            "e2e/node_modules/typescript/package.json",
+            r#"{"name":"typescript","version":"5.9.3","main":"lib/typescript.js"}"#,
+        );
+        write("e2e/node_modules/typescript/lib/typescript.js", "module.exports = {};\n");
+    }
+    common::git_init(root);
+    common::git_commit_all(root, "init");
+    dir
+}
+
+/// A partial scan touching only a package without TypeScript 7 lints with the
+/// tsrs comply installs, like the full scan does. It used to exit 2 with zero
+/// diagnostics: the sidecar looked for a checker in that package alone.
 #[cfg(unix)]
 #[test]
-fn tsrs_backend_prints_no_fallback_warning() {
-    let (_, stderr, handoff) = comply_json_with_backend("tsrs", "7.1.0-rc.4", "tsrs-lint");
+fn range_on_a_package_without_typescript_7_lints_with_tsrs() {
+    for (broken_typescript, mode) in [(false, "range"), (true, "range"), (false, "staged")] {
+        let host = BareHost::new();
+        let npm = FakeNpm::new();
+        let repo = monorepo_with_a_typescript_5_package(broken_typescript);
+        let root = repo.path();
+        let edited = format!("{ANSWER}export const other = (y: string | null) => y ?? null;\n");
+        std::fs::write(root.join("e2e/tests/actions.ts"), edited).unwrap();
+        let args: &[&str] = if mode == "range" {
+            common::git_commit_all(root, "edit e2e");
+            &["--range", "HEAD~1", "HEAD", "--json"]
+        } else {
+            common::git(root, &["add", "-A"]);
+            &["--staged", "--json"]
+        };
+        let case = format!("{mode}, broken typescript: {broken_typescript}");
 
-    assert!(!handoff.is_empty(), "no type-aware oxlint call");
-    for line in handoff.lines() {
-        assert!(line.ends_with("node_modules/.bin/tsrs-lint"), "{line}");
+        for _ in 0..2 {
+            let out = host.comply(Some(&npm)).current_dir(root).args(args).output().unwrap();
+            assert!(
+                matches!(out.status.code(), Some(0 | 1)),
+                "{case}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+            assert!(parsed.is_array(), "{case}");
+        }
+
+        assert_eq!(npm.checked("open", root), ["e2e/tsconfig.json"], "{case}");
+        assert_eq!(npm.checked("source", root), ["e2e/tests/actions.ts"], "{case}");
+        let handoffs = host.handoffs();
+        assert!(!handoffs.is_empty(), "{case}: no type-aware oxlint call");
+        for line in handoffs.lines() {
+            assert_eq!(std::path::Path::new(line), host.managed_lint_bin(), "{case}");
+        }
+        assert_eq!(npm.calls(), 1, "{case}: later runs reuse the install");
     }
-    assert!(!stderr.contains("use tsgolint"), "{stderr}");
+}
+
+/// The install notice goes to stderr on the first run only; `--json` stays
+/// clean.
+#[cfg(unix)]
+#[test]
+fn first_run_install_notice_is_on_stderr_not_in_json() {
+    let host = BareHost::new();
+    let npm = FakeNpm::new();
+    let project = TempDir::new().unwrap();
+    std::fs::write(project.path().join("tsconfig.json"), r#"{"files":["a.ts"]}"#).unwrap();
+    std::fs::write(project.path().join("a.ts"), ANSWER).unwrap();
+    let notice = "comply: installing tsrs 7.1.0 (type-aware checker) into";
+
+    for expected_notices in [1, 0] {
+        let out = host
+            .comply(Some(&npm))
+            .current_dir(project.path())
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(matches!(out.status.code(), Some(0 | 1)), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+        assert!(parsed.is_array(), "{stdout}");
+        assert!(!stdout.contains("tsrs"), "{stdout}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(stderr.matches(notice).count(), expected_notices, "{stderr}");
+    }
+    assert_eq!(npm.calls(), 1);
+}
+
+/// No tsrs and no npm to install it: exit 2 with the tsrs remedy, even with
+/// a tsgolint on `PATH`. Without oxlint either, oxlint is reported first.
+#[cfg(unix)]
+#[test]
+fn no_npm_and_no_tsrs_exits_2_with_the_tsrs_remedy() {
+    let host = BareHost::new();
+    let project = ts_project_with_local_tsrs();
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+
+    host.comply(None)
+        .arg(project.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("npm was not found"))
+        .stderr(predicate::str::contains("npm install -g tsrs@7.1.0"))
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+
+    std::fs::remove_file(host.oxlint.path().join("oxlint")).unwrap();
+    host.comply(None)
+        .arg(project.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("npm install -g oxlint"))
+        .stderr(predicate::str::contains("tsrs").not());
 }
 
 #[cfg(unix)]
@@ -926,90 +1113,23 @@ fn type_aware_batch_receives_the_resolved_backend_issue_8699() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn only_the_type_aware_oxlint_call_gets_the_go_gc_target() {
-    let oxlint = common::fake_oxlint_dir();
-    let project = ts_project_with_local_tsrs();
-
-    // Exit code unchecked: the sidecar may fail afterwards.
-    common::comply()
-        .env("PATH", common::path_with(&oxlint))
-        .env_remove("GOGC")
-        .env_remove("GOMEMLIMIT")
-        .arg(project.path())
-        .output()
-        .unwrap();
-
-    let calls = std::fs::read_to_string(oxlint.path().join("gogc.log")).unwrap();
-    assert!(calls.contains("type-aware GOGC=400"), "{calls}");
-    for line in calls.lines() {
-        let expected = if line.starts_with("type-aware") {
-            "400"
-        } else {
-            "unset"
-        };
-        assert_eq!(line.split_once("GOGC=").unwrap().1, expected, "{calls}");
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn a_user_gogc_reaches_tsgolint_unchanged() {
-    let oxlint = common::fake_oxlint_dir();
-    let project = ts_project_with_local_tsrs();
-
-    common::comply()
-        .env("PATH", common::path_with(&oxlint))
-        .env("GOGC", "150")
-        .arg(project.path())
-        .output()
-        .unwrap();
-
-    let calls = std::fs::read_to_string(oxlint.path().join("gogc.log")).unwrap();
-    assert!(calls.contains("type-aware GOGC=150"), "{calls}");
-    assert!(!calls.contains("GOGC=400"), "{calls}");
-}
-
-/// The SDK shape of a fake checker API.
-#[cfg(unix)]
-#[derive(Clone, Copy)]
-enum Sdk {
-    /// typescript 7.0 and the previews.
-    /// `unstable/*` entry points, `updateSnapshot`.
-    Preview,
-    /// tsrs and typescript >= 7.1.
-    /// `sync`/`ast` entry points, `createSnapshot`, `Snapshot.update`.
-    Stable,
-}
-
-/// Installs a fake checker API as `package` in `project`.
+/// Installs a fake tsrs 7.1.0 in `root`: its `tsrs-lint` and `tsrs` bins and
+/// a fake checker API.
 ///
 /// A file mentioning `interface` declares its `name: type` pairs.
 /// `log` lines: `parse`, `open`, `default`, `source` or `type`, then a path.
 #[cfg(unix)]
-fn fake_checker_api(
-    project: &std::path::Path,
-    package: &str,
-    version: &str,
-    sdk: Sdk,
-    log: &std::path::Path,
-) {
-    let package_dir = project.join("node_modules").join(package);
-    std::fs::create_dir_all(&package_dir).unwrap();
-    let (exports, open_method) = match sdk {
-        Sdk::Preview => (
-            r#"{"./unstable/sync":"./sync.js","./unstable/ast":"./ast.js"}"#,
-            "updateSnapshot({ openProject }) { return snapshot([openProject]); }",
-        ),
-        Sdk::Stable => (
-            r#"{"./package.json":"./package.json","./sync":"./sync.js","./ast":"./ast.js"}"#,
-            "createSnapshot({ openProjects }) { return snapshot(openProjects); }",
-        ),
-    };
+fn fake_tsrs(root: &std::path::Path, log: &std::path::Path) {
+    common::install_local_backend(root, "tsrs", "7.1.0", "tsrs-lint");
+    let package_dir = root.join("node_modules/tsrs");
+    let tsrs_bin = package_dir.join("bin/tsrs");
+    std::fs::write(&tsrs_bin, "#!/bin/sh\necho 'Version 7.1.2 (tsrs 7.1.0)'\n").unwrap();
+    std::fs::set_permissions(&tsrs_bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .unwrap();
+    std::os::unix::fs::symlink("../tsrs/bin/tsrs", root.join("node_modules/.bin/tsrs")).unwrap();
     std::fs::write(
         package_dir.join("package.json"),
-        format!(r#"{{"name":"{package}","version":"{version}","type":"module","exports":{exports}}}"#),
+        r#"{"name":"tsrs","version":"7.1.0","type":"module","exports":{"./package.json":"./package.json","./sync":"./sync.js","./ast":"./ast.js"}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -1082,7 +1202,7 @@ fn fake_checker_api(
                  log('parse ' + config);\n\
                  return {{ fileNames: read(config).fileNames }};\n\
                }}\n\
-               {open_method}\n\
+               createSnapshot({{ openProjects }}) {{ return snapshot(openProjects); }}\n\
              }}\n"
         ),
     )
@@ -1090,8 +1210,7 @@ fn fake_checker_api(
 }
 
 /// A TS project holding the files `(relative path, content)`.
-/// It has the fake oxlint and a fake checker API.
-/// Its tsrs-lint is too old to serve the checker API.
+/// It has the fake oxlint and a local fake tsrs.
 #[cfg(unix)]
 struct FakeTypeAwareProject {
     dir: TempDir,
@@ -1102,20 +1221,14 @@ struct FakeTypeAwareProject {
 #[cfg(unix)]
 impl FakeTypeAwareProject {
     fn new(files: &[(&str, &str)]) -> Self {
-        Self::with_api(files, "typescript", "7.0.0", Sdk::Preview)
-    }
-
-    /// The project whose checker API is `package` at `version`.
-    fn with_api(files: &[(&str, &str)], package: &str, version: &str, sdk: Sdk) -> Self {
         let dir = TempDir::new().unwrap();
-        common::install_local_backend(dir.path(), "tsrs", "7.1.0-rc.4", "tsrs-lint");
         for (rel, content) in files {
             let path = dir.path().join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, content).unwrap();
         }
-        let log = dir.path().canonicalize().unwrap().join("typescript-go.log");
-        fake_checker_api(dir.path(), package, version, sdk, &log);
+        let log = dir.path().canonicalize().unwrap().join("checker.log");
+        fake_tsrs(dir.path(), &log);
         Self {
             dir,
             oxlint: common::fake_oxlint_dir(),
@@ -1184,59 +1297,9 @@ fn sidecar_checks_every_package_of_a_monorepo() {
         ["packages/a/src/a.ts", "packages/b/src/b.ts"]
     );
     assert!(project.calls("default").is_empty());
-}
-
-/// The tsrs behind a tsrs-lint >= 7.1 beats typescript-go.
-/// It opens each package's config once.
-#[cfg(unix)]
-#[test]
-fn sidecar_checks_with_the_tsrs_behind_tsrs_lint() {
-    let project = FakeTypeAwareProject::with_api(
-        &[
-            ("packages/a/tsconfig.json", r#"{"files":["src/a.ts"]}"#),
-            ("packages/a/src/a.ts", ANSWER),
-            ("packages/b/tsconfig.json", r#"{"files":["src/b.ts"]}"#),
-            ("packages/b/src/b.ts", ANSWER),
-        ],
-        "tsrs",
-        "7.1.0",
-        Sdk::Stable,
-    );
-    let typescript_go_log = project.dir.path().join("unused-typescript-go.log");
-    fake_checker_api(
-        project.dir.path(),
-        "typescript",
-        "7.0.0",
-        Sdk::Preview,
-        &typescript_go_log,
-    );
-
-    project.run(&["."]);
-
-    assert_eq!(
-        project.calls("source"),
-        ["packages/a/src/a.ts", "packages/b/src/b.ts"]
-    );
     let log = std::fs::read_to_string(&project.log).unwrap();
     let opens = log.lines().filter(|line| line.starts_with("open ")).count();
-    assert_eq!(opens, 2, "{log}");
-    assert!(!typescript_go_log.exists(), "typescript-go must stay unused");
-}
-
-/// typescript >= 7.1 ships its API at `typescript/sync`, without `unstable/*`.
-#[cfg(unix)]
-#[test]
-fn sidecar_checks_with_typescript_7_1() {
-    let project = FakeTypeAwareProject::with_api(
-        &[("tsconfig.json", r#"{"files":["src/a.ts"]}"#), ("src/a.ts", ANSWER)],
-        "typescript",
-        "7.1.2",
-        Sdk::Stable,
-    );
-
-    project.run(&["."]);
-
-    assert_eq!(project.calls("source"), ["src/a.ts"]);
+    assert_eq!(opens, 2, "each package's config opens once: {log}");
 }
 
 /// A solution-style config lists no file: the referenced config that lists
@@ -1289,7 +1352,7 @@ fn sidecar_checks_a_file_without_tsconfig_through_a_sibling_program() {
 #[test]
 fn sidecar_opens_only_the_changed_package_in_a_range() {
     let project = FakeTypeAwareProject::new(&[
-        (".gitignore", "node_modules/\ntypescript-go.log\n"),
+        (".gitignore", "node_modules/\nchecker.log\n"),
         (
             "tsconfig.json",
             r#"{"files":[],"references":[{"path":"packages/a"},{"path":"packages/b"}]}"#,
@@ -1372,7 +1435,7 @@ fn sidecar_opens_the_program_of_a_dropped_file_for_an_imported_one() {
 #[cfg(unix)]
 fn project_staging(committed: &[(&str, &str)], staged: &[(&str, &str)]) -> FakeTypeAwareProject {
     let project = FakeTypeAwareProject::new(&[
-        (".gitignore", "node_modules/\ntypescript-go.log\n"),
+        (".gitignore", "node_modules/\nchecker.log\n"),
         ("tsconfig.json", r#"{"files":["src/user.ts","src/helpers.ts","src/person.ts",
             "src/renamed.ts","src/retyped.ts","src/util.ts"]}"#),
         (
@@ -1573,7 +1636,7 @@ const UNRELATED: &str = "export interface F { x: number; y: number }\n";
 fn project_staged(committed: &[(&str, &str)], staged: &[(&str, &str)]) -> FakeTypeAwareProject {
     let project = FakeTypeAwareProject::new(committed);
     let root = project.dir.path();
-    std::fs::write(root.join(".gitignore"), "node_modules/\ntypescript-go.log\n").unwrap();
+    std::fs::write(root.join(".gitignore"), "node_modules/\nchecker.log\n").unwrap();
     common::git_init(root);
     common::git_commit_all(root, "init");
     for (rel, content) in staged {
@@ -1635,32 +1698,6 @@ fn unlisted_reference_is_found_through_a_filtered_out_reference_s_program() {
             project.calls("open")
         );
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn outdated_typescript_go_package_exits_2_issue_8699() {
-    let oxlint = common::fake_oxlint_dir();
-    let project = ts_project_with_local_tsrs();
-    let preview = project.path().join("node_modules/@typescript/native-preview");
-    std::fs::create_dir_all(&preview).unwrap();
-    std::fs::write(
-        preview.join("package.json"),
-        r#"{"name":"@typescript/native-preview","version":"7.0.0-dev.20260501.1"}"#,
-    )
-    .unwrap();
-
-    common::comply()
-        .env("PATH", common::path_with(&oxlint))
-        .arg(project.path())
-        .assert()
-        .code(2)
-        .stderr(
-            predicate::str::contains("needs Node.js on PATH").or(predicate::str::contains(
-                "@typescript/native-preview 7.0.0-dev.20260501.1 at",
-            )
-            .and(predicate::str::contains("need >= 7.0.0-dev.20260515.1"))),
-        );
 }
 
 /// A git repository with every file staged.

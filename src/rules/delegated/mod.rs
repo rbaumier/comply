@@ -1,4 +1,4 @@
-//! Delegated rules — rules executed by external tools (oxlint, tsgolint).
+//! Delegated rules — rules executed by external tools (oxlint, tsrs-lint).
 //!
 //! Each submodule defines rules that share the same backend.
 //! Every rule in this tree uses `Backend::Oxlint { rule }` or
