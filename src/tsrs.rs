@@ -1,17 +1,16 @@
 //! tsrs, the TypeScript 7 checker every type-aware phase runs on.
 //!
-//! oxlint's `--type-aware` group runs its `tsrs-lint`, and the type-aware
-//! sidecar loads its checker API (`tsrs/sync`, `tsrs/ast`). Both get the one
-//! tsrs a run resolves, in this order:
+//! oxlint's `--type-aware` group runs its `tsrs-lint`.
+//! The sidecar loads its checker API (`tsrs/sync`, `tsrs/ast`).
+//! Both get the one tsrs a run resolves, in this order:
 //!
 //! 1. the nearest `node_modules/.bin/tsrs-lint` up from the project,
 //! 2. the first `tsrs-lint` on `PATH`,
 //! 3. comply's own install, `<user cache>/comply/tsrs/<TSRS_VERSION>`.
 //!
-//! A found tsrs older than [`TSRS_VERSION`] is passed over, not fatal. When no
-//! candidate is usable, [`provision`] installs exactly [`TSRS_VERSION`] there
-//! with npm. A failed install stops the run: type-aware rules never silently
-//! skip.
+//! A found tsrs older than [`TSRS_VERSION`] is passed over.
+//! Without a usable one, [`provision`] installs [`TSRS_VERSION`] with npm.
+//! A failed install stops the run: type-aware rules never silently skip.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -30,8 +29,8 @@ const INSTALL_CMD: &str = "npm install -g tsrs@7.1.0";
 const LINT_BIN: &str = "tsrs-lint";
 /// A staging dir left behind by a killed install starts with this.
 const STAGING_PREFIX: &str = ".install-";
-/// npm fetches about 12 MB once; offline it fails in about 2 s with the
-/// retry flags [`npm_install`] passes.
+/// npm fetches about 12 MB once.
+/// Offline, the retry flags of [`npm_install`] fail it in about 2 s.
 const NPM_INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -74,8 +73,8 @@ pub fn managed_root() -> PathBuf {
     crate::clippy::config_writer::user_cache_dir().join("comply/tsrs")
 }
 
-/// A usable tsrs that needs no install: the project's, then `PATH`'s, then
-/// the one comply installed under `managed_root`.
+/// A usable tsrs that needs no install.
+/// The project's wins, then `PATH`'s, then comply's under `managed_root`.
 #[must_use]
 pub fn find(start: &Path, path_env: Option<&OsStr>, managed_root: &Path) -> Option<Tsrs> {
     nearest_local_bin(start, LINT_BIN)
@@ -84,16 +83,11 @@ pub fn find(start: &Path, path_env: Option<&OsStr>, managed_root: &Path) -> Opti
         .or_else(|| installed(managed_root))
 }
 
-/// Install tsrs [`TSRS_VERSION`] under `managed_root` with the npm on
-/// `path_env`.
+/// Install tsrs [`TSRS_VERSION`] under `managed_root` with the npm on `path_env`.
 ///
-/// Concurrent comply runs wait on one lock, so only the first installs. npm
-/// fills a staging dir that is renamed into place once it runs, so a killed
-/// install never leaves a half-written version dir behind.
-///
-/// # Errors
-/// `Missing` without npm; `Unusable` when the cache dir, npm or the installed
-/// tsrs fails. Each names the manual install.
+/// Concurrent comply runs wait on one lock: only the first installs.
+/// npm fills a staging dir, renamed into place once its tsrs runs.
+/// A killed install never leaves a half-written version dir behind.
 pub fn provision(path_env: Option<&OsStr>, managed_root: &Path) -> Result<Tsrs, ToolchainError> {
     let npm = find_on_path("npm", path_env).ok_or_else(|| ToolchainError::Missing {
         what: format!(
@@ -120,7 +114,7 @@ pub fn provision(path_env: Option<&OsStr>, managed_root: &Path) -> Result<Tsrs, 
     remove_staging_dirs(managed_root);
 
     let target = managed_root.join(TSRS_VERSION);
-    let install_error = |reason: String| ToolchainError::Unusable {
+    let install_error = |reason: InstallFailure| ToolchainError::Unusable {
         what: format!(
             "could not install tsrs {TSRS_VERSION} into {} ({reason}). Check your network or npm \
              registry, or install it yourself: {INSTALL_CMD}",
@@ -141,7 +135,7 @@ pub fn provision(path_env: Option<&OsStr>, managed_root: &Path) -> Result<Tsrs, 
     }
     std::fs::rename(staging.keep(), &target).map_err(cache_error)?;
     installed(managed_root)
-        .ok_or_else(|| install_error("the renamed install no longer resolves".to_owned()))
+        .ok_or_else(|| install_error(InstallFailure::LostAfterRename))
 }
 
 /// The tsrs behind `lint_bin`, when it meets [`TSRS_VERSION`].
@@ -175,10 +169,35 @@ fn remove_staging_dirs(managed_root: &Path) {
     }
 }
 
-/// `npm install` tsrs [`TSRS_VERSION`] into `prefix`, then run its native
-/// binary once. `Err` holds why, for the user.
-fn npm_install(npm: &Path, prefix: &Path) -> Result<(), String> {
-    let child = Command::new(npm)
+/// Why comply could not install tsrs, for the user.
+#[derive(Debug, thiserror::Error)]
+enum InstallFailure {
+    #[error("{program} did not start: {error}")]
+    NotStarted {
+        program: &'static str,
+        error: std::io::Error,
+    },
+    #[error("waiting for {program} failed: {error:#}")]
+    Wait {
+        program: &'static str,
+        error: anyhow::Error,
+    },
+    #[error("{program} timed out after {seconds}s")]
+    TimedOut { program: &'static str, seconds: u64 },
+    #[error("npm exited {code}: {stderr}")]
+    NpmFailed { code: i32, stderr: String },
+    #[error("npm installed no tsrs {TSRS_VERSION} (found {found:?})")]
+    WrongVersion { found: Option<String> },
+    #[error("the installed tsrs does not run, its platform binary is likely missing: {stderr}")]
+    NoNativeBinary { stderr: String },
+    #[error("the renamed install no longer resolves")]
+    LostAfterRename,
+}
+
+/// `npm install` tsrs [`TSRS_VERSION`] into `prefix`, then run it once.
+fn npm_install(npm: &Path, prefix: &Path) -> Result<(), InstallFailure> {
+    let mut install = Command::new(npm);
+    install
         // Outside any project: its `.npmrc` and `package.json` stay out.
         // The user's and global npm config (registry, proxy, auth) apply.
         .current_dir(prefix)
@@ -200,53 +219,54 @@ fn npm_install(npm: &Path, prefix: &Path) -> Result<(), String> {
             "--fetch-retry-maxtimeout=2000",
             "--loglevel=error",
         ])
-        .arg(format!("tsrs@{TSRS_VERSION}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("npm did not start: {err}"))?;
-    let output = drain_and_wait(child, NPM_INSTALL_TIMEOUT)
-        .map_err(|err| format!("{err:#}"))?
-        .ok_or_else(|| format!("npm timed out after {}s", NPM_INSTALL_TIMEOUT.as_secs()))?;
+        .arg(format!("tsrs@{TSRS_VERSION}"));
+    let output = run_bounded(install, "npm", NPM_INSTALL_TIMEOUT)?;
     if !output.status.success() {
-        return Err(format!(
-            "npm exited {}: {}",
-            output.status.code().unwrap_or(-1),
-            stderr_head(&output.stderr)
-        ));
+        return Err(InstallFailure::NpmFailed {
+            code: output.status.code().unwrap_or(-1),
+            stderr: stderr_head(&output.stderr),
+        });
     }
     let lint_bin = prefix.join("node_modules/.bin").join(LINT_BIN);
-    let version = installed_package(&lint_bin, "tsrs").map(|package| package.version);
-    if version.as_deref() != Some(TSRS_VERSION) {
-        return Err(format!("npm installed no tsrs {TSRS_VERSION} (found {version:?})"));
+    let found = installed_package(&lint_bin, "tsrs").map(|package| package.version);
+    if found.as_deref() != Some(TSRS_VERSION) {
+        return Err(InstallFailure::WrongVersion { found });
     }
-    probe_native_binary(&prefix.join("node_modules/.bin/tsrs"))
+    // `tsrs --version` runs only when npm installed the `@tsrs/<platform>`
+    // binary, an optional dependency.
+    let mut probe = Command::new(prefix.join("node_modules/.bin/tsrs"));
+    probe.arg("--version");
+    let output = run_bounded(probe, "tsrs --version", VERSION_PROBE_TIMEOUT)?;
+    if !output.status.success() {
+        return Err(InstallFailure::NoNativeBinary {
+            stderr: stderr_head(&output.stderr),
+        });
+    }
+    Ok(())
 }
 
-/// `tsrs --version` runs only when npm installed the `@tsrs/<platform>`
-/// binary, an optional dependency.
-fn probe_native_binary(tsrs: &Path) -> Result<(), String> {
-    let child = Command::new(tsrs)
-        .arg("--version")
+/// Run `command` without stdin, killed past `timeout`.
+fn run_bounded(
+    mut command: Command,
+    program: &'static str,
+    timeout: Duration,
+) -> Result<std::process::Output, InstallFailure> {
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("the installed tsrs did not start: {err}"))?;
-    match drain_and_wait(child, VERSION_PROBE_TIMEOUT) {
-        Ok(Some(output)) if output.status.success() => Ok(()),
-        Ok(Some(output)) => Err(format!(
-            "the installed tsrs does not run, its platform binary is likely missing: {}",
-            stderr_head(&output.stderr)
-        )),
-        Ok(None) => Err("the installed tsrs hung on --version".to_owned()),
-        Err(err) => Err(format!("{err:#}")),
-    }
+        .map_err(|error| InstallFailure::NotStarted { program, error })?;
+    drain_and_wait(child, timeout)
+        .map_err(|error| InstallFailure::Wait { program, error })?
+        .ok_or(InstallFailure::TimedOut {
+            program,
+            seconds: timeout.as_secs(),
+        })
 }
 
-/// The first lines of a subprocess's stderr, on one line: npm states the
-/// error code and the failed request there, before its stack trace.
+/// The first lines of a subprocess's stderr, on one line.
+/// npm states the error code and the failed request there.
 fn stderr_head(stderr: &[u8]) -> String {
     const LINES_MAX: usize = 4;
     String::from_utf8_lossy(stderr)

@@ -959,9 +959,9 @@ impl BareHost {
 
 /// A monorepo whose `e2e` package has only TypeScript 5, as natalia-v3's did,
 /// and whose `app` package nothing in the range touches.
-/// `broken_typescript` makes `e2e/node_modules/typescript` a dangling link.
+/// `is_typescript_broken` makes `e2e/node_modules/typescript` a dangling link.
 #[cfg(unix)]
-fn monorepo_with_a_typescript_5_package(broken_typescript: bool) -> TempDir {
+fn monorepo_with_a_typescript_5_package(is_typescript_broken: bool) -> TempDir {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     let write = |rel: &str, text: &str| {
@@ -974,7 +974,7 @@ fn monorepo_with_a_typescript_5_package(broken_typescript: bool) -> TempDir {
     write("app/src/app.ts", ANSWER);
     write("e2e/tsconfig.json", r#"{"files":["tests/actions.ts"]}"#);
     write("e2e/tests/actions.ts", ANSWER);
-    if broken_typescript {
+    if is_typescript_broken {
         std::fs::create_dir_all(root.join("e2e/node_modules")).unwrap();
         std::os::unix::fs::symlink(
             "../../deleted-worktree/typescript",
@@ -999,10 +999,10 @@ fn monorepo_with_a_typescript_5_package(broken_typescript: bool) -> TempDir {
 #[cfg(unix)]
 #[test]
 fn range_on_a_package_without_typescript_7_lints_with_tsrs() {
-    for (broken_typescript, mode) in [(false, "range"), (true, "range"), (false, "staged")] {
+    for (is_typescript_broken, mode) in [(false, "range"), (true, "range"), (false, "staged")] {
         let host = BareHost::new();
         let npm = FakeNpm::new();
-        let repo = monorepo_with_a_typescript_5_package(broken_typescript);
+        let repo = monorepo_with_a_typescript_5_package(is_typescript_broken);
         let root = repo.path();
         let edited = format!("{ANSWER}export const other = (y: string | null) => y ?? null;\n");
         std::fs::write(root.join("e2e/tests/actions.ts"), edited).unwrap();
@@ -1013,7 +1013,7 @@ fn range_on_a_package_without_typescript_7_lints_with_tsrs() {
             common::git(root, &["add", "-A"]);
             &["--staged", "--json"]
         };
-        let case = format!("{mode}, broken typescript: {broken_typescript}");
+        let case = format!("{mode}, broken typescript: {is_typescript_broken}");
 
         for _ in 0..2 {
             let out = host.comply(Some(&npm)).current_dir(root).args(args).output().unwrap();
